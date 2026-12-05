@@ -7,7 +7,12 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use serde_json::json;
 
 use crate::control::{CtrlReq, CtrlRsp};
+use crate::packet::{PktErr, parse_ipv4};
+use crate::port::{EnqueueOutcome, MonoTime, Port, PortConfig};
 use crate::{IPS, MACHINES, Res, io_err};
+
+const M2_ROUTER_IP: [u8; 4] = [100, 64, 0, 1];
+const M2_PREFIX: ([u8; 4], u8) = ([10, 0, 0, 0], 24);
 
 pub(crate) struct Args {
     pub tun: [i32; 2],
@@ -16,35 +21,15 @@ pub(crate) struct Args {
     pub user: i32,
     pub sig_fd: i32,
     pub ctrl_efd: i32,
-    pub delay_ns: u64,
+    pub seed: u64,
     pub spin_ns: u64,
     pub mtu: usize,
+    pub port_cfgs: [PortConfig; 2],
     pub max_inflight_bytes: u64,
     pub core: Option<u32>,
     pub run_id: String,
     pub cgroup_dir: Option<PathBuf>,
     pub run_dir: PathBuf,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MonoTime(u64);
-
-impl MonoTime {
-    fn now() -> Self {
-        MonoTime(clock_ns())
-    }
-}
-
-impl Ord for MonoTime {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.0.cmp(&other.0)
-    }
-}
-
-impl PartialOrd for MonoTime {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
 }
 
 fn clock_ns() -> u64 {
@@ -54,9 +39,14 @@ fn clock_ns() -> u64 {
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
+fn mono_now() -> MonoTime {
+    MonoTime(clock_ns())
+}
+
 enum Event {
     Ingress { src: usize, pkt: Vec<u8> },
-    Deliver { port: usize, dst: usize, at: MonoTime, pkt: Vec<u8> },
+    Deliver { port: usize, dst: usize, at: MonoTime, epoch: u64, pkt: Vec<u8> },
+    LocalDeliver { src_port: usize, dst: usize, at: MonoTime, pkt: Vec<u8> },
     Control(CtrlReq),
 }
 
@@ -86,25 +76,6 @@ impl Ord for HeapItem {
     fn cmp(&self, other: &Self) -> Ordering {
         other.at.cmp(&self.at).then(other.seq.cmp(&self.seq))
     }
-}
-
-#[derive(Default)]
-struct PortStats {
-    rx_pkts: u64,
-    rx_bytes: u64,
-    tx_pkts: u64,
-    tx_bytes: u64,
-    drop_non_ipv4: u64,
-    drop_malformed: u64,
-    drop_no_route: u64,
-    drop_host: u64,
-    drop_short_write: u64,
-    drop_overload: u64,
-}
-
-struct Port {
-    id: &'static str,
-    stats: PortStats,
 }
 
 /// Log-linear buckets: 1us over 0..1ms, 10us over 1..10ms, 100us over 10..100ms,
@@ -173,26 +144,6 @@ fn edge(i: usize) -> u64 {
     u64::MAX
 }
 
-#[derive(Debug, PartialEq)]
-enum Pkt {
-    NonIpv4,
-    Malformed,
-    Ok,
-}
-
-/// The only IPv4 check M1 needs: a 20-byte header that fits inside the frame.
-fn classify(pkt: &[u8]) -> Pkt {
-    if pkt.len() < 20 || (pkt[0] >> 4) != 4 {
-        return Pkt::NonIpv4;
-    }
-    let ihl = (pkt[0] & 0x0f) as usize * 4;
-    let total = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
-    if ihl < 20 || total < ihl || total > pkt.len() {
-        return Pkt::Malformed;
-    }
-    Pkt::Ok
-}
-
 const TOKEN_SIG: u64 = 1;
 const TOKEN_TIMER: u64 = 2;
 const TOKEN_CTRL: u64 = 3;
@@ -205,6 +156,7 @@ struct Engine {
     args: Args,
     ports: [Port; 2],
     peer: [[u8; 4]; 2],
+    icmp_id: u16,
     heap: BinaryHeap<HeapItem>,
     seq: u64,
     inflight_bytes: u64,
@@ -221,13 +173,16 @@ struct Engine {
 }
 
 pub(crate) fn run(args: Args, req_rx: Receiver<CtrlReq>, rsp_tx: Sender<CtrlRsp>) -> Res<()> {
+    let [cfg_a, cfg_b] = args.port_cfgs.clone();
+    let seed = args.seed;
     let mut e = Engine {
         args,
         ports: [
-            Port { id: "a->b", stats: PortStats::default() },
-            Port { id: "b->a", stats: PortStats::default() },
+            Port::new("a->b", seed, 0, cfg_a),
+            Port::new("b->a", seed, 1, cfg_b),
         ],
         peer: [ip_bytes(1), ip_bytes(0)],
+        icmp_id: 0,
         heap: BinaryHeap::new(),
         seq: 0,
         inflight_bytes: 0,
@@ -337,7 +292,7 @@ impl Engine {
         loop {
             match self.req_rx.try_recv() {
                 Ok(req) => {
-                    self.push(Event::Control(req), MonoTime::now());
+                    self.push(Event::Control(req), mono_now());
                     n += 1;
                     if n == 64 {
                         return true;
@@ -366,7 +321,7 @@ impl Engine {
                 break; // EAGAIN, or a closed tun
             }
             let n = n as usize;
-            let at = MonoTime::now();
+            let at = mono_now();
             self.ports[mid].stats.rx_pkts += 1;
             self.ports[mid].stats.rx_bytes += n as u64;
             if self.inflight_bytes + n as u64 <= self.args.max_inflight_bytes && self.inflight_pkts < MAX_INFLIGHT_PKTS {
@@ -379,7 +334,9 @@ impl Engine {
 
     fn push(&mut self, ev: Event, at: MonoTime) {
         match &ev {
-            Event::Ingress { pkt, .. } | Event::Deliver { pkt, .. } => {
+            Event::Ingress { pkt, .. }
+            | Event::Deliver { pkt, .. }
+            | Event::LocalDeliver { pkt, .. } => {
                 self.inflight_bytes += pkt.len() as u64;
                 self.inflight_pkts += 1;
             }
@@ -391,11 +348,11 @@ impl Engine {
     }
 
     fn drain(&mut self) {
-        let mut now = MonoTime::now();
+        let mut now = mono_now();
         for _ in 0..4096 {
             let Some(top) = self.heap.peek() else { break };
             if top.at > now {
-                now = MonoTime::now();
+                now = mono_now();
                 if top.at > now {
                     break;
                 }
@@ -407,43 +364,69 @@ impl Engine {
                     self.inflight_pkts -= 1;
                     self.ingress(src, pkt, item.at);
                 }
-                Event::Deliver { port, dst, at, pkt } => {
+                Event::Deliver { port, dst, at, epoch, pkt } => {
                     self.inflight_bytes -= pkt.len() as u64;
                     self.inflight_pkts -= 1;
-                    self.deliver(port, dst, at, pkt);
+                    self.deliver(port, dst, at, epoch, pkt);
                 }
-                Event::Control(req) => self.control(req),
+                Event::LocalDeliver { src_port, dst, at, pkt } => {
+                    self.inflight_bytes -= pkt.len() as u64;
+                    self.inflight_pkts -= 1;
+                    self.local_deliver(src_port, dst, at, pkt);
+                }
+                Event::Control(req) => self.control(req, item.at),
             }
         }
     }
 
-    fn ingress(&mut self, src: usize, pkt: Vec<u8>, at: MonoTime) {
-        match classify(&pkt) {
-            Pkt::NonIpv4 => {
+    fn ingress(&mut self, src: usize, mut pkt: Vec<u8>, at: MonoTime) {
+        let meta = match parse_ipv4(&pkt) {
+            Ok(m) => {
+                pkt.truncate(m.total_len);
+                m
+            }
+            Err(PktErr::NonIpv4) => {
                 self.ports[src].stats.drop_non_ipv4 += 1;
                 return;
             }
-            Pkt::Malformed => {
+            Err(PktErr::Malformed) => {
                 self.ports[src].stats.drop_malformed += 1;
                 return;
             }
-            Pkt::Ok => {}
-        }
-        if pkt[16..20] != self.peer[src] {
+        };
+        if meta.dst != self.peer[src] {
             self.ports[src].stats.drop_no_route += 1;
             return;
         }
-        let dst = 1 - src;
-        // The event carries its own scheduled arrival, so lateness is measured against
-        // when the packet was due, not against when it entered the engine.
-        let arrive = MonoTime(at.0.saturating_add(self.args.delay_ns));
-        self.push(Event::Deliver { port: src, dst, at: arrive, pkt }, arrive);
+        match self.ports[src].enqueue(&mut pkt, at, M2_PREFIX, M2_ROUTER_IP, &mut self.icmp_id) {
+            EnqueueOutcome::Deliver { arrive, epoch } => {
+                let dst = 1 - src;
+                self.push(Event::Deliver { port: src, dst, at: arrive, epoch, pkt }, arrive);
+            }
+            EnqueueOutcome::IcmpError(icmp) => {
+                if self.inflight_bytes + icmp.len() as u64 <= self.args.max_inflight_bytes
+                    && self.inflight_pkts < MAX_INFLIGHT_PKTS
+                {
+                    self.push(
+                        Event::LocalDeliver { src_port: src, dst: src, at, pkt: icmp },
+                        at,
+                    );
+                } else {
+                    self.ports[src].stats.icmp_drop_overload += 1;
+                }
+            }
+            EnqueueOutcome::Drop(_) => {}
+        }
     }
 
-    fn deliver(&mut self, port: usize, dst: usize, at: MonoTime, pkt: Vec<u8>) {
+    fn deliver(&mut self, port: usize, dst: usize, at: MonoTime, epoch: u64, pkt: Vec<u8>) {
+        if self.ports[port].epoch() != epoch {
+            self.ports[port].stats.drop_down += 1;
+            return;
+        }
         // Measure delivery dispatch lateness right before the tun write, not with a stale
         // batch timestamp from before earlier packets in this round were written.
-        self.late.record(MonoTime::now().0.saturating_sub(at.0));
+        self.late.record(mono_now().0.saturating_sub(at.0));
         loop {
             // SAFETY: pkt is a valid slice for the duration of the call.
             let w = unsafe { libc::write(self.args.tun[dst], pkt.as_ptr().cast::<std::ffi::c_void>(), pkt.len()) };
@@ -464,12 +447,33 @@ impl Engine {
         }
     }
 
-    fn control(&mut self, req: CtrlReq) {
+    fn local_deliver(&mut self, src_port: usize, dst: usize, at: MonoTime, pkt: Vec<u8>) {
+        self.late.record(mono_now().0.saturating_sub(at.0));
+        loop {
+            // SAFETY: pkt is a valid slice for the duration of the call.
+            let w = unsafe { libc::write(self.args.tun[dst], pkt.as_ptr().cast::<std::ffi::c_void>(), pkt.len()) };
+            if w < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                self.ports[src_port].stats.icmp_drop_host += 1;
+                return;
+            }
+            if w as usize == pkt.len() {
+                self.ports[src_port].stats.icmp_delivered += 1;
+            } else {
+                self.ports[src_port].stats.icmp_drop_short_write += 1;
+            }
+            return;
+        }
+    }
+
+    fn control(&mut self, req: CtrlReq, at: MonoTime) {
         let rsp = match req {
             CtrlReq::Stats { reset } => {
-                let snap = self.stats();
+                let snap = self.stats(at);
                 if reset {
-                    self.reset();
+                    self.reset(at);
                 }
                 CtrlRsp::json(&json!({ "ok": true, "stats": snap }))
             }
@@ -543,36 +547,64 @@ impl Engine {
         )
     }
 
-    fn reset(&mut self) {
-        self.ports[0].stats = PortStats::default();
-        self.ports[1].stats = PortStats::default();
+    fn reset(&mut self, at: MonoTime) {
+        self.ports[0].reset_stats();
+        self.ports[1].reset_stats();
         self.late = LatenessHist::new();
-        self.start = clock_ns();
+        self.start = at.0;
         self.max_heap_len = 0;
     }
 
-    fn stats(&self) -> serde_json::Value {
+    fn stats(&self, at: MonoTime) -> serde_json::Value {
         let ports: serde_json::Map<String, serde_json::Value> = self
             .ports
             .iter()
             .enumerate()
             .map(|(i, p)| {
+                let cfg = p.cfg();
                 (
                     p.id.to_string(),
                     json!({
-                        "rx_pkts": p.stats.rx_pkts, "rx_bytes": p.stats.rx_bytes,
-                        "tx_pkts": p.stats.tx_pkts, "tx_bytes": p.stats.tx_bytes,
-                        "drop_non_ipv4": p.stats.drop_non_ipv4, "drop_malformed": p.stats.drop_malformed,
-                        "drop_no_route": p.stats.drop_no_route, "drop_host": p.stats.drop_host,
-                        "drop_short_write": p.stats.drop_short_write, "drop_overload": p.stats.drop_overload,
-                        "mtu": self.args.mtu, "delay_ns": self.args.delay_ns,
-                        "src": MACHINES[i], "dst": MACHINES[1 - i],
+                        "rx_pkts": p.stats.rx_pkts,
+                        "rx_bytes": p.stats.rx_bytes,
+                        "tx_pkts": p.stats.tx_pkts,
+                        "tx_bytes": p.stats.tx_bytes,
+                        "drop_non_ipv4": p.stats.drop_non_ipv4,
+                        "drop_malformed": p.stats.drop_malformed,
+                        "drop_no_route": p.stats.drop_no_route,
+                        "drop_host": p.stats.drop_host,
+                        "drop_short_write": p.stats.drop_short_write,
+                        "drop_overload": p.stats.drop_overload,
+                        "mtu": self.args.mtu,
+                        "link_mtu": cfg.mtu,
+                        "bw_bps": cfg.bw_bps,
+                        "delay_ns": cfg.delay_ns,
+                        "framing": cfg.framing.as_str(),
+                        "buffer_bytes": cfg.buffer_bytes,
+                        "ecn_k_bytes": cfg.ecn_k_bytes,
+                        "backlog_bytes": p.backlog_bytes_at(at),
+                        "serialized_pkts": p.stats.serialized_pkts,
+                        "serialized_wire_bytes": p.stats.serialized_wire_bytes,
+                        "drop_queue": p.stats.drop_queue,
+                        "drop_loss": p.stats.drop_loss,
+                        "drop_mtu": p.stats.drop_mtu,
+                        "drop_frag": p.stats.drop_frag,
+                        "drop_down": p.stats.drop_down,
+                        "ecn_marked": p.stats.ecn_marked,
+                        "icmp_generated": p.stats.icmp_generated,
+                        "icmp_delivered": p.stats.icmp_delivered,
+                        "icmp_drop_host": p.stats.icmp_drop_host,
+                        "icmp_drop_short_write": p.stats.icmp_drop_short_write,
+                        "icmp_drop_overload": p.stats.icmp_drop_overload,
+                        "jitter_clamped": p.stats.jitter_clamped,
+                        "src": MACHINES[i],
+                        "dst": MACHINES[1 - i],
                     }),
                 )
             })
             .collect();
         json!({
-            "elapsed_ns": clock_ns() - self.start,
+            "elapsed_ns": at.0.saturating_sub(self.start),
             "ports": ports,
             "max_heap_len": self.max_heap_len,
             "inflight_bytes": self.inflight_bytes,
@@ -590,7 +622,7 @@ impl Engine {
     /// Disarm and re-poll when work is pending or an event is already due; otherwise
     /// busy-spin in 5us chunks for at most `spin_ns`, or sleep on the timerfd.
     fn next_wake(&mut self, more_work: bool) -> libc::c_int {
-        let now = MonoTime::now();
+        let now = mono_now();
         let next = self.heap.peek().map(|i| i.at);
         if more_work || matches!(next, Some(t) if t <= now) {
             self.disarm();
@@ -604,7 +636,7 @@ impl Engine {
             self.disarm();
             let mut one = [libc::epoll_event { events: 0, u64: 0 }; 1];
             loop {
-                let cur = MonoTime::now().0;
+                let cur = mono_now().0;
                 if cur >= t.0 {
                     break;
                 }
@@ -613,7 +645,7 @@ impl Engine {
                     break;
                 }
                 let chunk_end = t.0.min(cur.saturating_add(5_000));
-                while MonoTime::now().0 < chunk_end {
+                while mono_now().0 < chunk_end {
                     std::hint::spin_loop();
                 }
             }
@@ -674,7 +706,6 @@ fn add(epfd: i32, fd: i32, token: u64) -> Res<()> {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,21 +724,6 @@ mod tests {
         assert_eq!(h.pop().unwrap().seq, 2);
         assert_eq!(h.pop().unwrap().seq, 1);
         assert!(h.is_empty());
-    }
-
-    #[test]
-    fn classify_accepts_only_a_minimal_ipv4_header() {
-        let mut p = vec![0u8; 40];
-        p[0] = 0x45; // version 4, ihl 5 = 20 bytes
-        p[3] = 40;
-        assert_eq!(classify(&p), Pkt::Ok);
-        p[3] = 41; // total length runs past the frame
-        assert_eq!(classify(&p), Pkt::Malformed);
-        p[0] = 0x43; // ihl 3 = 12 bytes, below the 20 byte minimum
-        assert_eq!(classify(&p), Pkt::Malformed);
-        p[0] = 0x65; // version 6
-        assert_eq!(classify(&p), Pkt::NonIpv4);
-        assert_eq!(classify(&[0u8; 19]), Pkt::NonIpv4);
     }
 
     #[test]

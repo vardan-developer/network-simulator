@@ -5,15 +5,18 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use crate::port::PortConfig;
 use crate::{MACHINES, io_err, write_all};
 
 pub(crate) struct Config {
     pub sim: String,
     pub delay_s: String,
-    pub delay_ns: u64,
+    pub bw_s: String,
+    pub seed: u64,
     pub spin_ns: u64,
     pub core: Option<u32>,
     pub mtu: usize,
+    pub port_cfgs: [PortConfig; 2],
     pub max_inflight_bytes: u64,
     pub no_cgroup: bool,
 }
@@ -413,13 +416,15 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
         .map_err(|e| format!("control thread: {e}"))?;
 
     println!(
-        "netsim: sim \"{}\" up (run_id={}, a={}, b={}, delay={}, mtu={}, cgroup={})",
+        "netsim: sim \"{}\" up (run_id={}, a={}, b={}, bw={}, delay={}, mtu={}, link_mtu={}, cgroup={})",
         cfg.sim,
         rid,
         crate::IPS[0],
         crate::IPS[1],
+        cfg.bw_s,
         cfg.delay_s,
         cfg.mtu,
+        cfg.port_cfgs[0].mtu,
         if cgroup.is_some() { "enabled" } else { "disabled" }
     );
     std::io::stdout().flush().ok();
@@ -432,9 +437,10 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
             user: raw(&cg.ns[0]),
             sig_fd,
             ctrl_efd,
-            delay_ns: cfg.delay_ns,
+            seed: cfg.seed,
             spin_ns: cfg.spin_ns,
             mtu: cfg.mtu,
+            port_cfgs: cfg.port_cfgs,
             max_inflight_bytes: cfg.max_inflight_bytes,
             core: cfg.core,
             run_id: rid,

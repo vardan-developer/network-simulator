@@ -1,0 +1,810 @@
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
+use std::collections::VecDeque;
+
+use rand_chacha::ChaCha8Rng;
+use rand_chacha::rand_core::{RngCore, SeedableRng};
+
+use crate::packet::{build_icmp_frag_needed, mark_ecn_ce, parse_ipv4};
+
+pub const MAX_BACKLOG_ENTRIES: usize = 65_536;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MonoTime(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Framing {
+    Ethernet,
+    None,
+}
+
+impl Framing {
+    pub fn wire_len(self, ip_len: usize) -> u64 {
+        match self {
+            Framing::Ethernet => (ip_len as u64).saturating_add(38).max(84),
+            Framing::None => ip_len as u64,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Framing::Ethernet => "ethernet",
+            Framing::None => "none",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JitterDist {
+    Uniform,
+    Exp,
+    Pareto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LossModel {
+    None,
+    Bernoulli(f64),
+    GilbertElliott {
+        p_bad: f64,
+        p_good: f64,
+        loss_bad: f64,
+        loss_good: f64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropReason {
+    Down,
+    Mtu,
+    Frag,
+    Queue,
+    Loss,
+    Malformed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnqueueOutcome {
+    Deliver { arrive: MonoTime, epoch: u64 },
+    IcmpError(Vec<u8>),
+    Drop(DropReason),
+}
+
+#[derive(Debug, Clone)]
+pub struct PortConfig {
+    pub mtu: usize,
+    pub blackhole: bool,
+    pub bw_bps: Option<u64>,
+    pub delay_ns: u64,
+    pub jitter_mean_ns: u64,
+    pub jitter_dist: JitterDist,
+    pub jitter_corr: f64,
+    pub buffer_bytes: u64,
+    pub ecn_k_bytes: Option<u64>,
+    pub framing: Framing,
+    pub loss: LossModel,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct PortStats {
+    pub rx_pkts: u64,
+    pub rx_bytes: u64,
+    pub tx_pkts: u64,
+    pub tx_bytes: u64,
+    pub drop_non_ipv4: u64,
+    pub drop_malformed: u64,
+    pub drop_no_route: u64,
+    pub drop_host: u64,
+    pub drop_short_write: u64,
+    pub drop_overload: u64,
+    pub serialized_pkts: u64,
+    pub serialized_wire_bytes: u64,
+    pub drop_queue: u64,
+    pub drop_loss: u64,
+    pub drop_mtu: u64,
+    pub drop_frag: u64,
+    pub drop_down: u64,
+    pub ecn_marked: u64,
+    pub icmp_generated: u64,
+    pub icmp_delivered: u64,
+    pub icmp_drop_host: u64,
+    pub icmp_drop_short_write: u64,
+    pub icmp_drop_overload: u64,
+    pub jitter_clamped: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BacklogEntry {
+    depart: MonoTime,
+    wire: u64,
+}
+
+pub struct Port {
+    pub id: &'static str,
+    pub stats: PortStats,
+    cfg: PortConfig,
+    backlog: VecDeque<BacklogEntry>,
+    backlog_bytes: u64,
+    busy_until: MonoTime,
+    tx_rem: u128,
+    last_arrive: MonoTime,
+    rng: ChaCha8Rng,
+    ge_bad: bool,
+    jitter_z: Option<f64>,
+    epoch: u64,
+    down: bool,
+}
+
+impl Port {
+    pub fn new(id: &'static str, sim_seed: u64, port_id: usize, cfg: PortConfig) -> Self {
+        let mut seed = [0u8; 32];
+        seed[..8].copy_from_slice(&sim_seed.to_le_bytes());
+        seed[8..16].copy_from_slice(&(port_id as u64).to_le_bytes());
+        Port {
+            id,
+            stats: PortStats::default(),
+            cfg,
+            backlog: VecDeque::new(),
+            backlog_bytes: 0,
+            busy_until: MonoTime(0),
+            tx_rem: 0,
+            last_arrive: MonoTime(0),
+            rng: ChaCha8Rng::from_seed(seed),
+            ge_bad: false,
+            jitter_z: None,
+            epoch: 0,
+            down: false,
+        }
+    }
+
+    pub fn cfg(&self) -> &PortConfig {
+        &self.cfg
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    #[allow(dead_code)]
+    pub fn set_down(&mut self, down: bool) {
+        if down && !self.down {
+            self.epoch = self.epoch.wrapping_add(1);
+            self.backlog.clear();
+            self.backlog_bytes = 0;
+            self.busy_until = MonoTime(0);
+            self.tx_rem = 0;
+            self.last_arrive = MonoTime(0);
+        }
+        self.down = down;
+    }
+
+    #[allow(dead_code)]
+    pub fn set_bw(&mut self, bw_bps: Option<u64>) {
+        self.cfg.bw_bps = bw_bps;
+        self.tx_rem = 0;
+    }
+
+    /// Strictly read-only queue depth at model time `t`.
+    pub fn backlog_bytes_at(&self, t: MonoTime) -> u64 {
+        self.backlog.iter().filter(|e| e.depart > t).map(|e| e.wire).sum()
+    }
+
+    /// Zero counters only; queue, RNG, loss state, jitter state, and epoch remain untouched.
+    pub fn reset_stats(&mut self) {
+        self.stats = PortStats::default();
+    }
+
+    pub fn enqueue(
+        &mut self,
+        pkt: &mut Vec<u8>,
+        t: MonoTime,
+        src_prefix: ([u8; 4], u8),
+        router_ip: [u8; 4],
+        icmp_id: &mut u16,
+    ) -> EnqueueOutcome {
+        if self.down {
+            self.stats.drop_down += 1;
+            return EnqueueOutcome::Drop(DropReason::Down);
+        }
+
+        let Ok(meta) = parse_ipv4(pkt) else {
+            self.stats.drop_malformed += 1;
+            return EnqueueOutcome::Drop(DropReason::Malformed);
+        };
+        if pkt.len() > meta.total_len {
+            pkt.truncate(meta.total_len);
+        }
+
+        if pkt.len() > self.cfg.mtu {
+            if meta.df && !self.cfg.blackhole {
+                self.stats.drop_mtu += 1;
+                if let Some(icmp) =
+                    build_icmp_frag_needed(pkt, self.cfg.mtu as u16, router_ip, src_prefix, icmp_id)
+                {
+                    self.stats.icmp_generated += 1;
+                    return EnqueueOutcome::IcmpError(icmp);
+                }
+                return EnqueueOutcome::Drop(DropReason::Mtu);
+            } else if meta.df && self.cfg.blackhole {
+                self.stats.drop_mtu += 1;
+                return EnqueueOutcome::Drop(DropReason::Mtu);
+            } else {
+                self.stats.drop_frag += 1;
+                return EnqueueOutcome::Drop(DropReason::Frag);
+            }
+        }
+
+        let wire = self.cfg.framing.wire_len(pkt.len());
+
+        while let Some(front) = self.backlog.front() {
+            if front.depart <= t {
+                self.backlog_bytes -= front.wire;
+                self.backlog.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        let depart = if let Some(bw) = self.cfg.bw_bps {
+            if self.backlog_bytes.checked_add(wire).map_or(true, |b| b > self.cfg.buffer_bytes)
+                || self.backlog.len() >= MAX_BACKLOG_ENTRIES
+            {
+                self.stats.drop_queue += 1;
+                return EnqueueOutcome::Drop(DropReason::Queue);
+            }
+            if let Some(k) = self.cfg.ecn_k_bytes {
+                if self.backlog_bytes > k && mark_ecn_ce(pkt) {
+                    self.stats.ecn_marked += 1;
+                }
+            }
+            if t >= self.busy_until {
+                self.busy_until = t;
+                self.tx_rem = 0;
+            }
+            let num = (wire as u128) * 8 * 1_000_000_000 + self.tx_rem;
+            let tx_ns = (num / bw as u128) as u64;
+            self.tx_rem = num % (bw as u128);
+            let depart = MonoTime(self.busy_until.0.saturating_add(tx_ns));
+            self.busy_until = depart;
+            self.backlog.push_back(BacklogEntry { depart, wire });
+            self.backlog_bytes += wire;
+            depart
+        } else {
+            self.tx_rem = 0;
+            t.max(self.busy_until)
+        };
+
+        self.stats.serialized_pkts += 1;
+        self.stats.serialized_wire_bytes += wire;
+
+        if self.should_drop_loss() {
+            self.stats.drop_loss += 1;
+            return EnqueueOutcome::Drop(DropReason::Loss);
+        }
+
+        let jitter_ns = self.sample_jitter_ns();
+        let raw_arrive = MonoTime(
+            depart.0.saturating_add(self.cfg.delay_ns).saturating_add(jitter_ns),
+        );
+        let arrive = if raw_arrive < self.last_arrive {
+            self.stats.jitter_clamped += 1;
+            self.last_arrive
+        } else {
+            self.last_arrive = raw_arrive;
+            raw_arrive
+        };
+
+        EnqueueOutcome::Deliver { arrive, epoch: self.epoch }
+    }
+
+    fn should_drop_loss(&mut self) -> bool {
+        match self.cfg.loss {
+            LossModel::None => false,
+            LossModel::Bernoulli(p) => p > 0.0 && rand_f64(&mut self.rng) < p,
+            LossModel::GilbertElliott { p_bad, p_good, loss_bad, loss_good } => {
+                let u1 = rand_f64(&mut self.rng);
+                if !self.ge_bad {
+                    if u1 < p_bad {
+                        self.ge_bad = true;
+                    }
+                } else if u1 < p_good {
+                    self.ge_bad = false;
+                }
+                let p_drop = if self.ge_bad { loss_bad } else { loss_good };
+                p_drop > 0.0 && rand_f64(&mut self.rng) < p_drop
+            }
+        }
+    }
+
+    fn sample_jitter_ns(&mut self) -> u64 {
+        if self.cfg.jitter_mean_ns == 0 {
+            return 0;
+        }
+        let u = if self.cfg.jitter_corr == 0.0 {
+            rand_f64(&mut self.rng).clamp(1e-12, 1.0 - 1e-12)
+        } else {
+            let rho = self.cfg.jitter_corr;
+            let z0 = match self.jitter_z {
+                Some(z) => z,
+                None => sample_std_normal(&mut self.rng),
+            };
+            let z = rho * z0 + (1.0 - rho * rho).sqrt() * sample_std_normal(&mut self.rng);
+            self.jitter_z = Some(z);
+            (0.5 * (1.0 + erf(z * std::f64::consts::FRAC_1_SQRT_2))).clamp(1e-12, 1.0 - 1e-12)
+        };
+        let mu = self.cfg.jitter_mean_ns as f64;
+        let raw = match self.cfg.jitter_dist {
+            JitterDist::Uniform => 2.0 * mu * u,
+            JitterDist::Exp => -mu * (1.0 - u).ln(),
+            JitterDist::Pareto => 2.0 * mu * ((1.0 - u).powf(-1.0 / 3.0) - 1.0),
+        };
+        raw.round().clamp(0.0, u64::MAX as f64) as u64
+    }
+}
+
+fn rand_f64(rng: &mut ChaCha8Rng) -> f64 {
+    ((rng.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+}
+
+fn sample_std_normal(rng: &mut ChaCha8Rng) -> f64 {
+    let u1 = rand_f64(rng).max(1e-12);
+    let u2 = rand_f64(rng);
+    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+}
+
+/// Abramowitz & Stegun 7.1.26 approximation to `erf(x)` (max error < 1.5e-7).
+pub fn erf(x: f64) -> f64 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
+    let y = 1.0
+        - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t
+            + 0.254829592)
+            * t
+            * (-ax * ax).exp();
+    sign * y
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::packet::checksum;
+
+    const ROUTER: [u8; 4] = [100, 64, 0, 1];
+    const PREFIX: ([u8; 4], u8) = ([10, 0, 0, 0], 24);
+
+    fn default_cfg() -> PortConfig {
+        PortConfig {
+            mtu: 1500,
+            blackhole: false,
+            bw_bps: Some(1_000_000_000),
+            delay_ns: 0,
+            jitter_mean_ns: 0,
+            jitter_dist: JitterDist::Exp,
+            jitter_corr: 0.0,
+            buffer_bytes: 512_000,
+            ecn_k_bytes: None,
+            framing: Framing::Ethernet,
+            loss: LossModel::None,
+        }
+    }
+
+    fn pkt(total_len: usize, tos: u8, df: bool) -> Vec<u8> {
+        assert!(total_len >= 20);
+        let mut p = vec![0u8; total_len];
+        p[0] = 0x45;
+        p[1] = tos;
+        p[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+        p[6..8].copy_from_slice(&(if df { 0x4000u16 } else { 0u16 }).to_be_bytes());
+        p[8] = 64;
+        p[9] = 17;
+        p[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        p[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        let c = checksum(&p[..20]);
+        p[10..12].copy_from_slice(&c.to_be_bytes());
+        p
+    }
+
+    #[test]
+    fn erf_symmetry_and_values() {
+        assert!((erf(0.0) - 0.0).abs() < 1e-7);
+        assert!((erf(1.0) - 0.842_700_79).abs() < 1e-6);
+        assert!((erf(-1.0) + 0.842_700_79).abs() < 1e-6);
+        assert!((erf(3.0) - 0.999_977_91).abs() < 1e-6);
+    }
+
+    #[test]
+    fn framing_wire_lengths() {
+        assert_eq!(Framing::Ethernet.wire_len(20), 84);
+        assert_eq!(Framing::Ethernet.wire_len(46), 84);
+        assert_eq!(Framing::Ethernet.wire_len(47), 85);
+        assert_eq!(Framing::Ethernet.wire_len(1500), 1538);
+        assert_eq!(Framing::None.wire_len(20), 20);
+        assert_eq!(Framing::None.wire_len(1500), 1500);
+    }
+
+    #[test]
+    fn exact_rational_accumulator_zero_drift_10k_pkts() {
+        let mut cfg = default_cfg();
+        cfg.bw_bps = Some(10_000_000_000); // 10 Gbps -> 84B = 67.2 ns exactly
+        cfg.buffer_bytes = 10_000_000;
+        let mut port = Port::new("a->b", 1, 0, cfg);
+        let mut id = 0;
+        let mut last = MonoTime(0);
+        for _ in 0..10_000 {
+            let mut p = pkt(46, 0, true); // 84B wire
+            match port.enqueue(&mut p, MonoTime(0), PREFIX, ROUTER, &mut id) {
+                EnqueueOutcome::Deliver { arrive, .. } => last = arrive,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        // 10_000 * 67.2 ns = 672_000 ns with zero truncation drift
+        assert_eq!(last, MonoTime(672_000));
+        assert_eq!(port.stats.serialized_pkts, 10_000);
+        assert_eq!(port.stats.serialized_wire_bytes, 840_000);
+    }
+
+    #[test]
+    fn tail_drop_buffer_and_entry_limit() {
+        let mut cfg = default_cfg();
+        cfg.bw_bps = Some(1_000_000_000);
+        cfg.framing = Framing::None;
+        cfg.buffer_bytes = 250; // fits two 100B packets, third drops
+        let mut port = Port::new("a->b", 0, 0, cfg);
+        let mut id = 0;
+        let mut p1 = pkt(100, 0, true);
+        let mut p2 = pkt(100, 0, true);
+        let mut p3 = pkt(100, 0, true);
+        assert!(matches!(port.enqueue(&mut p1, MonoTime(0), PREFIX, ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
+        assert!(matches!(port.enqueue(&mut p2, MonoTime(0), PREFIX, ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
+        assert_eq!(port.backlog_bytes_at(MonoTime(0)), 200);
+        assert_eq!(port.enqueue(&mut p3, MonoTime(0), PREFIX, ROUTER, &mut id), EnqueueOutcome::Drop(DropReason::Queue));
+        assert_eq!(port.stats.drop_queue, 1);
+
+        // Once p1 departs at 800ns, p3 fits at t = 800ns.
+        assert_eq!(port.backlog_bytes_at(MonoTime(800)), 100);
+        assert!(matches!(port.enqueue(&mut p3, MonoTime(800), PREFIX, ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
+
+        // MAX_BACKLOG_ENTRIES cap
+        let mut cfg2 = default_cfg();
+        cfg2.framing = Framing::None;
+        cfg2.buffer_bytes = u64::MAX;
+        let mut port2 = Port::new("a->b", 0, 0, cfg2);
+        for _ in 0..MAX_BACKLOG_ENTRIES {
+            let mut p = pkt(20, 0, true);
+            assert!(matches!(port2.enqueue(&mut p, MonoTime(0), PREFIX, ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
+        }
+        let mut extra = pkt(20, 0, true);
+        assert_eq!(port2.enqueue(&mut extra, MonoTime(0), PREFIX, ROUTER, &mut id), EnqueueOutcome::Drop(DropReason::Queue));
+    }
+
+    #[test]
+    fn config_transitions_bw_and_down() {
+        let mut cfg = default_cfg();
+        cfg.framing = Framing::None;
+        cfg.bw_bps = Some(8_000_000_000); // 1 B/ns -> 100B = 100 ns
+        let mut port = Port::new("a->b", 0, 0, cfg);
+        let mut id = 0;
+
+        let mut p1 = pkt(100, 0, true);
+        let d1 = match port.enqueue(&mut p1, MonoTime(0), PREFIX, ROUTER, &mut id) {
+            EnqueueOutcome::Deliver { arrive, .. } => arrive,
+            _ => unreachable!(),
+        };
+        assert_eq!(d1, MonoTime(100));
+
+        // Finite -> finite throttle (1 B/ns -> 0.5 B/ns = 4Gbps): p1 keeps 100ns, p2 takes 200ns after 100ns -> 300ns.
+        port.set_bw(Some(4_000_000_000));
+        let mut p2 = pkt(100, 0, true);
+        let d2 = match port.enqueue(&mut p2, MonoTime(10), PREFIX, ROUTER, &mut id) {
+            EnqueueOutcome::Deliver { arrive, .. } => arrive,
+            _ => unreachable!(),
+        };
+        assert_eq!(d2, MonoTime(300));
+        assert_eq!(port.backlog_bytes_at(MonoTime(50)), 200);
+
+        // Finite -> unlimited: honors still-draining busy_until (300ns)
+        port.set_bw(None);
+        let mut p3 = pkt(100, 0, true);
+        let d3 = match port.enqueue(&mut p3, MonoTime(150), PREFIX, ROUTER, &mut id) {
+            EnqueueOutcome::Deliver { arrive, .. } => arrive,
+            _ => unreachable!(),
+        };
+        assert_eq!(d3, MonoTime(300));
+        assert_eq!(port.backlog_bytes_at(MonoTime(150)), 100); // p2 still draining at t=150
+
+        // Unlimited -> finite at t=200 (p2 still draining until 300ns)
+        port.set_bw(Some(8_000_000_000));
+        let mut p4 = pkt(100, 0, true);
+        let d4 = match port.enqueue(&mut p4, MonoTime(200), PREFIX, ROUTER, &mut id) {
+            EnqueueOutcome::Deliver { arrive, .. } => arrive,
+            _ => unreachable!(),
+        };
+        assert_eq!(d4, MonoTime(400));
+
+        // set_down(true) bumps epoch, clears backlog/busy_until/last_arrive
+        let old_epoch = port.epoch();
+        port.set_down(true);
+        assert_ne!(port.epoch(), old_epoch);
+        assert_eq!(port.backlog_bytes_at(MonoTime(0)), 0);
+        let mut p5 = pkt(100, 0, true);
+        assert_eq!(port.enqueue(&mut p5, MonoTime(250), PREFIX, ROUTER, &mut id), EnqueueOutcome::Drop(DropReason::Down));
+        assert_eq!(port.stats.drop_down, 1);
+
+        port.set_down(false);
+        let mut p6 = pkt(100, 0, true);
+        let (d6, ep6) = match port.enqueue(&mut p6, MonoTime(260), PREFIX, ROUTER, &mut id) {
+            EnqueueOutcome::Deliver { arrive, epoch } => (arrive, epoch),
+            _ => unreachable!(),
+        };
+        assert_eq!(ep6, port.epoch());
+        assert_eq!(d6, MonoTime(360)); // busy_until was cleared on down, so starts at t=260
+    }
+
+    #[test]
+    fn determinism_unaffected_by_backlog_queries_and_reset_stats() {
+        let mut cfg = default_cfg();
+        cfg.bw_bps = Some(10_000_000);
+        cfg.buffer_bytes = 4_000;
+        cfg.ecn_k_bytes = Some(1_500);
+        cfg.jitter_mean_ns = 1_000_000;
+        cfg.jitter_corr = 0.6;
+        cfg.loss = LossModel::GilbertElliott { p_bad: 0.1, p_good: 0.3, loss_bad: 0.8, loss_good: 0.02 };
+
+        let mut a = Port::new("a->b", 42, 0, cfg.clone());
+        let mut b = Port::new("a->b", 42, 0, cfg);
+        let mut id_a = 0;
+        let mut id_b = 0;
+
+        for i in 0..500u64 {
+            let t = MonoTime(i * 400_000);
+            let mut pa = pkt(1000, 0b001010_10, true);
+            let mut pb = pa.clone();
+            let oa = a.enqueue(&mut pa, t, PREFIX, ROUTER, &mut id_a);
+            if i % 7 == 0 {
+                let _ = b.backlog_bytes_at(t);
+            }
+            if i % 23 == 0 {
+                b.reset_stats();
+            }
+            let ob = b.enqueue(&mut pb, t, PREFIX, ROUTER, &mut id_b);
+            assert_eq!(oa, ob);
+            assert_eq!(pa, pb);
+        }
+    }
+
+    #[test]
+    fn ecn_thresholds_and_codepoints() {
+        let mut cfg = default_cfg();
+        cfg.framing = Framing::None;
+        cfg.bw_bps = Some(8_000_000_000); // 1 B/ns
+        cfg.buffer_bytes = 200;
+        cfg.ecn_k_bytes = Some(100);
+        let mut port = Port::new("a->b", 0, 0, cfg);
+        let mut id = 0;
+
+        // First packet: backlog = 0 <= 100 -> not marked
+        let mut p1 = pkt(100, 0b101010_10, true);
+        assert!(matches!(port.enqueue(&mut p1, MonoTime(0), PREFIX, ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
+        assert_eq!(p1[1] & 0b11, 0b10);
+
+        // Second packet: backlog = 100 == k (NOT > k!) -> not marked
+        let mut p2 = pkt(100, 0b101010_10, true);
+        assert!(matches!(port.enqueue(&mut p2, MonoTime(0), PREFIX, ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
+        assert_eq!(p2[1] & 0b11, 0b10);
+        assert_eq!(port.stats.ecn_marked, 0);
+
+        // Reset at t=1000ns: queue 101B first so backlog > k (101 > 100), then 50B packet gets marked.
+        let mut p3 = pkt(101, 0, true);
+        assert!(matches!(port.enqueue(&mut p3, MonoTime(1000), PREFIX, ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
+        // Not-ECT (0b00) when backlog=101 > 100 -> untouched
+        let mut p_not_ect = pkt(20, 0b101010_00, true);
+        assert!(matches!(port.enqueue(&mut p_not_ect, MonoTime(1000), PREFIX, ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
+        assert_eq!(p_not_ect[1], 0b101010_00);
+        // ECT(1) (0b01) -> CE (0b11), DSCP preserved, valid checksum
+        let mut p_ect1 = pkt(20, 0b101010_01, true);
+        assert!(matches!(port.enqueue(&mut p_ect1, MonoTime(1000), PREFIX, ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
+        assert_eq!(p_ect1[1], 0b101010_11);
+        assert_eq!(checksum(&p_ect1[..20]), 0);
+        // Already-CE (0b11) -> not recounted
+        let mut p_ce = pkt(20, 0b101010_11, true);
+        assert!(matches!(port.enqueue(&mut p_ce, MonoTime(1000), PREFIX, ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
+        assert_eq!(port.stats.ecn_marked, 1);
+
+        // k == buffer boundary: nothing can have backlog > buffer without tail-dropping
+        let mut cfg_eq = default_cfg();
+        cfg_eq.framing = Framing::None;
+        cfg_eq.buffer_bytes = 200;
+        cfg_eq.ecn_k_bytes = Some(200);
+        let mut port_eq = Port::new("a->b", 0, 0, cfg_eq);
+        for _ in 0..5 {
+            let mut p = pkt(50, 0b000000_10, true);
+            let _ = port_eq.enqueue(&mut p, MonoTime(0), PREFIX, ROUTER, &mut id);
+        }
+        assert_eq!(port_eq.stats.ecn_marked, 0);
+        assert_eq!(port_eq.stats.drop_queue, 1);
+    }
+
+    #[test]
+    fn mtu_and_frag_handling_on_port() {
+        let mut cfg = default_cfg();
+        cfg.mtu = 1200;
+        let mut port = Port::new("a->b", 0, 0, cfg.clone());
+        let mut id = 0;
+
+        let mut big_df = pkt(1300, 0, true);
+        assert!(matches!(port.enqueue(&mut big_df, MonoTime(0), PREFIX, ROUTER, &mut id), EnqueueOutcome::IcmpError(_)));
+        assert_eq!(port.stats.drop_mtu, 1);
+        assert_eq!(port.stats.icmp_generated, 1);
+
+        let mut big_nodf = pkt(1300, 0, false);
+        assert_eq!(port.enqueue(&mut big_nodf, MonoTime(0), PREFIX, ROUTER, &mut id), EnqueueOutcome::Drop(DropReason::Frag));
+        assert_eq!(port.stats.drop_frag, 1);
+
+        cfg.blackhole = true;
+        let mut bh_port = Port::new("a->b", 0, 0, cfg);
+        let mut big_bh = pkt(1300, 0, true);
+        assert_eq!(bh_port.enqueue(&mut big_bh, MonoTime(0), PREFIX, ROUTER, &mut id), EnqueueOutcome::Drop(DropReason::Mtu));
+        assert_eq!(bh_port.stats.drop_mtu, 1);
+        assert_eq!(bh_port.stats.icmp_generated, 0);
+    }
+
+    #[test]
+    fn loss_models_100k_and_capacity_and_rng_isolation() {
+        // 1. Bernoulli 5% over 100k draws
+        let mut cfg = default_cfg();
+        cfg.bw_bps = None;
+        cfg.loss = LossModel::Bernoulli(0.05);
+        let mut p_bern = Port::new("a->b", 123, 0, cfg);
+        let mut id = 0;
+        let mut drops = 0u64;
+        for i in 0..100_000u64 {
+            let mut pk = pkt(64, 0, true);
+            if matches!(p_bern.enqueue(&mut pk, MonoTime(i * 1000), PREFIX, ROUTER, &mut id), EnqueueOutcome::Drop(DropReason::Loss)) {
+                drops += 1;
+            }
+        }
+        let rate = drops as f64 / 100_000.0;
+        assert!((rate - 0.05).abs() < 0.005, "bernoulli rate {rate}");
+
+        // 2. Gilbert-Elliott (p_bad=0.02, p_good=0.20, loss_bad=1.0, loss_good=0.0)
+        // Steady-state loss = 0.02 / 0.22 = 0.0909, mean burst run = 5.0
+        let mut cfg_ge = default_cfg();
+        cfg_ge.bw_bps = None;
+        cfg_ge.loss = LossModel::GilbertElliott { p_bad: 0.02, p_good: 0.20, loss_bad: 1.0, loss_good: 0.0 };
+        let mut p_ge = Port::new("a->b", 999, 0, cfg_ge);
+        let mut drops = 0u64;
+        let mut runs = Vec::new();
+        let mut cur_run = 0u64;
+        for i in 0..100_000u64 {
+            let mut pk = pkt(64, 0, true);
+            if matches!(p_ge.enqueue(&mut pk, MonoTime(i * 1000), PREFIX, ROUTER, &mut id), EnqueueOutcome::Drop(DropReason::Loss)) {
+                drops += 1;
+                cur_run += 1;
+            } else if cur_run > 0 {
+                runs.push(cur_run);
+                cur_run = 0;
+            }
+        }
+        if cur_run > 0 {
+            runs.push(cur_run);
+        }
+        let ge_rate = drops as f64 / 100_000.0;
+        let mean_run = runs.iter().sum::<u64>() as f64 / runs.len() as f64;
+        assert!((ge_rate - (0.02 / 0.22)).abs() < 0.01, "ge rate {ge_rate}");
+        assert!((mean_run - 5.0).abs() < 0.5, "ge mean run {mean_run}");
+
+        // 3. Lost packet still consumes capacity, and does NOT advance last_arrive
+        let mut cfg_cap = default_cfg();
+        cfg_cap.framing = Framing::None;
+        cfg_cap.bw_bps = Some(8_000_000_000); // 1 B/ns
+        cfg_cap.jitter_mean_ns = 10_000;
+        cfg_cap.loss = LossModel::Bernoulli(1.0);
+        let mut p_cap = Port::new("a->b", 7, 0, cfg_cap);
+        let mut pk1 = pkt(100, 0, true);
+        assert_eq!(p_cap.enqueue(&mut pk1, MonoTime(0), PREFIX, ROUTER, &mut id), EnqueueOutcome::Drop(DropReason::Loss));
+        assert_eq!(p_cap.busy_until, MonoTime(100));
+        assert_eq!(p_cap.backlog_bytes_at(MonoTime(0)), 100);
+        assert_eq!(p_cap.stats.serialized_wire_bytes, 100);
+        assert_eq!(p_cap.last_arrive, MonoTime(0));
+        p_cap.cfg.loss = LossModel::None;
+        let mut pk2 = pkt(100, 0, true);
+        if let EnqueueOutcome::Deliver { arrive, .. } = p_cap.enqueue(&mut pk2, MonoTime(0), PREFIX, ROUTER, &mut id) {
+            assert!(arrive >= MonoTime(200));
+        } else {
+            panic!("expected Deliver");
+        }
+
+        // 4. Per-port RNG isolation
+        let mut cfg_iso = default_cfg();
+        cfg_iso.loss = LossModel::Bernoulli(0.5);
+        let mut port0 = Port::new("a->b", 77, 0, cfg_iso.clone());
+        let mut port1_a = Port::new("b->a", 77, 1, cfg_iso.clone());
+        let port1_b = Port::new("b->a", 77, 1, cfg_iso);
+        for i in 0..1000u64 {
+            let mut pk = pkt(64, 0, true);
+            let _ = port0.enqueue(&mut pk, MonoTime(i * 1000), PREFIX, ROUTER, &mut id);
+        }
+        let mut port1_b = port1_b;
+        for i in 0..100u64 {
+            let mut pa = pkt(64, 0, true);
+            let mut pb = pkt(64, 0, true);
+            assert_eq!(
+                port1_a.enqueue(&mut pa, MonoTime(i * 1000), PREFIX, ROUTER, &mut id),
+                port1_b.enqueue(&mut pb, MonoTime(i * 1000), PREFIX, ROUTER, &mut id),
+            );
+        }
+    }
+
+    #[test]
+    fn jitter_distributions_autocorr_and_fifo_clamp() {
+        let mu = 1_000_000.0; // 1 ms
+        let n = 50_000;
+
+        for (dist, exp_p50, exp_p90, exp_p99) in [
+            (JitterDist::Uniform, mu, 1.8 * mu, 1.98 * mu),
+            (JitterDist::Exp, mu * 2.0f64.ln(), mu * 10.0f64.ln(), mu * 100.0f64.ln()),
+            (
+                JitterDist::Pareto,
+                2.0 * mu * (2.0f64.powf(1.0 / 3.0) - 1.0),
+                2.0 * mu * (10.0f64.powf(1.0 / 3.0) - 1.0),
+                2.0 * mu * (100.0f64.powf(1.0 / 3.0) - 1.0),
+            ),
+        ] {
+            let mut cfg = default_cfg();
+            cfg.jitter_mean_ns = mu as u64;
+            cfg.jitter_dist = dist;
+            cfg.jitter_corr = 0.0;
+            let mut port = Port::new("a->b", 55, 0, cfg);
+            let mut vals = Vec::with_capacity(n);
+            for _ in 0..n {
+                vals.push(port.sample_jitter_ns() as f64);
+            }
+            let mean = vals.iter().sum::<f64>() / n as f64;
+            vals.sort_by(|a, b| a.total_cmp(b));
+            let p50 = vals[n * 50 / 100];
+            let p90 = vals[n * 90 / 100];
+            let p99 = vals[n * 99 / 100];
+            assert!((mean - mu).abs() / mu < 0.04, "{dist:?} mean {mean} vs {mu}");
+            assert!((p50 - exp_p50).abs() / exp_p50 < 0.05, "{dist:?} p50 {p50} vs {exp_p50}");
+            assert!((p90 - exp_p90).abs() / exp_p90 < 0.05, "{dist:?} p90 {p90} vs {exp_p90}");
+            assert!((p99 - exp_p99).abs() / exp_p99 < 0.08, "{dist:?} p99 {p99} vs {exp_p99}");
+        }
+
+        // Correlated jitter lag-1 autocorrelation at corr = 0.7
+        let mut cfg_corr = default_cfg();
+        cfg_corr.jitter_mean_ns = mu as u64;
+        cfg_corr.jitter_dist = JitterDist::Exp;
+        cfg_corr.jitter_corr = 0.7;
+        let mut port_c = Port::new("a->b", 88, 0, cfg_corr);
+        let samples: Vec<f64> = (0..n).map(|_| port_c.sample_jitter_ns() as f64).collect();
+        let mean = samples.iter().sum::<f64>() / n as f64;
+        let mut num = 0.0;
+        let mut den = 0.0;
+        for i in 0..(n - 1) {
+            num += (samples[i] - mean) * (samples[i + 1] - mean);
+            den += (samples[i] - mean) * (samples[i] - mean);
+        }
+        let lag1 = num / den;
+        assert!(lag1 > 0.55 && lag1 < 0.80, "lag1 autocorr {lag1}");
+
+        // FIFO clamping under heavy bursty jitter
+        let mut cfg_fifo = default_cfg();
+        cfg_fifo.bw_bps = None;
+        cfg_fifo.jitter_mean_ns = 10_000_000;
+        cfg_fifo.jitter_dist = JitterDist::Exp;
+        let mut port_f = Port::new("a->b", 99, 0, cfg_fifo);
+        let mut id = 0;
+        let mut prev_arrive = MonoTime(0);
+        for i in 0..500u64 {
+            let mut pk = pkt(64, 0, true);
+            if let EnqueueOutcome::Deliver { arrive, .. } =
+                port_f.enqueue(&mut pk, MonoTime(i * 100_000), PREFIX, ROUTER, &mut id)
+            {
+                assert!(arrive >= prev_arrive, "FIFO violated: {arrive:?} < {prev_arrive:?}");
+                prev_arrive = arrive;
+            }
+        }
+        assert!(port_f.stats.jitter_clamped > 0);
+    }
+}

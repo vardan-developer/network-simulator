@@ -150,7 +150,7 @@ fi
 echo
 echo "[2] functional checks"
 SIM=fn
-if ! start_sim "$SIM" --delay 0ms; then
+if ! start_sim "$SIM" --delay 0ms --bw 0; then
     fail "sim '$SIM' did not start"
     cat "$TMP/$SIM.log"
 else
@@ -229,14 +229,14 @@ sleep 2
 has "UDP a->b" "$(cat "$TMP/udp-r.log")" "GOT 1400 from 10.0.0.1"
 
 # A duplicate --sim must be refused and must not disturb the running one.
-OUT="$(timeout 30 "$NETSIM" up --sim "$SIM" --delay 0ms 2>&1)"
+OUT="$(timeout 30 "$NETSIM" up --sim "$SIM" --delay 0ms --bw 0 2>&1)"
 has "duplicate --sim rejected" "$OUT" "already running"
 OUT="$(ex a ping -c 2 -W 2 10.0.0.2 2>&1)"
 has "active sim unaffected by the rejected duplicate" "$OUT" "2 received"
 
 # A second, differently named sim must work at the same time.
 SIM2=fn2
-if start_sim "$SIM2" --delay 5ms; then
+if start_sim "$SIM2" --delay 5ms --bw 0; then
     pass "concurrent sim '$SIM2' started"
     OUT="$(timeout 60 "$NETSIM" exec --sim "$SIM2" a -- ping -c 2 -W 3 10.0.0.2 2>&1)"
     has "concurrent sim '$SIM2' passes traffic" "$OUT" "2 received"
@@ -251,7 +251,7 @@ chk "host /etc/resolv.conf unchanged" "$(md5sum /etc/resolv.conf 2>/dev/null | c
 # Immediate same-name restart.
 stop_sim "$SIM"
 chk "sim '$SIM' exited 0 on Ctrl-C" "$(exitcode "$SIM")" "0"
-if start_sim "$SIM" --delay 0ms; then
+if start_sim "$SIM" --delay 0ms --bw 0; then
     pass "same-name restart works immediately"
     OUT="$(ex a ping -c 2 -W 2 10.0.0.2 2>&1)"
     has "restarted sim passes traffic" "$OUT" "2 received"
@@ -336,7 +336,7 @@ PY
 
 SIM=td
 BASE="${XDG_RUNTIME_DIR:-/tmp/netsim-$(id -u)}/netsim"
-if ! start_sim "$SIM" --delay 0ms --core 3; then
+if ! start_sim "$SIM" --delay 0ms --bw 0 --core 3; then
     fail "teardown sim did not start"
 else
     pass "teardown sim started"
@@ -408,7 +408,7 @@ fi
 # Ctrl-C during startup must leave nothing behind either.
 SIM=early
 rm -f "$TMP/$SIM.log" "$TMP/$SIM.stop"
-python3 "$TMP/ptyrun.py" intel 40 -- "$NETSIM" up --sim "$SIM" --delay 0ms >"$TMP/$SIM.log" 2>&1
+python3 "$TMP/ptyrun.py" intel 40 -- "$NETSIM" up --sim "$SIM" --delay 0ms --bw 0 >"$TMP/$SIM.log" 2>&1
 for _ in $(seq 1 60); do grep -q "EXIT:" "$TMP/$SIM.log" 2>/dev/null && break; sleep 0.25; done
 EC="$(exitcode "$SIM")"
 if [ -z "$EC" ]; then
@@ -429,7 +429,7 @@ RESULTS="$TMP/results.tsv"
 
 cell() { # cell <label> <sim> <delay> <mtu> <spin> <load> <ping_n>
     local label="$1" sim="$2" delay="$3" mtu="$4" spin="$5" load="$6" np="$7"
-    if ! start_sim "$sim" --delay "$delay" --mtu "$mtu" --spin "$spin" --core 3; then
+    if ! start_sim "$sim" --delay "$delay" --bw 0 --mtu "$mtu" --spin "$spin" --core 3; then
         fail "$label: sim did not start"
         return
     fi
