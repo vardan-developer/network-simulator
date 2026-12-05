@@ -1,6 +1,6 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::{RngCore, SeedableRng};
@@ -76,6 +76,7 @@ pub struct PortConfig {
     pub blackhole: bool,
     pub bw_bps: Option<u64>,
     pub delay_ns: u64,
+    pub fwd_delay_ns: u64,
     pub jitter_mean_ns: u64,
     pub jitter_dist: JitterDist,
     pub jitter_corr: f64,
@@ -91,6 +92,8 @@ pub struct PortStats {
     pub rx_bytes: u64,
     pub tx_pkts: u64,
     pub tx_bytes: u64,
+    pub delivered_pkts: u64,
+    pub delivered_bytes: u64,
     pub drop_non_ipv4: u64,
     pub drop_malformed: u64,
     pub drop_no_route: u64,
@@ -120,7 +123,11 @@ struct BacklogEntry {
 }
 
 pub struct Port {
-    pub id: &'static str,
+    pub name: String,
+    pub port_id: usize,
+    pub src_node: usize,
+    pub dst_node: usize,
+    pub cost: u32,
     pub stats: PortStats,
     cfg: PortConfig,
     backlog: VecDeque<BacklogEntry>,
@@ -136,12 +143,24 @@ pub struct Port {
 }
 
 impl Port {
-    pub fn new(id: &'static str, sim_seed: u64, port_id: usize, cfg: PortConfig) -> Self {
+    pub fn new(
+        name: String,
+        port_id: usize,
+        src_node: usize,
+        dst_node: usize,
+        cost: u32,
+        sim_seed: u64,
+        cfg: PortConfig,
+    ) -> Self {
         let mut seed = [0u8; 32];
         seed[..8].copy_from_slice(&sim_seed.to_le_bytes());
         seed[8..16].copy_from_slice(&(port_id as u64).to_le_bytes());
         Port {
-            id,
+            name,
+            port_id,
+            src_node,
+            dst_node,
+            cost,
             stats: PortStats::default(),
             cfg,
             backlog: VecDeque::new(),
@@ -198,7 +217,7 @@ impl Port {
         &mut self,
         pkt: &mut Vec<u8>,
         t: MonoTime,
-        src_prefix: ([u8; 4], u8),
+        broadcast_ips: &HashSet<[u8; 4]>,
         router_ip: [u8; 4],
         icmp_id: &mut u16,
     ) -> EnqueueOutcome {
@@ -219,7 +238,7 @@ impl Port {
             if meta.df && !self.cfg.blackhole {
                 self.stats.drop_mtu += 1;
                 if let Some(icmp) =
-                    build_icmp_frag_needed(pkt, self.cfg.mtu as u16, router_ip, src_prefix, icmp_id)
+                    build_icmp_frag_needed(pkt, self.cfg.mtu as u16, router_ip, broadcast_ips, icmp_id)
                 {
                     self.stats.icmp_generated += 1;
                     return EnqueueOutcome::IcmpError(icmp);
@@ -284,7 +303,11 @@ impl Port {
 
         let jitter_ns = self.sample_jitter_ns();
         let raw_arrive = MonoTime(
-            depart.0.saturating_add(self.cfg.delay_ns).saturating_add(jitter_ns),
+            depart
+                .0
+                .saturating_add(self.cfg.delay_ns)
+                .saturating_add(jitter_ns)
+                .saturating_add(self.cfg.fwd_delay_ns),
         );
         let arrive = if raw_arrive < self.last_arrive {
             self.stats.jitter_clamped += 1;
@@ -371,7 +394,14 @@ mod tests {
     use crate::packet::checksum;
 
     const ROUTER: [u8; 4] = [100, 64, 0, 1];
-    const PREFIX: ([u8; 4], u8) = ([10, 0, 0, 0], 24);
+
+    fn bcast() -> HashSet<[u8; 4]> {
+        HashSet::from([[10, 0, 0, 255]])
+    }
+
+    fn new_port(name: &str, seed: u64, port_id: usize, cfg: PortConfig) -> Port {
+        Port::new(name.to_string(), port_id, 0, 1, 1, seed, cfg)
+    }
 
     fn default_cfg() -> PortConfig {
         PortConfig {
@@ -379,6 +409,7 @@ mod tests {
             blackhole: false,
             bw_bps: Some(1_000_000_000),
             delay_ns: 0,
+            fwd_delay_ns: 0,
             jitter_mean_ns: 0,
             jitter_dist: JitterDist::Exp,
             jitter_corr: 0.0,
@@ -428,12 +459,12 @@ mod tests {
         let mut cfg = default_cfg();
         cfg.bw_bps = Some(10_000_000_000); // 10 Gbps -> 84B = 67.2 ns exactly
         cfg.buffer_bytes = 10_000_000;
-        let mut port = Port::new("a->b", 1, 0, cfg);
+        let mut port = new_port("a->b", 1, 0, cfg);
         let mut id = 0;
         let mut last = MonoTime(0);
         for _ in 0..10_000 {
             let mut p = pkt(46, 0, true); // 84B wire
-            match port.enqueue(&mut p, MonoTime(0), PREFIX, ROUTER, &mut id) {
+            match port.enqueue(&mut p, MonoTime(0), &bcast(), ROUTER, &mut id) {
                 EnqueueOutcome::Deliver { arrive, .. } => last = arrive,
                 other => panic!("unexpected {other:?}"),
             }
@@ -450,32 +481,32 @@ mod tests {
         cfg.bw_bps = Some(1_000_000_000);
         cfg.framing = Framing::None;
         cfg.buffer_bytes = 250; // fits two 100B packets, third drops
-        let mut port = Port::new("a->b", 0, 0, cfg);
+        let mut port = new_port("a->b", 0, 0, cfg);
         let mut id = 0;
         let mut p1 = pkt(100, 0, true);
         let mut p2 = pkt(100, 0, true);
         let mut p3 = pkt(100, 0, true);
-        assert!(matches!(port.enqueue(&mut p1, MonoTime(0), PREFIX, ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
-        assert!(matches!(port.enqueue(&mut p2, MonoTime(0), PREFIX, ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
+        assert!(matches!(port.enqueue(&mut p1, MonoTime(0), &bcast(), ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
+        assert!(matches!(port.enqueue(&mut p2, MonoTime(0), &bcast(), ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
         assert_eq!(port.backlog_bytes_at(MonoTime(0)), 200);
-        assert_eq!(port.enqueue(&mut p3, MonoTime(0), PREFIX, ROUTER, &mut id), EnqueueOutcome::Drop(DropReason::Queue));
+        assert_eq!(port.enqueue(&mut p3, MonoTime(0), &bcast(), ROUTER, &mut id), EnqueueOutcome::Drop(DropReason::Queue));
         assert_eq!(port.stats.drop_queue, 1);
 
         // Once p1 departs at 800ns, p3 fits at t = 800ns.
         assert_eq!(port.backlog_bytes_at(MonoTime(800)), 100);
-        assert!(matches!(port.enqueue(&mut p3, MonoTime(800), PREFIX, ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
+        assert!(matches!(port.enqueue(&mut p3, MonoTime(800), &bcast(), ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
 
         // MAX_BACKLOG_ENTRIES cap
         let mut cfg2 = default_cfg();
         cfg2.framing = Framing::None;
         cfg2.buffer_bytes = u64::MAX;
-        let mut port2 = Port::new("a->b", 0, 0, cfg2);
+        let mut port2 = new_port("a->b", 0, 0, cfg2);
         for _ in 0..MAX_BACKLOG_ENTRIES {
             let mut p = pkt(20, 0, true);
-            assert!(matches!(port2.enqueue(&mut p, MonoTime(0), PREFIX, ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
+            assert!(matches!(port2.enqueue(&mut p, MonoTime(0), &bcast(), ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
         }
         let mut extra = pkt(20, 0, true);
-        assert_eq!(port2.enqueue(&mut extra, MonoTime(0), PREFIX, ROUTER, &mut id), EnqueueOutcome::Drop(DropReason::Queue));
+        assert_eq!(port2.enqueue(&mut extra, MonoTime(0), &bcast(), ROUTER, &mut id), EnqueueOutcome::Drop(DropReason::Queue));
     }
 
     #[test]
@@ -483,11 +514,11 @@ mod tests {
         let mut cfg = default_cfg();
         cfg.framing = Framing::None;
         cfg.bw_bps = Some(8_000_000_000); // 1 B/ns -> 100B = 100 ns
-        let mut port = Port::new("a->b", 0, 0, cfg);
+        let mut port = new_port("a->b", 0, 0, cfg);
         let mut id = 0;
 
         let mut p1 = pkt(100, 0, true);
-        let d1 = match port.enqueue(&mut p1, MonoTime(0), PREFIX, ROUTER, &mut id) {
+        let d1 = match port.enqueue(&mut p1, MonoTime(0), &bcast(), ROUTER, &mut id) {
             EnqueueOutcome::Deliver { arrive, .. } => arrive,
             _ => unreachable!(),
         };
@@ -496,7 +527,7 @@ mod tests {
         // Finite -> finite throttle (1 B/ns -> 0.5 B/ns = 4Gbps): p1 keeps 100ns, p2 takes 200ns after 100ns -> 300ns.
         port.set_bw(Some(4_000_000_000));
         let mut p2 = pkt(100, 0, true);
-        let d2 = match port.enqueue(&mut p2, MonoTime(10), PREFIX, ROUTER, &mut id) {
+        let d2 = match port.enqueue(&mut p2, MonoTime(10), &bcast(), ROUTER, &mut id) {
             EnqueueOutcome::Deliver { arrive, .. } => arrive,
             _ => unreachable!(),
         };
@@ -506,7 +537,7 @@ mod tests {
         // Finite -> unlimited: honors still-draining busy_until (300ns)
         port.set_bw(None);
         let mut p3 = pkt(100, 0, true);
-        let d3 = match port.enqueue(&mut p3, MonoTime(150), PREFIX, ROUTER, &mut id) {
+        let d3 = match port.enqueue(&mut p3, MonoTime(150), &bcast(), ROUTER, &mut id) {
             EnqueueOutcome::Deliver { arrive, .. } => arrive,
             _ => unreachable!(),
         };
@@ -516,7 +547,7 @@ mod tests {
         // Unlimited -> finite at t=200 (p2 still draining until 300ns)
         port.set_bw(Some(8_000_000_000));
         let mut p4 = pkt(100, 0, true);
-        let d4 = match port.enqueue(&mut p4, MonoTime(200), PREFIX, ROUTER, &mut id) {
+        let d4 = match port.enqueue(&mut p4, MonoTime(200), &bcast(), ROUTER, &mut id) {
             EnqueueOutcome::Deliver { arrive, .. } => arrive,
             _ => unreachable!(),
         };
@@ -528,12 +559,12 @@ mod tests {
         assert_ne!(port.epoch(), old_epoch);
         assert_eq!(port.backlog_bytes_at(MonoTime(0)), 0);
         let mut p5 = pkt(100, 0, true);
-        assert_eq!(port.enqueue(&mut p5, MonoTime(250), PREFIX, ROUTER, &mut id), EnqueueOutcome::Drop(DropReason::Down));
+        assert_eq!(port.enqueue(&mut p5, MonoTime(250), &bcast(), ROUTER, &mut id), EnqueueOutcome::Drop(DropReason::Down));
         assert_eq!(port.stats.drop_down, 1);
 
         port.set_down(false);
         let mut p6 = pkt(100, 0, true);
-        let (d6, ep6) = match port.enqueue(&mut p6, MonoTime(260), PREFIX, ROUTER, &mut id) {
+        let (d6, ep6) = match port.enqueue(&mut p6, MonoTime(260), &bcast(), ROUTER, &mut id) {
             EnqueueOutcome::Deliver { arrive, epoch } => (arrive, epoch),
             _ => unreachable!(),
         };
@@ -551,8 +582,8 @@ mod tests {
         cfg.jitter_corr = 0.6;
         cfg.loss = LossModel::GilbertElliott { p_bad: 0.1, p_good: 0.3, loss_bad: 0.8, loss_good: 0.02 };
 
-        let mut a = Port::new("a->b", 42, 0, cfg.clone());
-        let mut b = Port::new("a->b", 42, 0, cfg);
+        let mut a = new_port("a->b", 42, 0, cfg.clone());
+        let mut b = new_port("a->b", 42, 0, cfg);
         let mut id_a = 0;
         let mut id_b = 0;
 
@@ -560,14 +591,14 @@ mod tests {
             let t = MonoTime(i * 400_000);
             let mut pa = pkt(1000, 0b001010_10, true);
             let mut pb = pa.clone();
-            let oa = a.enqueue(&mut pa, t, PREFIX, ROUTER, &mut id_a);
+            let oa = a.enqueue(&mut pa, t, &bcast(), ROUTER, &mut id_a);
             if i % 7 == 0 {
                 let _ = b.backlog_bytes_at(t);
             }
             if i % 23 == 0 {
                 b.reset_stats();
             }
-            let ob = b.enqueue(&mut pb, t, PREFIX, ROUTER, &mut id_b);
+            let ob = b.enqueue(&mut pb, t, &bcast(), ROUTER, &mut id_b);
             assert_eq!(oa, ob);
             assert_eq!(pa, pb);
         }
@@ -580,35 +611,35 @@ mod tests {
         cfg.bw_bps = Some(8_000_000_000); // 1 B/ns
         cfg.buffer_bytes = 200;
         cfg.ecn_k_bytes = Some(100);
-        let mut port = Port::new("a->b", 0, 0, cfg);
+        let mut port = new_port("a->b", 0, 0, cfg);
         let mut id = 0;
 
         // First packet: backlog = 0 <= 100 -> not marked
         let mut p1 = pkt(100, 0b101010_10, true);
-        assert!(matches!(port.enqueue(&mut p1, MonoTime(0), PREFIX, ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
+        assert!(matches!(port.enqueue(&mut p1, MonoTime(0), &bcast(), ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
         assert_eq!(p1[1] & 0b11, 0b10);
 
         // Second packet: backlog = 100 == k (NOT > k!) -> not marked
         let mut p2 = pkt(100, 0b101010_10, true);
-        assert!(matches!(port.enqueue(&mut p2, MonoTime(0), PREFIX, ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
+        assert!(matches!(port.enqueue(&mut p2, MonoTime(0), &bcast(), ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
         assert_eq!(p2[1] & 0b11, 0b10);
         assert_eq!(port.stats.ecn_marked, 0);
 
         // Reset at t=1000ns: queue 101B first so backlog > k (101 > 100), then 50B packet gets marked.
         let mut p3 = pkt(101, 0, true);
-        assert!(matches!(port.enqueue(&mut p3, MonoTime(1000), PREFIX, ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
+        assert!(matches!(port.enqueue(&mut p3, MonoTime(1000), &bcast(), ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
         // Not-ECT (0b00) when backlog=101 > 100 -> untouched
         let mut p_not_ect = pkt(20, 0b101010_00, true);
-        assert!(matches!(port.enqueue(&mut p_not_ect, MonoTime(1000), PREFIX, ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
+        assert!(matches!(port.enqueue(&mut p_not_ect, MonoTime(1000), &bcast(), ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
         assert_eq!(p_not_ect[1], 0b101010_00);
         // ECT(1) (0b01) -> CE (0b11), DSCP preserved, valid checksum
         let mut p_ect1 = pkt(20, 0b101010_01, true);
-        assert!(matches!(port.enqueue(&mut p_ect1, MonoTime(1000), PREFIX, ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
+        assert!(matches!(port.enqueue(&mut p_ect1, MonoTime(1000), &bcast(), ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
         assert_eq!(p_ect1[1], 0b101010_11);
         assert_eq!(checksum(&p_ect1[..20]), 0);
         // Already-CE (0b11) -> not recounted
         let mut p_ce = pkt(20, 0b101010_11, true);
-        assert!(matches!(port.enqueue(&mut p_ce, MonoTime(1000), PREFIX, ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
+        assert!(matches!(port.enqueue(&mut p_ce, MonoTime(1000), &bcast(), ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
         assert_eq!(port.stats.ecn_marked, 1);
 
         // k == buffer boundary: nothing can have backlog > buffer without tail-dropping
@@ -616,10 +647,10 @@ mod tests {
         cfg_eq.framing = Framing::None;
         cfg_eq.buffer_bytes = 200;
         cfg_eq.ecn_k_bytes = Some(200);
-        let mut port_eq = Port::new("a->b", 0, 0, cfg_eq);
+        let mut port_eq = new_port("a->b", 0, 0, cfg_eq);
         for _ in 0..5 {
             let mut p = pkt(50, 0b000000_10, true);
-            let _ = port_eq.enqueue(&mut p, MonoTime(0), PREFIX, ROUTER, &mut id);
+            let _ = port_eq.enqueue(&mut p, MonoTime(0), &bcast(), ROUTER, &mut id);
         }
         assert_eq!(port_eq.stats.ecn_marked, 0);
         assert_eq!(port_eq.stats.drop_queue, 1);
@@ -629,22 +660,22 @@ mod tests {
     fn mtu_and_frag_handling_on_port() {
         let mut cfg = default_cfg();
         cfg.mtu = 1200;
-        let mut port = Port::new("a->b", 0, 0, cfg.clone());
+        let mut port = new_port("a->b", 0, 0, cfg.clone());
         let mut id = 0;
 
         let mut big_df = pkt(1300, 0, true);
-        assert!(matches!(port.enqueue(&mut big_df, MonoTime(0), PREFIX, ROUTER, &mut id), EnqueueOutcome::IcmpError(_)));
+        assert!(matches!(port.enqueue(&mut big_df, MonoTime(0), &bcast(), ROUTER, &mut id), EnqueueOutcome::IcmpError(_)));
         assert_eq!(port.stats.drop_mtu, 1);
         assert_eq!(port.stats.icmp_generated, 1);
 
         let mut big_nodf = pkt(1300, 0, false);
-        assert_eq!(port.enqueue(&mut big_nodf, MonoTime(0), PREFIX, ROUTER, &mut id), EnqueueOutcome::Drop(DropReason::Frag));
+        assert_eq!(port.enqueue(&mut big_nodf, MonoTime(0), &bcast(), ROUTER, &mut id), EnqueueOutcome::Drop(DropReason::Frag));
         assert_eq!(port.stats.drop_frag, 1);
 
         cfg.blackhole = true;
-        let mut bh_port = Port::new("a->b", 0, 0, cfg);
+        let mut bh_port = new_port("a->b", 0, 0, cfg);
         let mut big_bh = pkt(1300, 0, true);
-        assert_eq!(bh_port.enqueue(&mut big_bh, MonoTime(0), PREFIX, ROUTER, &mut id), EnqueueOutcome::Drop(DropReason::Mtu));
+        assert_eq!(bh_port.enqueue(&mut big_bh, MonoTime(0), &bcast(), ROUTER, &mut id), EnqueueOutcome::Drop(DropReason::Mtu));
         assert_eq!(bh_port.stats.drop_mtu, 1);
         assert_eq!(bh_port.stats.icmp_generated, 0);
     }
@@ -655,12 +686,12 @@ mod tests {
         let mut cfg = default_cfg();
         cfg.bw_bps = None;
         cfg.loss = LossModel::Bernoulli(0.05);
-        let mut p_bern = Port::new("a->b", 123, 0, cfg);
+        let mut p_bern = new_port("a->b", 123, 0, cfg);
         let mut id = 0;
         let mut drops = 0u64;
         for i in 0..100_000u64 {
             let mut pk = pkt(64, 0, true);
-            if matches!(p_bern.enqueue(&mut pk, MonoTime(i * 1000), PREFIX, ROUTER, &mut id), EnqueueOutcome::Drop(DropReason::Loss)) {
+            if matches!(p_bern.enqueue(&mut pk, MonoTime(i * 1000), &bcast(), ROUTER, &mut id), EnqueueOutcome::Drop(DropReason::Loss)) {
                 drops += 1;
             }
         }
@@ -672,13 +703,13 @@ mod tests {
         let mut cfg_ge = default_cfg();
         cfg_ge.bw_bps = None;
         cfg_ge.loss = LossModel::GilbertElliott { p_bad: 0.02, p_good: 0.20, loss_bad: 1.0, loss_good: 0.0 };
-        let mut p_ge = Port::new("a->b", 999, 0, cfg_ge);
+        let mut p_ge = new_port("a->b", 999, 0, cfg_ge);
         let mut drops = 0u64;
         let mut runs = Vec::new();
         let mut cur_run = 0u64;
         for i in 0..100_000u64 {
             let mut pk = pkt(64, 0, true);
-            if matches!(p_ge.enqueue(&mut pk, MonoTime(i * 1000), PREFIX, ROUTER, &mut id), EnqueueOutcome::Drop(DropReason::Loss)) {
+            if matches!(p_ge.enqueue(&mut pk, MonoTime(i * 1000), &bcast(), ROUTER, &mut id), EnqueueOutcome::Drop(DropReason::Loss)) {
                 drops += 1;
                 cur_run += 1;
             } else if cur_run > 0 {
@@ -700,16 +731,16 @@ mod tests {
         cfg_cap.bw_bps = Some(8_000_000_000); // 1 B/ns
         cfg_cap.jitter_mean_ns = 10_000;
         cfg_cap.loss = LossModel::Bernoulli(1.0);
-        let mut p_cap = Port::new("a->b", 7, 0, cfg_cap);
+        let mut p_cap = new_port("a->b", 7, 0, cfg_cap);
         let mut pk1 = pkt(100, 0, true);
-        assert_eq!(p_cap.enqueue(&mut pk1, MonoTime(0), PREFIX, ROUTER, &mut id), EnqueueOutcome::Drop(DropReason::Loss));
+        assert_eq!(p_cap.enqueue(&mut pk1, MonoTime(0), &bcast(), ROUTER, &mut id), EnqueueOutcome::Drop(DropReason::Loss));
         assert_eq!(p_cap.busy_until, MonoTime(100));
         assert_eq!(p_cap.backlog_bytes_at(MonoTime(0)), 100);
         assert_eq!(p_cap.stats.serialized_wire_bytes, 100);
         assert_eq!(p_cap.last_arrive, MonoTime(0));
         p_cap.cfg.loss = LossModel::None;
         let mut pk2 = pkt(100, 0, true);
-        if let EnqueueOutcome::Deliver { arrive, .. } = p_cap.enqueue(&mut pk2, MonoTime(0), PREFIX, ROUTER, &mut id) {
+        if let EnqueueOutcome::Deliver { arrive, .. } = p_cap.enqueue(&mut pk2, MonoTime(0), &bcast(), ROUTER, &mut id) {
             assert!(arrive >= MonoTime(200));
         } else {
             panic!("expected Deliver");
@@ -718,20 +749,20 @@ mod tests {
         // 4. Per-port RNG isolation
         let mut cfg_iso = default_cfg();
         cfg_iso.loss = LossModel::Bernoulli(0.5);
-        let mut port0 = Port::new("a->b", 77, 0, cfg_iso.clone());
-        let mut port1_a = Port::new("b->a", 77, 1, cfg_iso.clone());
-        let port1_b = Port::new("b->a", 77, 1, cfg_iso);
+        let mut port0 = new_port("a->b", 77, 0, cfg_iso.clone());
+        let mut port1_a = new_port("b->a", 77, 1, cfg_iso.clone());
+        let port1_b = new_port("b->a", 77, 1, cfg_iso);
         for i in 0..1000u64 {
             let mut pk = pkt(64, 0, true);
-            let _ = port0.enqueue(&mut pk, MonoTime(i * 1000), PREFIX, ROUTER, &mut id);
+            let _ = port0.enqueue(&mut pk, MonoTime(i * 1000), &bcast(), ROUTER, &mut id);
         }
         let mut port1_b = port1_b;
         for i in 0..100u64 {
             let mut pa = pkt(64, 0, true);
             let mut pb = pkt(64, 0, true);
             assert_eq!(
-                port1_a.enqueue(&mut pa, MonoTime(i * 1000), PREFIX, ROUTER, &mut id),
-                port1_b.enqueue(&mut pb, MonoTime(i * 1000), PREFIX, ROUTER, &mut id),
+                port1_a.enqueue(&mut pa, MonoTime(i * 1000), &bcast(), ROUTER, &mut id),
+                port1_b.enqueue(&mut pb, MonoTime(i * 1000), &bcast(), ROUTER, &mut id),
             );
         }
     }
@@ -755,7 +786,7 @@ mod tests {
             cfg.jitter_mean_ns = mu as u64;
             cfg.jitter_dist = dist;
             cfg.jitter_corr = 0.0;
-            let mut port = Port::new("a->b", 55, 0, cfg);
+            let mut port = new_port("a->b", 55, 0, cfg);
             let mut vals = Vec::with_capacity(n);
             for _ in 0..n {
                 vals.push(port.sample_jitter_ns() as f64);
@@ -776,7 +807,7 @@ mod tests {
         cfg_corr.jitter_mean_ns = mu as u64;
         cfg_corr.jitter_dist = JitterDist::Exp;
         cfg_corr.jitter_corr = 0.7;
-        let mut port_c = Port::new("a->b", 88, 0, cfg_corr);
+        let mut port_c = new_port("a->b", 88, 0, cfg_corr);
         let samples: Vec<f64> = (0..n).map(|_| port_c.sample_jitter_ns() as f64).collect();
         let mean = samples.iter().sum::<f64>() / n as f64;
         let mut num = 0.0;
@@ -793,18 +824,41 @@ mod tests {
         cfg_fifo.bw_bps = None;
         cfg_fifo.jitter_mean_ns = 10_000_000;
         cfg_fifo.jitter_dist = JitterDist::Exp;
-        let mut port_f = Port::new("a->b", 99, 0, cfg_fifo);
+        let mut port_f = new_port("a->b", 99, 0, cfg_fifo);
         let mut id = 0;
         let mut prev_arrive = MonoTime(0);
         for i in 0..500u64 {
             let mut pk = pkt(64, 0, true);
             if let EnqueueOutcome::Deliver { arrive, .. } =
-                port_f.enqueue(&mut pk, MonoTime(i * 100_000), PREFIX, ROUTER, &mut id)
+                port_f.enqueue(&mut pk, MonoTime(i * 100_000), &bcast(), ROUTER, &mut id)
             {
                 assert!(arrive >= prev_arrive, "FIFO violated: {arrive:?} < {prev_arrive:?}");
                 prev_arrive = arrive;
             }
         }
         assert!(port_f.stats.jitter_clamped > 0);
+    }
+
+    #[test]
+    fn fwd_delay_added_before_fifo_clamp() {
+        let mut cfg = default_cfg();
+        cfg.bw_bps = None;
+        cfg.delay_ns = 1_000;
+        cfg.fwd_delay_ns = 5_000;
+        cfg.jitter_mean_ns = 20_000;
+        cfg.jitter_dist = JitterDist::Exp;
+        let mut port = new_port("a->r1", 11, 0, cfg);
+        let mut id = 0;
+        let b = bcast();
+        let mut prev = MonoTime(0);
+        for i in 0..50u64 {
+            let mut pk = pkt(64, 0, true);
+            let t = MonoTime(i * 1_000);
+            if let EnqueueOutcome::Deliver { arrive, .. } = port.enqueue(&mut pk, t, &b, ROUTER, &mut id) {
+                assert!(arrive.0 >= t.0 + 1_000 + 5_000);
+                assert!(arrive >= prev);
+                prev = arrive;
+            }
+        }
     }
 }

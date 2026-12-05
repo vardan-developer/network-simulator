@@ -1,5 +1,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use std::collections::HashSet;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PktErr {
     NonIpv4,
@@ -11,6 +13,7 @@ pub struct Ipv4Meta {
     pub ihl: usize,
     pub total_len: usize,
     pub df: bool,
+    pub mf: bool,
     pub frag_offset: u16,
     pub proto: u8,
     pub src: [u8; 4],
@@ -32,11 +35,24 @@ pub fn parse_ipv4(pkt: &[u8]) -> Result<Ipv4Meta, PktErr> {
         ihl,
         total_len,
         df: (flags_frag & 0x4000) != 0,
+        mf: (flags_frag & 0x2000) != 0,
         frag_offset: flags_frag & 0x1fff,
         proto: pkt[9],
         src: [pkt[12], pkt[13], pkt[14], pkt[15]],
         dst: [pkt[16], pkt[17], pkt[18], pkt[19]],
     })
+}
+
+/// Decrement IPv4 TTL and incrementally fix header checksum; returns `false` if TTL <= 1.
+pub fn decrement_ttl(pkt: &mut [u8]) -> bool {
+    if pkt.len() < 20 || pkt[8] <= 1 {
+        return false;
+    }
+    let old_word = u16::from_be_bytes([pkt[8], pkt[9]]);
+    pkt[8] -= 1;
+    let new_word = u16::from_be_bytes([pkt[8], pkt[9]]);
+    update_ipv4_checksum_word(pkt, old_word, new_word);
+    true
 }
 
 /// RFC 1071 one's-complement checksum (handles an odd trailing byte).
@@ -77,26 +93,33 @@ pub fn mark_ecn_ce(pkt: &mut [u8]) -> bool {
     true
 }
 
-fn is_multicast(ip: [u8; 4]) -> bool {
+pub fn is_multicast(ip: [u8; 4]) -> bool {
     (ip[0] & 0xf0) == 0xe0
 }
 
-fn is_directed_broadcast(ip: [u8; 4], prefix: ([u8; 4], u8)) -> bool {
-    let (net, len) = prefix;
-    if len >= 31 {
-        return false;
-    }
-    let mask = if len == 0 { 0u32 } else { !0u32 << (32 - len) };
-    let bcast = (u32::from_be_bytes(net) & mask) | !mask;
-    u32::from_be_bytes(ip) == bcast
+fn build_icmp_outer_ipv4(total_len: u16, router_ip: [u8; 4], dst_ip: [u8; 4], icmp_id: &mut u16) -> Vec<u8> {
+    let id = *icmp_id;
+    *icmp_id = icmp_id.wrapping_add(1);
+    let mut out = Vec::with_capacity(total_len as usize);
+    out.extend_from_slice(&[0x45, 0x00]);
+    out.extend_from_slice(&total_len.to_be_bytes());
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&[0x00, 0x00, 64, 1, 0x00, 0x00]);
+    out.extend_from_slice(&router_ip);
+    out.extend_from_slice(&dst_ip);
+    let ip_cksum = checksum(&out[..20]);
+    out[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
+    out
 }
 
-/// Build an RFC 1812 ICMP Fragmentation Needed (`type=3, code=4`) packet, or `None` if suppressed.
-pub fn build_icmp_frag_needed(
+/// Build an RFC 1812 ICMP error packet, or `None` if suppressed.
+pub fn build_icmp_error(
     pkt: &[u8],
-    next_mtu: u16,
+    icmp_type: u8,
+    icmp_code: u8,
+    rest_of_hdr: [u8; 4],
     router_ip: [u8; 4],
-    src_prefix: ([u8; 4], u8),
+    broadcast_ips: &HashSet<[u8; 4]>,
     icmp_id: &mut u16,
 ) -> Option<Vec<u8>> {
     let meta = parse_ipv4(pkt).ok()?;
@@ -110,11 +133,11 @@ pub fn build_icmp_frag_needed(
         || src[0] == 127
         || is_multicast(src)
         || src == [255, 255, 255, 255]
-        || is_directed_broadcast(src, src_prefix)
+        || broadcast_ips.contains(&src)
     {
         return None;
     }
-    if is_multicast(dst) || dst == [255, 255, 255, 255] || is_directed_broadcast(dst, src_prefix) {
+    if is_multicast(dst) || dst == [255, 255, 255, 255] || broadcast_ips.contains(&dst) {
         return None;
     }
     if meta.proto == 1 && (pkt.len() <= meta.ihl || matches!(pkt[meta.ihl], 3 | 4 | 5 | 11 | 12)) {
@@ -124,22 +147,59 @@ pub fn build_icmp_frag_needed(
     let qlen = pkt.len().min(meta.ihl + 8);
     let quote = &pkt[..qlen];
     let total_len = (20 + 8 + qlen) as u16;
-    let id = *icmp_id;
-    *icmp_id = icmp_id.wrapping_add(1);
-
-    let mut out = Vec::with_capacity(total_len as usize);
-    out.extend_from_slice(&[0x45, 0x00]);
-    out.extend_from_slice(&total_len.to_be_bytes());
-    out.extend_from_slice(&id.to_be_bytes());
-    out.extend_from_slice(&[0x00, 0x00, 64, 1, 0x00, 0x00]);
-    out.extend_from_slice(&router_ip);
-    out.extend_from_slice(&src);
-    let ip_cksum = checksum(&out[..20]);
-    out[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
-
-    out.extend_from_slice(&[3, 4, 0, 0, 0, 0]);
-    out.extend_from_slice(&next_mtu.to_be_bytes());
+    let mut out = build_icmp_outer_ipv4(total_len, router_ip, src, icmp_id);
+    out.extend_from_slice(&[icmp_type, icmp_code, 0, 0]);
+    out.extend_from_slice(&rest_of_hdr);
     out.extend_from_slice(quote);
+    let icmp_cksum = checksum(&out[20..]);
+    out[22..24].copy_from_slice(&icmp_cksum.to_be_bytes());
+    Some(out)
+}
+
+/// Build an RFC 1812 ICMP Fragmentation Needed (`type=3, code=4`) packet, or `None` if suppressed.
+pub fn build_icmp_frag_needed(
+    pkt: &[u8],
+    next_mtu: u16,
+    router_ip: [u8; 4],
+    broadcast_ips: &HashSet<[u8; 4]>,
+    icmp_id: &mut u16,
+) -> Option<Vec<u8>> {
+    build_icmp_error(
+        pkt,
+        3,
+        4,
+        [0, 0, (next_mtu >> 8) as u8, next_mtu as u8],
+        router_ip,
+        broadcast_ips,
+        icmp_id,
+    )
+}
+
+/// Build an ICMP Echo Reply (`type=0, code=0`) for a valid unfragmented Echo Request.
+pub fn build_icmp_echo_reply(pkt: &[u8], router_ip: [u8; 4], icmp_id: &mut u16) -> Option<Vec<u8>> {
+    let meta = parse_ipv4(pkt).ok()?;
+    let pkt = &pkt[..meta.total_len];
+    if checksum(&pkt[..meta.ihl]) != 0 {
+        return None;
+    }
+    if meta.proto != 1 || meta.mf || meta.frag_offset != 0 || pkt.len() < meta.ihl + 8 {
+        return None;
+    }
+    if pkt[meta.ihl] != 8 || pkt[meta.ihl + 1] != 0 {
+        return None;
+    }
+    if checksum(&pkt[meta.ihl..]) != 0 {
+        return None;
+    }
+    let src = meta.src;
+    if src[0] == 0 || src[0] == 127 || is_multicast(src) || src == [255, 255, 255, 255] {
+        return None;
+    }
+    let icmp_rest = &pkt[meta.ihl + 4..];
+    let total_len = (20 + 4 + icmp_rest.len()) as u16;
+    let mut out = build_icmp_outer_ipv4(total_len, router_ip, src, icmp_id);
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(icmp_rest);
     let icmp_cksum = checksum(&out[20..]);
     out[22..24].copy_from_slice(&icmp_cksum.to_be_bytes());
     Some(out)
@@ -150,7 +210,10 @@ mod tests {
     use super::*;
 
     const ROUTER: [u8; 4] = [100, 64, 0, 1];
-    const PREFIX: ([u8; 4], u8) = ([10, 0, 0, 0], 24);
+
+    fn bcast_set() -> HashSet<[u8; 4]> {
+        HashSet::from([[10, 0, 0, 255], [192, 168, 1, 255]])
+    }
 
     fn make_ipv4(ihl_words: u8, tos: u8, flags_frag: u16, proto: u8, src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
         let ihl = (ihl_words as usize) * 4;
@@ -276,9 +339,10 @@ mod tests {
     #[test]
     fn icmp_frag_needed_rfc1812_generation_and_suppression() {
         let mut id = 0xffffu16;
+        let bcast = bcast_set();
         // Normal TCP-like packet with IP options (ihl=28) and >8B payload
         let pkt = make_ipv4(7, 0, 0x4000, 6, [10, 0, 0, 1], [10, 0, 0, 2], b"0123456789abcdef");
-        let icmp = build_icmp_frag_needed(&pkt, 1200, ROUTER, PREFIX, &mut id).unwrap();
+        let icmp = build_icmp_frag_needed(&pkt, 1200, ROUTER, &bcast, &mut id).unwrap();
         assert_eq!(id, 0); // wrapped from 0xffff
         assert_eq!(icmp.len(), 20 + 8 + 28 + 8);
         assert_eq!(checksum(&icmp[..20]), 0);
@@ -292,53 +356,140 @@ mod tests {
 
         // Odd & short quote (total_len = 25)
         let short_odd = make_ipv4(5, 0, 0x4000, 17, [10, 0, 0, 1], [10, 0, 0, 2], b"12345");
-        let icmp_odd = build_icmp_frag_needed(&short_odd, 1200, ROUTER, PREFIX, &mut id).unwrap();
+        let icmp_odd = build_icmp_frag_needed(&short_odd, 1200, ROUTER, &bcast, &mut id).unwrap();
         assert_eq!(icmp_odd.len(), 20 + 8 + 25);
         assert_eq!(checksum(&icmp_odd[..20]), 0);
         assert_eq!(checksum(&icmp_odd[20..]), 0);
 
         // First fragment (MF=1, frag_offset=0) IS allowed
         let first_frag = make_ipv4(5, 0, 0x6000, 17, [10, 0, 0, 1], [10, 0, 0, 2], b"1234567890");
-        assert!(build_icmp_frag_needed(&first_frag, 1200, ROUTER, PREFIX, &mut id).is_some());
+        assert!(parse_ipv4(&first_frag).unwrap().mf);
+        assert!(build_icmp_frag_needed(&first_frag, 1200, ROUTER, &bcast, &mut id).is_some());
 
         // ICMP echo request (type=8) IS allowed
         let echo = make_ipv4(5, 0, 0x4000, 1, [10, 0, 0, 1], [10, 0, 0, 2], &[8, 0, 0, 0, 0, 1, 0, 1]);
-        assert!(build_icmp_frag_needed(&echo, 1200, ROUTER, PREFIX, &mut id).is_some());
+        assert!(build_icmp_frag_needed(&echo, 1200, ROUTER, &bcast, &mut id).is_some());
 
         // Suppressions:
         // 1. Non-initial fragment (frag_offset != 0)
         let non_first = make_ipv4(5, 0, 0x4001, 17, [10, 0, 0, 1], [10, 0, 0, 2], b"1234567890");
-        assert!(build_icmp_frag_needed(&non_first, 1200, ROUTER, PREFIX, &mut id).is_none());
+        assert!(build_icmp_frag_needed(&non_first, 1200, ROUTER, &bcast, &mut id).is_none());
 
         // 2. Bad IPv4 header checksum
         let mut bad_ck = pkt.clone();
         bad_ck[10] ^= 0x01;
-        assert!(build_icmp_frag_needed(&bad_ck, 1200, ROUTER, PREFIX, &mut id).is_none());
+        assert!(build_icmp_frag_needed(&bad_ck, 1200, ROUTER, &bcast, &mut id).is_none());
 
         // 3. ICMP errors (3,4,5,11,12) and missing ICMP type
         for t in [3u8, 4, 5, 11, 12] {
             let err_pkt = make_ipv4(5, 0, 0x4000, 1, [10, 0, 0, 1], [10, 0, 0, 2], &[t, 0, 0, 0, 0, 0, 0, 0]);
-            assert!(build_icmp_frag_needed(&err_pkt, 1200, ROUTER, PREFIX, &mut id).is_none());
+            assert!(build_icmp_frag_needed(&err_pkt, 1200, ROUTER, &bcast, &mut id).is_none());
         }
         let no_icmp_type = make_ipv4(5, 0, 0x4000, 1, [10, 0, 0, 1], [10, 0, 0, 2], &[]);
-        assert!(build_icmp_frag_needed(&no_icmp_type, 1200, ROUTER, PREFIX, &mut id).is_none());
+        assert!(build_icmp_frag_needed(&no_icmp_type, 1200, ROUTER, &bcast, &mut id).is_none());
 
-        // 4. Invalid src IPs
+        // 4. Invalid src IPs (including topology broadcast_ips)
         for bad_src in [
             [0, 1, 2, 3],
             [127, 0, 0, 1],
             [224, 0, 0, 1],
             [255, 255, 255, 255],
             [10, 0, 0, 255],
+            [192, 168, 1, 255],
         ] {
             let p = make_ipv4(5, 0, 0x4000, 6, bad_src, [10, 0, 0, 2], b"12345678");
-            assert!(build_icmp_frag_needed(&p, 1200, ROUTER, PREFIX, &mut id).is_none());
+            assert!(build_icmp_frag_needed(&p, 1200, ROUTER, &bcast, &mut id).is_none());
         }
 
-        // 5. Invalid dst IPs
-        for bad_dst in [[224, 0, 0, 1], [255, 255, 255, 255], [10, 0, 0, 255]] {
+        // 5. Invalid dst IPs (including topology broadcast_ips)
+        for bad_dst in [[224, 0, 0, 1], [255, 255, 255, 255], [10, 0, 0, 255], [192, 168, 1, 255]] {
             let p = make_ipv4(5, 0, 0x4000, 6, [10, 0, 0, 1], bad_dst, b"12345678");
-            assert!(build_icmp_frag_needed(&p, 1200, ROUTER, PREFIX, &mut id).is_none());
+            assert!(build_icmp_frag_needed(&p, 1200, ROUTER, &bcast, &mut id).is_none());
         }
+    }
+
+    #[test]
+    fn decrement_ttl_matches_full_checksum_including_options() {
+        for &ihl_words in &[5u8, 7u8] {
+            let mut p = make_ipv4(ihl_words, 0, 0x4000, 17, [10, 0, 0, 1], [10, 0, 0, 2], b"hi");
+            p[8] = 2;
+            p[10..12].copy_from_slice(&[0, 0]);
+            let c = checksum(&p[..ihl_words as usize * 4]);
+            p[10..12].copy_from_slice(&c.to_be_bytes());
+
+            assert!(decrement_ttl(&mut p));
+            assert_eq!(p[8], 1);
+            assert_eq!(checksum(&p[..ihl_words as usize * 4]), 0);
+
+            assert!(!decrement_ttl(&mut p));
+            assert_eq!(p[8], 1);
+            p[8] = 0;
+            assert!(!decrement_ttl(&mut p));
+        }
+    }
+
+    #[test]
+    fn icmp_error_types_and_echo_reply_validation() {
+        let mut id = 10u16;
+        let bcast = bcast_set();
+        let udp = make_ipv4(5, 0, 0x4000, 17, [192, 168, 1, 20], ROUTER, b"0123456789");
+        for (t, c) in [(11u8, 0u8), (3, 0), (3, 3), (3, 2)] {
+            let err = build_icmp_error(&udp, t, c, [0; 4], ROUTER, &bcast, &mut id).unwrap();
+            assert_eq!(err[8], 64);
+            assert_eq!(checksum(&err[..20]), 0);
+            assert_eq!(checksum(&err[20..]), 0);
+            assert_eq!(err[20], t);
+            assert_eq!(err[21], c);
+            assert_eq!(&err[28..], &udp[..28]);
+        }
+
+        // Valid Echo Request -> Echo Reply with TTL 64 and identical id/seq/payload
+        let mut echo_payload = vec![8, 0, 0, 0, 0x12, 0x34, 0x00, 0x05, b'a', b'b', b'c'];
+        let ec = checksum(&echo_payload);
+        echo_payload[2..4].copy_from_slice(&ec.to_be_bytes());
+        let mut echo_pkt = make_ipv4(5, 0, 0x4000, 1, [10, 0, 0, 1], ROUTER, &echo_payload);
+        echo_pkt[8] = 1; // TTL=1 at switch local delivery must STILL produce TTL=64 reply
+        echo_pkt[10..12].copy_from_slice(&[0, 0]);
+        let ic = checksum(&echo_pkt[..20]);
+        echo_pkt[10..12].copy_from_slice(&ic.to_be_bytes());
+
+        let reply = build_icmp_echo_reply(&echo_pkt, ROUTER, &mut id).unwrap();
+        assert_eq!(reply[8], 64);
+        assert_eq!(checksum(&reply[..20]), 0);
+        assert_eq!(checksum(&reply[20..]), 0);
+        assert_eq!(reply[20], 0);
+        assert_eq!(reply[21], 0);
+        assert_eq!(&reply[24..], &echo_payload[4..]);
+
+        // Bad IPv4 checksum -> None
+        let mut bad_ip = echo_pkt.clone();
+        bad_ip[10] ^= 0xff;
+        assert!(build_icmp_echo_reply(&bad_ip, ROUTER, &mut id).is_none());
+
+        // Bad ICMP checksum -> None
+        let mut bad_icmp = echo_pkt.clone();
+        bad_icmp[22] ^= 0xff;
+        assert!(build_icmp_echo_reply(&bad_icmp, ROUTER, &mut id).is_none());
+
+        // Fragmented Echo (MF=1 or offset != 0) -> None
+        let frag_mf = make_ipv4(5, 0, 0x2000, 1, [10, 0, 0, 1], ROUTER, &echo_payload);
+        assert!(build_icmp_echo_reply(&frag_mf, ROUTER, &mut id).is_none());
+        let frag_off = make_ipv4(5, 0, 0x0001, 1, [10, 0, 0, 1], ROUTER, &echo_payload);
+        assert!(build_icmp_echo_reply(&frag_off, ROUTER, &mut id).is_none());
+
+        // Echo Reply (type=0) or ICMP error (type=3) or non-zero Echo code -> None
+        let mut echo_rep = echo_payload.clone();
+        echo_rep[0] = 0;
+        echo_rep[2..4].copy_from_slice(&[0, 0]);
+        let rc = checksum(&echo_rep);
+        echo_rep[2..4].copy_from_slice(&rc.to_be_bytes());
+        assert!(build_icmp_echo_reply(&make_ipv4(5, 0, 0, 1, [10, 0, 0, 1], ROUTER, &echo_rep), ROUTER, &mut id).is_none());
+
+        let mut bad_code = echo_payload.clone();
+        bad_code[1] = 1;
+        bad_code[2..4].copy_from_slice(&[0, 0]);
+        let bc = checksum(&bad_code);
+        bad_code[2..4].copy_from_slice(&bc.to_be_bytes());
+        assert!(build_icmp_echo_reply(&make_ipv4(5, 0, 0, 1, [10, 0, 0, 1], ROUTER, &bad_code), ROUTER, &mut id).is_none());
     }
 }

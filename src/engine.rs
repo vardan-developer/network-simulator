@@ -1,32 +1,25 @@
-use std::cmp::Ordering;
-use std::collections::BinaryHeap;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
 use serde_json::json;
 
+use crate::Res;
 use crate::control::{CtrlReq, CtrlRsp};
-use crate::packet::{PktErr, parse_ipv4};
-use crate::port::{EnqueueOutcome, MonoTime, Port, PortConfig};
-use crate::{IPS, MACHINES, Res, io_err};
-
-const M2_ROUTER_IP: [u8; 4] = [100, 64, 0, 1];
-const M2_PREFIX: ([u8; 4], u8) = ([10, 0, 0, 0], 24);
+use crate::io_err;
+use crate::port::MonoTime;
+use crate::sim::{DeliverKind, Sim, SimEvent, StepOutcome, WriteOutcome};
+use crate::topo::{NodeKind, Topology, fmt_ip};
 
 pub(crate) struct Args {
-    pub tun: [i32; 2],
-    pub net: [i32; 2],
-    pub uts: [i32; 2],
+    pub tun: Vec<i32>,
+    pub net: Vec<i32>,
+    pub uts: Vec<i32>,
     pub user: i32,
     pub sig_fd: i32,
     pub ctrl_efd: i32,
-    pub seed: u64,
-    pub spin_ns: u64,
-    pub mtu: usize,
-    pub port_cfgs: [PortConfig; 2],
+    pub topo: Topology,
     pub max_inflight_bytes: u64,
-    pub core: Option<u32>,
     pub run_id: String,
     pub cgroup_dir: Option<PathBuf>,
     pub run_dir: PathBuf,
@@ -41,41 +34,6 @@ fn clock_ns() -> u64 {
 
 fn mono_now() -> MonoTime {
     MonoTime(clock_ns())
-}
-
-enum Event {
-    Ingress { src: usize, pkt: Vec<u8> },
-    Deliver { port: usize, dst: usize, at: MonoTime, epoch: u64, pkt: Vec<u8> },
-    LocalDeliver { src_port: usize, dst: usize, at: MonoTime, pkt: Vec<u8> },
-    Control(CtrlReq),
-}
-
-/// Ordered by `(at, seq)` only, so `Event` itself needs no `Ord`. The comparison is
-/// reversed because `BinaryHeap` pops the greatest element.
-struct HeapItem {
-    at: MonoTime,
-    seq: u64,
-    ev: Event,
-}
-
-impl PartialEq for HeapItem {
-    fn eq(&self, other: &Self) -> bool {
-        self.at == other.at && self.seq == other.seq
-    }
-}
-
-impl Eq for HeapItem {}
-
-impl PartialOrd for HeapItem {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for HeapItem {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other.at.cmp(&self.at).then(other.seq.cmp(&self.seq))
-    }
 }
 
 /// Log-linear buckets: 1us over 0..1ms, 10us over 1..10ms, 100us over 10..100ms,
@@ -109,7 +67,6 @@ impl LatenessHist {
         self.max_ns = self.max_ns.max(ns);
     }
 
-    /// Upper edge of the bucket holding the `p`-th sample, or None with no samples.
     fn pct(&self, p: u64) -> Option<u64> {
         if self.samples == 0 {
             return None;
@@ -126,7 +83,6 @@ impl LatenessHist {
     }
 }
 
-/// Upper edge (exclusive) of bucket `i`, in ns.
 fn edge(i: usize) -> u64 {
     let mut start = 0u64;
     for s in 0..5 {
@@ -144,24 +100,15 @@ fn edge(i: usize) -> u64 {
     u64::MAX
 }
 
-const TOKEN_SIG: u64 = 1;
-const TOKEN_TIMER: u64 = 2;
-const TOKEN_CTRL: u64 = 3;
-const TOKEN_TUN_A: u64 = 4;
-const TOKEN_TUN_B: u64 = 5;
+const TOKEN_SIG: u64 = 0;
+const TOKEN_TIMER: u64 = 1;
+const TOKEN_CTRL: u64 = 2;
+const TOKEN_TUN_BASE: u64 = 100;
 const MAX_PACKET: usize = 65_536;
-const MAX_INFLIGHT_PKTS: u64 = 65_536;
 
 struct Engine {
     args: Args,
-    ports: [Port; 2],
-    peer: [[u8; 4]; 2],
-    icmp_id: u16,
-    heap: BinaryHeap<HeapItem>,
-    seq: u64,
-    inflight_bytes: u64,
-    inflight_pkts: u64,
-    max_heap_len: usize,
+    sim: Sim<CtrlReq>,
     late: LatenessHist,
     start: u64,
     accepting_exec: bool,
@@ -172,22 +119,51 @@ struct Engine {
     rsp_tx: Sender<CtrlRsp>,
 }
 
-pub(crate) fn run(args: Args, req_rx: Receiver<CtrlReq>, rsp_tx: Sender<CtrlRsp>) -> Res<()> {
-    let [cfg_a, cfg_b] = args.port_cfgs.clone();
-    let seed = args.seed;
+pub(crate) fn run(mut args: Args, req_rx: Receiver<CtrlReq>, rsp_tx: Sender<CtrlRsp>) -> Res<()> {
+    let topo = std::mem::replace(
+        &mut args.topo,
+        Topology::two_machine(
+            String::new(),
+            0,
+            None,
+            0,
+            1500,
+            [
+                crate::port::PortConfig {
+                    mtu: 1500,
+                    blackhole: false,
+                    bw_bps: None,
+                    delay_ns: 0,
+                    fwd_delay_ns: 0,
+                    jitter_mean_ns: 0,
+                    jitter_dist: crate::port::JitterDist::Exp,
+                    jitter_corr: 0.0,
+                    buffer_bytes: 1,
+                    ecn_k_bytes: None,
+                    framing: crate::port::Framing::None,
+                    loss: crate::port::LossModel::None,
+                },
+                crate::port::PortConfig {
+                    mtu: 1500,
+                    blackhole: false,
+                    bw_bps: None,
+                    delay_ns: 0,
+                    fwd_delay_ns: 0,
+                    jitter_mean_ns: 0,
+                    jitter_dist: crate::port::JitterDist::Exp,
+                    jitter_corr: 0.0,
+                    buffer_bytes: 1,
+                    ecn_k_bytes: None,
+                    framing: crate::port::Framing::None,
+                    loss: crate::port::LossModel::None,
+                },
+            ],
+        ),
+    );
+    let max_inflight = args.max_inflight_bytes;
     let mut e = Engine {
         args,
-        ports: [
-            Port::new("a->b", seed, 0, cfg_a),
-            Port::new("b->a", seed, 1, cfg_b),
-        ],
-        peer: [ip_bytes(1), ip_bytes(0)],
-        icmp_id: 0,
-        heap: BinaryHeap::new(),
-        seq: 0,
-        inflight_bytes: 0,
-        inflight_pkts: 0,
-        max_heap_len: 0,
+        sim: Sim::new(topo, max_inflight),
         late: LatenessHist::new(),
         start: clock_ns(),
         accepting_exec: true,
@@ -203,36 +179,28 @@ pub(crate) fn run(args: Args, req_rx: Receiver<CtrlReq>, rsp_tx: Sender<CtrlRsp>
     r
 }
 
-fn ip_bytes(i: usize) -> [u8; 4] {
-    let mut o = [0u8; 4];
-    for (j, part) in IPS[i].split('.').enumerate() {
-        o[j] = part.parse().unwrap();
-    }
-    o
-}
-
 impl Engine {
     fn setup(&mut self) -> Res<()> {
-        if let Some(c) = self.args.core {
+        if let Some(c) = self.sim.topo.core {
             let mut mask = [0u64; 16];
             if (c as usize) >= mask.len() * 64 {
                 return Err(format!("core {c} is out of range"));
             }
             mask[(c / 64) as usize] = 1u64 << (c % 64);
             // SAFETY: mask is 128 bytes, the size of cpu_set_t on x86_64.
-            let rc = unsafe { libc::sched_setaffinity(0, (16 * 8) as _, mask.as_ptr().cast()) };
+            let rc = unsafe { libc::sched_setaffinity(0, (16 * 8) as _, mask.as_mut_ptr().cast()) };
             if rc != 0 {
                 return Err(format!("sched_setaffinity({c}): {}", io_err(&std::io::Error::last_os_error())));
             }
         }
-        // SAFETY: PR_SET_TIMERSLACK takes one unsigned long argument; 1ns removes the
-        // default 50us slack so the timerfd fires on time.
+        // SAFETY: PR_SET_TIMERSLACK takes one unsigned long argument; 1ns removes default 50us slack.
         unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1, 0, 0, 0) };
 
         self.epfd = epoll_create();
         self.timerfd = timerfd_create();
-        add(self.epfd, self.args.tun[0], TOKEN_TUN_A)?;
-        add(self.epfd, self.args.tun[1], TOKEN_TUN_B)?;
+        for (mid, &fd) in self.args.tun.iter().enumerate() {
+            add(self.epfd, fd, TOKEN_TUN_BASE + mid as u64)?;
+        }
         add(self.epfd, self.timerfd, TOKEN_TIMER)?;
         add(self.epfd, self.args.ctrl_efd, TOKEN_CTRL)?;
         add(self.epfd, self.args.sig_fd, TOKEN_SIG)?;
@@ -240,12 +208,10 @@ impl Engine {
     }
 
     fn teardown(&mut self) {
-        // 1. Stop admitting exec, drop every queued packet and release the channels so
-        //    the control thread waiting on a reply unblocks at once.
         self.accepting_exec = false;
-        self.heap.clear();
-        self.inflight_bytes = 0;
-        self.inflight_pkts = 0;
+        self.sim.heap.clear();
+        self.sim.inflight_bytes = 0;
+        self.sim.inflight_pkts = 0;
         unsafe {
             libc::close(self.epfd);
             libc::close(self.timerfd);
@@ -255,10 +221,9 @@ impl Engine {
     }
 
     fn loop_(&mut self) -> Res<()> {
-        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 16];
+        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
         let mut etimeout: libc::c_int = -1;
         loop {
-            // SAFETY: events is 16 entries; etimeout is -1 (block) or 0 (poll).
             let n = unsafe { libc::epoll_wait(self.epfd, events.as_mut_ptr(), events.len() as _, etimeout) };
             if n < 0 {
                 if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
@@ -268,16 +233,20 @@ impl Engine {
             }
             let mut more_work = false;
             for i in 0..n as usize {
-                match events[i].u64 {
+                let tok = events[i].u64;
+                match tok {
                     TOKEN_SIG => return Ok(()),
                     TOKEN_TIMER => {
                         let mut b = [0u8; 8];
-                        // SAFETY: b is 8 bytes, one timerfd expiry.
                         unsafe { libc::read(self.timerfd, b.as_mut_ptr().cast(), 8) };
                     }
                     TOKEN_CTRL => more_work |= self.drain_ctrl(),
-                    TOKEN_TUN_A => self.read_tun(0),
-                    TOKEN_TUN_B => self.read_tun(1),
+                    t if t >= TOKEN_TUN_BASE => {
+                        let mid = (t - TOKEN_TUN_BASE) as usize;
+                        if mid < self.args.tun.len() {
+                            self.read_tun(mid);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -286,13 +255,12 @@ impl Engine {
         }
     }
 
-    /// Pull control requests off the channel, waking the eventfd only once it is empty.
     fn drain_ctrl(&mut self) -> bool {
         let mut n = 0;
         loop {
             match self.req_rx.try_recv() {
                 Ok(req) => {
-                    self.push(Event::Control(req), mono_now());
+                    self.sim.push(SimEvent::Control(req), mono_now());
                     n += 1;
                     if n == 64 {
                         return true;
@@ -300,7 +268,6 @@ impl Engine {
                 }
                 Err(TryRecvError::Empty) => {
                     let mut b = [0u8; 8];
-                    // SAFETY: b is 8 bytes, one eventfd counter.
                     unsafe { libc::read(self.args.ctrl_efd, b.as_mut_ptr().cast(), 8) };
                     return false;
                 }
@@ -310,166 +277,71 @@ impl Engine {
     }
 
     fn read_tun(&mut self, mid: usize) {
+        let fd = self.args.tun[mid];
         for _ in 0..64 {
-            // SAFETY: buf is MAX_PACKET bytes, the tun's maximum frame.
-            let n = unsafe { libc::read(self.args.tun[mid], self.buf.as_mut_ptr().cast(), self.buf.len()) };
+            let n = unsafe { libc::read(fd, self.buf.as_mut_ptr().cast(), self.buf.len()) };
             if n <= 0 {
                 let e = std::io::Error::last_os_error();
                 if n < 0 && e.raw_os_error() == Some(libc::EINTR) {
                     continue;
                 }
-                break; // EAGAIN, or a closed tun
+                break;
             }
-            let n = n as usize;
             let at = mono_now();
-            self.ports[mid].stats.rx_pkts += 1;
-            self.ports[mid].stats.rx_bytes += n as u64;
-            if self.inflight_bytes + n as u64 <= self.args.max_inflight_bytes && self.inflight_pkts < MAX_INFLIGHT_PKTS {
-                self.push(Event::Ingress { src: mid, pkt: self.buf[..n].to_vec() }, at);
-            } else {
-                self.ports[mid].stats.drop_overload += 1;
-            }
+            self.sim.enqueue_ingress(mid, self.buf[..n as usize].to_vec(), at);
         }
-    }
-
-    fn push(&mut self, ev: Event, at: MonoTime) {
-        match &ev {
-            Event::Ingress { pkt, .. }
-            | Event::Deliver { pkt, .. }
-            | Event::LocalDeliver { pkt, .. } => {
-                self.inflight_bytes += pkt.len() as u64;
-                self.inflight_pkts += 1;
-            }
-            Event::Control(_) => {}
-        }
-        self.seq += 1;
-        self.heap.push(HeapItem { at, seq: self.seq, ev });
-        self.max_heap_len = self.max_heap_len.max(self.heap.len());
     }
 
     fn drain(&mut self) {
         let mut now = mono_now();
         for _ in 0..4096 {
-            let Some(top) = self.heap.peek() else { break };
+            let Some(top) = self.sim.heap.peek() else { break };
             if top.at > now {
                 now = mono_now();
                 if top.at > now {
                     break;
                 }
             }
-            let item = self.heap.pop().unwrap();
-            match item.ev {
-                Event::Ingress { src, pkt } => {
-                    self.inflight_bytes -= pkt.len() as u64;
-                    self.inflight_pkts -= 1;
-                    self.ingress(src, pkt, item.at);
+            let item = self.sim.pop_event().unwrap();
+            match self.sim.process_item(item) {
+                StepOutcome::None => {}
+                StepOutcome::DeliverTun { mid, at, pkt, kind } => {
+                    self.write_tun(mid, at, pkt, kind);
                 }
-                Event::Deliver { port, dst, at, epoch, pkt } => {
-                    self.inflight_bytes -= pkt.len() as u64;
-                    self.inflight_pkts -= 1;
-                    self.deliver(port, dst, at, epoch, pkt);
-                }
-                Event::LocalDeliver { src_port, dst, at, pkt } => {
-                    self.inflight_bytes -= pkt.len() as u64;
-                    self.inflight_pkts -= 1;
-                    self.local_deliver(src_port, dst, at, pkt);
-                }
-                Event::Control(req) => self.control(req, item.at),
+                StepOutcome::Control { req, at } => self.control(req, at),
             }
         }
     }
 
-    fn ingress(&mut self, src: usize, mut pkt: Vec<u8>, at: MonoTime) {
-        let meta = match parse_ipv4(&pkt) {
-            Ok(m) => {
-                pkt.truncate(m.total_len);
-                m
+    fn write_tun(&mut self, mid: usize, at: MonoTime, pkt: Vec<u8>, kind: DeliverKind) {
+        self.late.record(mono_now().0.saturating_sub(at.0));
+        let fd = self.args.tun[mid];
+        let outcome = loop {
+            let w = unsafe { libc::write(fd, pkt.as_ptr().cast::<std::ffi::c_void>(), pkt.len()) };
+            if w < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break WriteOutcome::HostErr;
             }
-            Err(PktErr::NonIpv4) => {
-                self.ports[src].stats.drop_non_ipv4 += 1;
-                return;
+            if w as usize == pkt.len() {
+                break WriteOutcome::Ok(w as usize);
             }
-            Err(PktErr::Malformed) => {
-                self.ports[src].stats.drop_malformed += 1;
-                return;
-            }
+            break WriteOutcome::ShortWrite;
         };
-        if meta.dst != self.peer[src] {
-            self.ports[src].stats.drop_no_route += 1;
-            return;
-        }
-        match self.ports[src].enqueue(&mut pkt, at, M2_PREFIX, M2_ROUTER_IP, &mut self.icmp_id) {
-            EnqueueOutcome::Deliver { arrive, epoch } => {
-                let dst = 1 - src;
-                self.push(Event::Deliver { port: src, dst, at: arrive, epoch, pkt }, arrive);
-            }
-            EnqueueOutcome::IcmpError(icmp) => {
-                if self.inflight_bytes + icmp.len() as u64 <= self.args.max_inflight_bytes
-                    && self.inflight_pkts < MAX_INFLIGHT_PKTS
-                {
-                    self.push(
-                        Event::LocalDeliver { src_port: src, dst: src, at, pkt: icmp },
-                        at,
-                    );
-                } else {
-                    self.ports[src].stats.icmp_drop_overload += 1;
-                }
-            }
-            EnqueueOutcome::Drop(_) => {}
-        }
-    }
-
-    fn deliver(&mut self, port: usize, dst: usize, at: MonoTime, epoch: u64, pkt: Vec<u8>) {
-        if self.ports[port].epoch() != epoch {
-            self.ports[port].stats.drop_down += 1;
-            return;
-        }
-        // Measure delivery dispatch lateness right before the tun write, not with a stale
-        // batch timestamp from before earlier packets in this round were written.
-        self.late.record(mono_now().0.saturating_sub(at.0));
-        loop {
-            // SAFETY: pkt is a valid slice for the duration of the call.
-            let w = unsafe { libc::write(self.args.tun[dst], pkt.as_ptr().cast::<std::ffi::c_void>(), pkt.len()) };
-            if w < 0 {
-                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                    continue;
-                }
-                self.ports[port].stats.drop_host += 1;
-                return;
-            }
-            if w as usize == pkt.len() {
-                self.ports[port].stats.tx_pkts += 1;
-                self.ports[port].stats.tx_bytes += w as u64;
-            } else {
-                self.ports[port].stats.drop_short_write += 1;
-            }
-            return;
-        }
-    }
-
-    fn local_deliver(&mut self, src_port: usize, dst: usize, at: MonoTime, pkt: Vec<u8>) {
-        self.late.record(mono_now().0.saturating_sub(at.0));
-        loop {
-            // SAFETY: pkt is a valid slice for the duration of the call.
-            let w = unsafe { libc::write(self.args.tun[dst], pkt.as_ptr().cast::<std::ffi::c_void>(), pkt.len()) };
-            if w < 0 {
-                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                    continue;
-                }
-                self.ports[src_port].stats.icmp_drop_host += 1;
-                return;
-            }
-            if w as usize == pkt.len() {
-                self.ports[src_port].stats.icmp_delivered += 1;
-            } else {
-                self.ports[src_port].stats.icmp_drop_short_write += 1;
-            }
-            return;
-        }
+        self.sim.record_tun_write(mid, kind, outcome);
     }
 
     fn control(&mut self, req: CtrlReq, at: MonoTime) {
         let rsp = match req {
+            CtrlReq::Info => CtrlRsp::json(&json!({
+                "ok": true,
+                "sim": self.sim.topo.sim,
+                "run_id": self.args.run_id,
+                "machines": self.sim.topo.machines.len(),
+                "switches": self.sim.topo.switches.len(),
+                "links": self.sim.topo.link_count,
+            })),
             CtrlReq::Stats { reset } => {
                 let snap = self.stats(at);
                 if reset {
@@ -480,43 +352,36 @@ impl Engine {
             CtrlReq::ExecBegin { machine } => {
                 if !self.accepting_exec {
                     CtrlRsp::err("shutdown in progress")
+                } else if self.sim.topo.machine_by_name.contains_key(&machine) {
+                    CtrlRsp::json(&json!({
+                        "ok": true,
+                        "run_id": self.args.run_id,
+                        "cgroup_dir": self.machine_cgroup(&machine).map(|p| p.display().to_string()),
+                    }))
                 } else {
-                    match MACHINES.get(machine) {
-                        Some(_) => CtrlRsp::json(&json!({
-                            "ok": true,
-                            "run_id": self.args.run_id,
-                            "cgroup_dir": self.machine_cgroup(machine).map(|p| p.display().to_string()),
-                        })),
-                        None => CtrlRsp::err("machine must be 'a' or 'b'"),
-                    }
+                    CtrlRsp::err(format!("unknown machine '{machine}'"))
                 }
             }
-            CtrlReq::ExecAttach { machine, run_id, pid } => self.attach(machine, run_id, pid),
+            CtrlReq::ExecAttach { machine, run_id, pid } => self.attach(&machine, &run_id, pid),
         };
         let _ = self.rsp_tx.send(rsp);
     }
 
-    /// The cgroup a process on `machine` must join; None when cgroups are unavailable.
-    fn machine_cgroup(&self, machine: usize) -> Option<PathBuf> {
-        self.args.cgroup_dir.as_ref().map(|d| d.join(MACHINES[machine]))
+    fn machine_cgroup(&self, machine: &str) -> Option<PathBuf> {
+        self.args.cgroup_dir.as_ref().map(|d| d.join(machine))
     }
 
-    /// Hand the peer the three namespace fds, but only after proving it is the process
-    /// we just admitted and, when cgroups are on, that it really sits in the machine's
-    /// cgroup.
-    fn attach(&mut self, machine: usize, run_id: String, pid: i32) -> CtrlRsp {
+    fn attach(&mut self, machine: &str, run_id: &str, pid: i32) -> CtrlRsp {
         if !self.accepting_exec {
             return CtrlRsp::err("shutdown in progress");
         }
         if run_id != self.args.run_id {
             return CtrlRsp::err("run_id does not match this sim");
         }
-        let Some(m) = MACHINES.get(machine) else {
-            return CtrlRsp::err("machine must be 'a' or 'b'");
+        let Some(&mid) = self.sim.topo.machine_by_name.get(machine) else {
+            return CtrlRsp::err(format!("unknown machine '{machine}'"));
         };
         if let Some(dir) = self.machine_cgroup(machine) {
-            // dir is already absolute under /sys/fs/cgroup; the peer's `0::` line is
-            // relative to the cgroup mount, so re-attach the prefix before comparing.
             let want = dir.display().to_string();
             match std::fs::read_to_string(format!("/proc/{pid}/cgroup")) {
                 Ok(s) => {
@@ -532,53 +397,63 @@ impl Engine {
             }
         }
         let mut fds: Vec<OwnedFd> = Vec::with_capacity(3);
-        for fd in [self.args.user, self.args.net[machine], self.args.uts[machine]] {
-            // SAFETY: F_DUPFD_CLOEXEC dups an open fd into a new OwnedFd.
+        for fd in [self.args.user, self.args.net[mid], self.args.uts[mid]] {
             let n = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
             if n < 0 {
                 return CtrlRsp::err(format!("dup fd: {}", io_err(&std::io::Error::last_os_error())));
             }
             fds.push(unsafe { OwnedFd::from_raw_fd(n) });
         }
-        let rd = self.args.run_dir.join("machines").join(m);
+        let rd = self.args.run_dir.join("machines").join(machine);
         CtrlRsp::fds(
-            json!({ "ok": true, "hosts_path": rd.join("hosts").display().to_string(), "resolv_path": rd.join("resolv.conf").display().to_string() }),
+            json!({
+                "ok": true,
+                "hosts_path": rd.join("hosts").display().to_string(),
+                "resolv_path": rd.join("resolv.conf").display().to_string(),
+            }),
             fds,
         )
     }
 
     fn reset(&mut self, at: MonoTime) {
-        self.ports[0].reset_stats();
-        self.ports[1].reset_stats();
+        self.sim.reset_stats();
         self.late = LatenessHist::new();
         self.start = at.0;
-        self.max_heap_len = 0;
     }
 
     fn stats(&self, at: MonoTime) -> serde_json::Value {
         let ports: serde_json::Map<String, serde_json::Value> = self
+            .sim
             .ports
             .iter()
-            .enumerate()
-            .map(|(i, p)| {
+            .map(|p| {
                 let cfg = p.cfg();
+                let src_mtu = match self.sim.topo.nodes[p.src_node].kind {
+                    NodeKind::Machine(mid) => self.sim.topo.machines[mid].mtu,
+                    NodeKind::Switch(_) => cfg.mtu,
+                };
                 (
-                    p.id.to_string(),
+                    p.name.clone(),
                     json!({
+                        "port_id": p.port_id,
                         "rx_pkts": p.stats.rx_pkts,
                         "rx_bytes": p.stats.rx_bytes,
                         "tx_pkts": p.stats.tx_pkts,
                         "tx_bytes": p.stats.tx_bytes,
+                        "delivered_pkts": p.stats.delivered_pkts,
+                        "delivered_bytes": p.stats.delivered_bytes,
                         "drop_non_ipv4": p.stats.drop_non_ipv4,
                         "drop_malformed": p.stats.drop_malformed,
                         "drop_no_route": p.stats.drop_no_route,
                         "drop_host": p.stats.drop_host,
                         "drop_short_write": p.stats.drop_short_write,
                         "drop_overload": p.stats.drop_overload,
-                        "mtu": self.args.mtu,
+                        "mtu": src_mtu,
                         "link_mtu": cfg.mtu,
                         "bw_bps": cfg.bw_bps,
                         "delay_ns": cfg.delay_ns,
+                        "fwd_delay_ns": cfg.fwd_delay_ns,
+                        "cost": p.cost,
                         "framing": cfg.framing.as_str(),
                         "buffer_bytes": cfg.buffer_bytes,
                         "ecn_k_bytes": cfg.ecn_k_bytes,
@@ -597,18 +472,84 @@ impl Engine {
                         "icmp_drop_short_write": p.stats.icmp_drop_short_write,
                         "icmp_drop_overload": p.stats.icmp_drop_overload,
                         "jitter_clamped": p.stats.jitter_clamped,
-                        "src": MACHINES[i],
-                        "dst": MACHINES[1 - i],
+                        "src": self.sim.topo.nodes[p.src_node].name,
+                        "dst": self.sim.topo.nodes[p.dst_node].name,
                     }),
                 )
             })
             .collect();
+
+        let machines: serde_json::Map<String, serde_json::Value> = self
+            .sim
+            .topo
+            .machines
+            .iter()
+            .enumerate()
+            .map(|(mid, m)| {
+                let st = &self.sim.machine_stats[mid];
+                let ips: Vec<String> = m.ips.iter().map(|(ip, p)| format!("{}/{p}", fmt_ip(*ip))).collect();
+                (
+                    m.name.clone(),
+                    json!({
+                        "ips": ips,
+                        "mtu": m.mtu,
+                        "rx_pkts": st.rx_pkts,
+                        "rx_bytes": st.rx_bytes,
+                        "tx_pkts": st.tx_pkts,
+                        "tx_bytes": st.tx_bytes,
+                        "drop_non_ipv4": st.drop_non_ipv4,
+                        "drop_malformed": st.drop_malformed,
+                        "drop_no_route": st.drop_no_route,
+                        "drop_host": st.drop_host,
+                        "drop_short_write": st.drop_short_write,
+                        "drop_overload": st.drop_overload,
+                        "icmp_delivered": st.icmp_delivered,
+                        "icmp_drop_host": st.icmp_drop_host,
+                        "icmp_drop_short_write": st.icmp_drop_short_write,
+                        "icmp_drop_overload": st.icmp_drop_overload,
+                    }),
+                )
+            })
+            .collect();
+
+        let switches: serde_json::Map<String, serde_json::Value> = self
+            .sim
+            .topo
+            .switches
+            .iter()
+            .enumerate()
+            .map(|(sid, s)| {
+                let st = &self.sim.switch_stats[sid];
+                (
+                    s.name.clone(),
+                    json!({
+                        "infra_ip": fmt_ip(s.infra_ip),
+                        "fwd_delay_ns": s.fwd_delay_ns,
+                        "rx_pkts": st.rx_pkts,
+                        "fwd_pkts": st.fwd_pkts,
+                        "drop_bad_checksum": st.drop_bad_checksum,
+                        "drop_ttl": st.drop_ttl,
+                        "drop_no_route": st.drop_no_route,
+                        "icmp_echo_reply": st.icmp_echo_reply,
+                        "icmp_port_unreachable": st.icmp_port_unreachable,
+                        "icmp_proto_unreachable": st.icmp_proto_unreachable,
+                        "icmp_time_exceeded": st.icmp_time_exceeded,
+                        "icmp_net_unreachable": st.icmp_net_unreachable,
+                        "icmp_drop_overload": st.icmp_drop_overload,
+                        "icmp_drop_no_route": st.icmp_drop_no_route,
+                    }),
+                )
+            })
+            .collect();
+
         json!({
             "elapsed_ns": at.0.saturating_sub(self.start),
             "ports": ports,
-            "max_heap_len": self.max_heap_len,
-            "inflight_bytes": self.inflight_bytes,
-            "inflight_pkts": self.inflight_pkts,
+            "machines": machines,
+            "switches": switches,
+            "max_heap_len": self.sim.max_heap_len,
+            "inflight_bytes": self.sim.inflight_bytes,
+            "inflight_pkts": self.sim.inflight_pkts,
             "lateness": {
                 "samples": self.late.samples,
                 "p50_ns": self.late.pct(50),
@@ -619,11 +560,9 @@ impl Engine {
         })
     }
 
-    /// Disarm and re-poll when work is pending or an event is already due; otherwise
-    /// busy-spin in 5us chunks for at most `spin_ns`, or sleep on the timerfd.
     fn next_wake(&mut self, more_work: bool) -> libc::c_int {
         let now = mono_now();
-        let next = self.heap.peek().map(|i| i.at);
+        let next = self.sim.heap.peek().map(|i| i.at);
         if more_work || matches!(next, Some(t) if t <= now) {
             self.disarm();
             return 0;
@@ -632,7 +571,8 @@ impl Engine {
             self.disarm();
             return -1;
         };
-        if self.args.spin_ns > 0 && t.0.saturating_sub(now.0) <= self.args.spin_ns {
+        let spin_ns = self.sim.topo.spin_ns;
+        if spin_ns > 0 && t.0.saturating_sub(now.0) <= spin_ns {
             self.disarm();
             let mut one = [libc::epoll_event { events: 0, u64: 0 }; 1];
             loop {
@@ -640,7 +580,6 @@ impl Engine {
                 if cur >= t.0 {
                     break;
                 }
-                // Check for signals, control requests or opposite-TUN traffic every ~5us chunk.
                 if unsafe { libc::epoll_wait(self.epfd, one.as_mut_ptr(), 1, 0) } > 0 {
                     break;
                 }
@@ -651,7 +590,7 @@ impl Engine {
             }
             return 0;
         }
-        self.arm(t.0.saturating_sub(self.args.spin_ns).max(1));
+        self.arm(t.0.saturating_sub(spin_ns).max(1));
         -1
     }
 
@@ -663,7 +602,6 @@ impl Engine {
             },
             it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
         };
-        // SAFETY: TFD_TIMER_ABSTIME with a valid CLOCK_MONOTONIC itimerspec.
         unsafe { libc::timerfd_settime(self.timerfd, libc::TFD_TIMER_ABSTIME, &its, std::ptr::null_mut()) };
     }
 
@@ -672,13 +610,11 @@ impl Engine {
             it_value: libc::timespec { tv_sec: 0, tv_nsec: 0 },
             it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
         };
-        // SAFETY: a zero it_value disarms the timer.
         unsafe { libc::timerfd_settime(self.timerfd, 0, &z, std::ptr::null_mut()) };
     }
 }
 
 fn epoll_create() -> i32 {
-    // SAFETY: epoll_create1 takes flags only.
     let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
     if fd < 0 {
         panic!("epoll_create1: {}", io_err(&std::io::Error::last_os_error()));
@@ -687,7 +623,6 @@ fn epoll_create() -> i32 {
 }
 
 fn timerfd_create() -> i32 {
-    // SAFETY: CLOCK_MONOTONIC with nonblocking, CLOEXEC flags.
     let fd = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC) };
     if fd < 0 {
         panic!("timerfd_create: {}", io_err(&std::io::Error::last_os_error()));
@@ -697,7 +632,6 @@ fn timerfd_create() -> i32 {
 
 fn add(epfd: i32, fd: i32, token: u64) -> Res<()> {
     let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: token };
-    // SAFETY: epfd and fd are open; ev is a valid epoll_event.
     let rc = unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, &mut ev) };
     if rc == 0 {
         Ok(())
@@ -709,14 +643,15 @@ fn add(epfd: i32, fd: i32, token: u64) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sim::HeapItem;
 
-    fn item(at: u64, seq: u64) -> HeapItem {
-        HeapItem { at: MonoTime(at), seq, ev: Event::Control(CtrlReq::Stats { reset: false }) }
+    fn item(at: u64, seq: u64) -> HeapItem<CtrlReq> {
+        HeapItem { at: MonoTime(at), seq, ev: SimEvent::Control(CtrlReq::Stats { reset: false }) }
     }
 
     #[test]
     fn heap_pops_earliest_time_then_lowest_seq() {
-        let mut h = BinaryHeap::new();
+        let mut h = std::collections::BinaryHeap::new();
         h.push(item(10, 1));
         h.push(item(5, 2));
         h.push(item(5, 1));
@@ -756,7 +691,7 @@ mod tests {
     fn lateness_percentile_reports_the_bucket_edge() {
         let mut h = LatenessHist::new();
         for _ in 0..10 {
-            h.record(2_500); // 1us bucket: index 2, upper edge 3_000ns
+            h.record(2_500);
         }
         assert_eq!(h.pct(50), Some(3_000));
         assert_eq!(h.pct(99), Some(3_000));

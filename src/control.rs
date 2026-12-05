@@ -1,6 +1,7 @@
 use std::ffi::{CString, OsStr};
 use std::io::{Error, ErrorKind, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -8,12 +9,14 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::ns::reexec;
-use crate::{MACHINES, Res, io_err, run_dir_of, write_all};
+use crate::topo::valid_sim;
+use crate::{Res, base_dir, io_err, run_dir_of, write_all};
 
 pub(crate) enum CtrlReq {
+    Info,
     Stats { reset: bool },
-    ExecBegin { machine: usize },
-    ExecAttach { machine: usize, run_id: String, pid: i32 },
+    ExecBegin { machine: String },
+    ExecAttach { machine: String, run_id: String, pid: i32 },
 }
 
 pub(crate) struct CtrlRsp {
@@ -36,6 +39,7 @@ impl CtrlRsp {
 }
 
 const DEADLINE: Duration = Duration::from_secs(2);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 const MAX_LINE: usize = 4096;
 
 #[repr(C, align(8))]
@@ -93,7 +97,7 @@ fn handle_client(
     rsp_rx: &Receiver<CtrlRsp>,
 ) {
     let deadline = Instant::now() + DEADLINE;
-    let mut expect_attach = false;
+    let mut pending_machine: Option<String> = None;
     loop {
         let Some(line) = read_line(fd, shutdown_efd, deadline) else { return };
         let v: Value = match serde_json::from_slice(&line) {
@@ -103,28 +107,40 @@ fn handle_client(
                 return;
             }
         };
-        let machine = v
-            .get("machine")
-            .and_then(|m| m.as_str())
-            .and_then(|m| MACHINES.iter().position(|x| *x == m));
         let req = match v.get("cmd").and_then(|c| c.as_str()).unwrap_or("") {
+            "info" => CtrlReq::Info,
             "stats" => CtrlReq::Stats {
                 reset: v.get("reset").and_then(|r| r.as_bool()).unwrap_or(false),
             },
-            "exec_begin" => match machine {
-                Some(m) => CtrlReq::ExecBegin { machine: m },
-                None => {
-                    bad(fd, shutdown_efd, deadline, "machine must be 'a' or 'b'");
+            "exec_begin" => {
+                let Some(m) = v.get("machine").and_then(|m| m.as_str()) else {
+                    bad(fd, shutdown_efd, deadline, "exec_begin needs machine");
                     return;
-                }
-            },
-            "exec_attach" if expect_attach => {
-                let (Some(m), Some(run_id)) = (machine, v.get("run_id").and_then(|r| r.as_str())) else {
+                };
+                CtrlReq::ExecBegin { machine: m.to_string() }
+            }
+            "exec_attach" => {
+                let Some(expected) = pending_machine.take() else {
+                    bad(fd, shutdown_efd, deadline, "exec_attach requires prior exec_begin");
+                    return;
+                };
+                let (Some(m), Some(run_id)) = (
+                    v.get("machine").and_then(|m| m.as_str()),
+                    v.get("run_id").and_then(|r| r.as_str()),
+                ) else {
                     bad(fd, shutdown_efd, deadline, "exec_attach needs machine and run_id");
                     return;
                 };
+                if m != expected {
+                    bad(fd, shutdown_efd, deadline, "exec_attach machine does not match exec_begin");
+                    return;
+                }
                 match peer_pid(fd) {
-                    Some(pid) => CtrlReq::ExecAttach { machine: m, run_id: run_id.to_string(), pid },
+                    Some(pid) => CtrlReq::ExecAttach {
+                        machine: m.to_string(),
+                        run_id: run_id.to_string(),
+                        pid,
+                    },
                     None => {
                         bad(fd, shutdown_efd, deadline, "SO_PEERCRED failed");
                         return;
@@ -136,8 +152,11 @@ fn handle_client(
                 return;
             }
         };
-        expect_attach = matches!(req, CtrlReq::ExecBegin { .. });
-        let last = matches!(req, CtrlReq::ExecAttach { .. } | CtrlReq::Stats { .. });
+        let begin_machine = match &req {
+            CtrlReq::ExecBegin { machine } => Some(machine.clone()),
+            _ => None,
+        };
+        let last = matches!(req, CtrlReq::ExecAttach { .. } | CtrlReq::Stats { .. } | CtrlReq::Info);
         if req_tx.send(req).is_err() {
             bad(fd, shutdown_efd, deadline, "sim is shutting down");
             return;
@@ -153,7 +172,11 @@ fn handle_client(
                 return;
             }
         };
-        // OwnedFd drops automatically at the end of this iteration, closing dup'd fds.
+        if let Some(m) = begin_machine {
+            if rsp.line.contains("\"ok\":true") {
+                pending_machine = Some(m);
+            }
+        }
         let ok = write_frame(fd, shutdown_efd, deadline, &rsp.line, &rsp.fds).is_ok();
         if last || !ok {
             return;
@@ -191,8 +214,6 @@ fn poll_until(fd: i32, events: i16, shutdown_efd: i32, deadline: Instant) -> boo
     }
 }
 
-/// Write one JSON frame on a non-blocking socket with absolute deadline + shutdown awareness.
-/// `fds` rides along as SCM_RIGHTS on the first nonempty write only.
 fn write_frame(
     fd: i32,
     shutdown_efd: i32,
@@ -318,6 +339,218 @@ fn peer_pid(fd: i32) -> Option<i32> {
     (rc == 0 && cred.pid > 0).then_some(cred.pid)
 }
 
+// ---------------------------------------------------------------- sim discovery & ls (read-only)
+
+struct SimInfo {
+    sim: String,
+    run_id: String,
+    machines: u64,
+    switches: u64,
+    links: u64,
+}
+
+fn poll_fd(fd: i32, events: i16, deadline: Instant) -> bool {
+    loop {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else { return false };
+        let ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd { fd, events, revents: 0 };
+        let n = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if n < 0 {
+            if Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return false;
+        }
+        return n > 0 && pfd.revents != 0;
+    }
+}
+
+fn probe_sim(sim_dir: &Path) -> Option<SimInfo> {
+    let meta = std::fs::symlink_metadata(sim_dir).ok()?;
+    if !meta.file_type().is_dir() {
+        return None;
+    }
+    let sock_path = sim_dir.join("control.sock");
+    let smeta = std::fs::symlink_metadata(&sock_path).ok()?;
+    if !smeta.file_type().is_socket() {
+        return None;
+    }
+    let path_str = sock_path.to_str()?;
+    let p = CString::new(path_str).ok()?;
+    if p.as_bytes().len() >= 108 {
+        return None;
+    }
+
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let fd = unsafe {
+        libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0)
+    };
+    if fd < 0 {
+        return None;
+    }
+    let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            p.as_bytes().as_ptr().cast::<u8>(),
+            addr.sun_path.as_mut_ptr().cast::<u8>(),
+            p.as_bytes().len(),
+        );
+    }
+    let rc = unsafe {
+        libc::connect(
+            sock.as_raw_fd(),
+            &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        let e = Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EINPROGRESS) && e.kind() != ErrorKind::WouldBlock {
+            return None;
+        }
+        if !poll_fd(sock.as_raw_fd(), libc::POLLOUT, deadline) {
+            return None;
+        }
+        let mut so_err: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let grc = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&mut so_err as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        };
+        if grc != 0 || so_err != 0 {
+            return None;
+        }
+    }
+
+    let req = b"{\"cmd\":\"info\"}\n";
+    let mut off = 0;
+    while off < req.len() {
+        if !poll_fd(sock.as_raw_fd(), libc::POLLOUT, deadline) {
+            return None;
+        }
+        let w = unsafe {
+            libc::send(
+                sock.as_raw_fd(),
+                req[off..].as_ptr().cast::<std::ffi::c_void>(),
+                req.len() - off,
+                libc::MSG_NOSIGNAL,
+            )
+        };
+        if w < 0 {
+            let e = Error::last_os_error();
+            if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) {
+                continue;
+            }
+            return None;
+        }
+        if w == 0 {
+            return None;
+        }
+        off += w as usize;
+    }
+
+    let mut buf = Vec::new();
+    loop {
+        if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            let v: Value = serde_json::from_slice(&buf[..nl]).ok()?;
+            if !v.get("ok").and_then(|o| o.as_bool()).unwrap_or(false) {
+                return None;
+            }
+            return Some(SimInfo {
+                sim: v.get("sim")?.as_str()?.to_string(),
+                run_id: v.get("run_id")?.as_str()?.to_string(),
+                machines: v.get("machines")?.as_u64()?,
+                switches: v.get("switches")?.as_u64()?,
+                links: v.get("links")?.as_u64()?,
+            });
+        }
+        if buf.len() >= MAX_LINE {
+            return None;
+        }
+        if !poll_fd(sock.as_raw_fd(), libc::POLLIN, deadline) {
+            return None;
+        }
+        let mut tmp = [0u8; 512];
+        let r = unsafe { libc::recv(sock.as_raw_fd(), tmp.as_mut_ptr().cast::<std::ffi::c_void>(), tmp.len(), 0) };
+        if r < 0 {
+            let e = Error::last_os_error();
+            if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) {
+                continue;
+            }
+            return None;
+        }
+        if r == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..r as usize]);
+    }
+}
+
+fn discover_live_sims() -> Vec<SimInfo> {
+    let base = base_dir();
+    let Ok(meta) = std::fs::symlink_metadata(&base) else {
+        return Vec::new();
+    };
+    if !meta.file_type().is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(&base) else {
+        return Vec::new();
+    };
+    let mut live = Vec::new();
+    for entry in entries.flatten() {
+        if let Some(info) = probe_sim(&entry.path()) {
+            live.push(info);
+        }
+    }
+    live.sort_by(|a, b| a.sim.cmp(&b.sim));
+    live
+}
+
+fn resolve_sim(sim: Option<&str>) -> Res<String> {
+    if let Some(s) = sim {
+        if !valid_sim(s) {
+            return Err(format!("--sim must be 1..=32 chars of [A-Za-z0-9._-], got '{s}'"));
+        }
+        return Ok(s.to_string());
+    }
+    let live = discover_live_sims();
+    if live.iter().any(|s| s.sim == "default") {
+        return Ok("default".to_string());
+    }
+    if live.len() == 1 {
+        return Ok(live[0].sim.clone());
+    }
+    if live.is_empty() {
+        return Err("no running sims found (start one with `netsim up` or pass --sim)".into());
+    }
+    let names: Vec<&str> = live.iter().map(|s| s.sim.as_str()).collect();
+    Err(format!("multiple sims running ({}); specify --sim <name>", names.join(", ")))
+}
+
+pub(crate) fn ls_client() -> Res<()> {
+    let live = discover_live_sims();
+    if live.is_empty() {
+        println!("no running sims");
+    } else {
+        for s in live {
+            println!(
+                "{}\trun_id={}\tmachines={}\tswitches={}\tlinks={}",
+                s.sim, s.run_id, s.machines, s.switches, s.links
+            );
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- clients
 
 fn connect(sim: &str) -> Res<OwnedFd> {
@@ -359,7 +592,6 @@ fn send_cmd(fd: i32, v: &Value) -> Res<()> {
         .map_err(|e| format!("write: {e}"))
 }
 
-/// Read one JSON frame with any attached SCM_RIGHTS fds wrapped immediately in OwnedFd.
 fn read_frame(fd: i32) -> Res<(Value, Vec<OwnedFd>)> {
     let mut fds: Vec<OwnedFd> = Vec::new();
     let mut buf = Vec::new();
@@ -383,7 +615,6 @@ fn read_frame(fd: i32) -> Res<(Value, Vec<OwnedFd>)> {
             }
             return Err(format!("read: {e}"));
         }
-        // Take RAII ownership of all received fds immediately, even before checking errors.
         unsafe {
             let mut hc = libc::CMSG_FIRSTHDR(&msg);
             while !hc.is_null() {
@@ -429,8 +660,9 @@ fn read_frame(fd: i32) -> Res<(Value, Vec<OwnedFd>)> {
     Ok((v, fds))
 }
 
-pub(crate) fn stats_client(sim: &str, reset: bool) -> Res<()> {
-    let sock = connect(sim)?;
+pub(crate) fn stats_client(sim: Option<&str>, reset: bool) -> Res<()> {
+    let sim = resolve_sim(sim)?;
+    let sock = connect(&sim)?;
     send_cmd(sock.as_raw_fd(), &json!({ "cmd": "stats", "reset": reset }))?;
     let (v, fds) = read_frame(sock.as_raw_fd())?;
     if !fds.is_empty() {
@@ -440,9 +672,9 @@ pub(crate) fn stats_client(sim: &str, reset: bool) -> Res<()> {
     Ok(())
 }
 
-pub(crate) fn exec_client(sim: &str, machine: &str, cmd: Vec<String>) -> Res<()> {
-    let sock = connect(sim)?;
-    // Phase 1: ask engine to begin attaching; learn run_id and cgroup_dir.
+pub(crate) fn exec_client(sim: Option<&str>, machine: &str, cmd: Vec<String>) -> Res<()> {
+    let sim = resolve_sim(sim)?;
+    let sock = connect(&sim)?;
     send_cmd(sock.as_raw_fd(), &json!({ "cmd": "exec_begin", "machine": machine }))?;
     let (v, fds1) = read_frame(sock.as_raw_fd())?;
     if !fds1.is_empty() {
@@ -451,7 +683,6 @@ pub(crate) fn exec_client(sim: &str, machine: &str, cmd: Vec<String>) -> Res<()>
     let run_id = v.get("run_id").and_then(|r| r.as_str()).unwrap_or("").to_string();
     let cgroup_dir = v.get("cgroup_dir").and_then(|c| c.as_str()).map(str::to_string);
 
-    // Phase 2a: join the machine cgroup before requesting namespace fds.
     if let Some(dir) = cgroup_dir {
         let procs = Path::new(&dir).join("cgroup.procs");
         let moved = std::fs::OpenOptions::new()
@@ -481,7 +712,6 @@ pub(crate) fn exec_client(sim: &str, machine: &str, cmd: Vec<String>) -> Res<()>
         }
     }
 
-    // Phase 2b: same connection, request namespace fds after cgroup membership is verified.
     send_cmd(
         sock.as_raw_fd(),
         &json!({ "cmd": "exec_attach", "machine": machine, "run_id": run_id }),

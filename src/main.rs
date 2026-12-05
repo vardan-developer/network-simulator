@@ -6,17 +6,19 @@ mod engine;
 mod ns;
 mod packet;
 mod port;
+mod route;
+mod sim;
+mod topo;
+
+use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
-use crate::port::{Framing, JitterDist, LossModel, PortConfig};
-
-/// M1/M2 topology: machine `a` (10.0.0.1/24) <-> machine `b` (10.0.0.2/24),
-/// two directional ports (`a->b` and `b->a`).
-pub const MACHINES: [&str; 2] = ["a", "b"];
-pub const IPS: [&str; 2] = ["10.0.0.1", "10.0.0.2"];
-
-const MAX_BW_BPS: u64 = 1_000_000_000_000;
+use crate::port::PortConfig;
+use crate::topo::{
+    Topology, parse_corr, parse_duration, parse_framing, parse_jitter_dist, parse_loss_model,
+    parse_rate, parse_size, valid_sim,
+};
 
 #[derive(Parser)]
 #[command(name = "netsim", version, about = "Run unmodified Linux programs on simulated machines")]
@@ -29,30 +31,33 @@ struct Cli {
 enum Cmd {
     /// Start a simulation in the foreground (Ctrl-C stops it).
     Up {
-        #[arg(long, default_value = "0ms", value_name = "dur")]
-        delay: String,
+        /// Optional TOML topology file; omit for the 2-machine M1/M2 mode.
+        #[arg(value_name = "topo.toml")]
+        topo: Option<PathBuf>,
+        #[arg(long, value_name = "dur")]
+        delay: Option<String>,
         #[arg(long, value_name = "dur")]
         delay_b2a: Option<String>,
-        #[arg(long, default_value = "0", value_name = "dur")]
-        jitter: String,
+        #[arg(long, value_name = "dur")]
+        jitter: Option<String>,
         #[arg(long, value_name = "dur")]
         jitter_b2a: Option<String>,
-        #[arg(long, default_value = "exp", value_name = "exp|pareto|uniform")]
-        jitter_dist: String,
-        #[arg(long, default_value = "0.0", value_name = "rho", allow_hyphen_values = true)]
-        jitter_corr: String,
-        #[arg(long, default_value = "1Gbps", value_name = "rate")]
-        bw: String,
+        #[arg(long, value_name = "exp|pareto|uniform")]
+        jitter_dist: Option<String>,
+        #[arg(long, value_name = "rho", allow_hyphen_values = true)]
+        jitter_corr: Option<String>,
+        #[arg(long, value_name = "rate")]
+        bw: Option<String>,
         #[arg(long, value_name = "rate")]
         bw_b2a: Option<String>,
-        #[arg(long, default_value = "512KB", value_name = "size")]
-        buffer: String,
+        #[arg(long, value_name = "size")]
+        buffer: Option<String>,
         #[arg(long, value_name = "size")]
         ecn_k: Option<String>,
-        #[arg(long, default_value = "ethernet", value_name = "ethernet|none")]
-        framing: String,
-        #[arg(long, default_value = "0.0", value_name = "prob|pct", allow_hyphen_values = true)]
-        loss: String,
+        #[arg(long, value_name = "ethernet|none")]
+        framing: Option<String>,
+        #[arg(long, value_name = "prob|pct", allow_hyphen_values = true)]
+        loss: Option<String>,
         #[arg(long, value_name = "prob", allow_hyphen_values = true)]
         ge_p_bad: Option<String>,
         #[arg(long, value_name = "prob", allow_hyphen_values = true)]
@@ -63,18 +68,18 @@ enum Cmd {
         ge_loss_good: Option<String>,
         #[arg(long)]
         blackhole: bool,
-        #[arg(long, default_value_t = 0, value_name = "u64")]
-        seed: u64,
-        #[arg(long, default_value = "default", value_name = "name")]
-        sim: String,
+        #[arg(long, value_name = "u64")]
+        seed: Option<u64>,
+        #[arg(long, value_name = "name")]
+        sim: Option<String>,
         /// Pin the engine to this CPU (must be in the current affinity mask).
         #[arg(long, value_name = "n")]
         core: Option<u32>,
         /// Busy-wait up to this long before sleeping on the timerfd (<= 500us).
-        #[arg(long, default_value = "0", value_name = "dur")]
-        spin: String,
-        #[arg(long, default_value_t = 1500, value_name = "bytes")]
-        mtu: usize,
+        #[arg(long, value_name = "dur")]
+        spin: Option<String>,
+        #[arg(long, value_name = "bytes")]
+        mtu: Option<usize>,
         #[arg(long, value_name = "bytes")]
         link_mtu: Option<usize>,
         #[arg(long, default_value_t = 67_108_864, value_name = "bytes")]
@@ -85,8 +90,8 @@ enum Cmd {
     },
     /// Run a command on a machine.
     Exec {
-        #[arg(long, default_value = "default", value_name = "name")]
-        sim: String,
+        #[arg(long, value_name = "name")]
+        sim: Option<String>,
         machine: String,
         /// Command to exec.
         #[arg(trailing_var_arg = true, required = true)]
@@ -94,11 +99,13 @@ enum Cmd {
     },
     /// Print engine stats.
     Stats {
-        #[arg(long, default_value = "default", value_name = "name")]
-        sim: String,
+        #[arg(long, value_name = "name")]
+        sim: Option<String>,
         #[arg(long)]
         reset: bool,
     },
+    /// List running simulations.
+    Ls,
 }
 
 fn main() {
@@ -113,6 +120,7 @@ pub(crate) type Res<T> = Result<T, String>;
 fn run(cmd: Cmd) -> Res<()> {
     match cmd {
         Cmd::Up {
+            topo: topo_path,
             delay,
             delay_b2a,
             jitter,
@@ -139,80 +147,142 @@ fn run(cmd: Cmd) -> Res<()> {
             max_inflight_bytes,
             no_cgroup,
         } => {
-            let spin_ns = parse_duration(&spin)?;
-            if spin_ns > 500_000 {
-                return Err(format!("--spin must be <= 500us, got {spin}"));
-            }
-            if !(68..=65535).contains(&mtu) {
-                return Err(format!("--mtu must be 68..=65535, got {mtu}"));
-            }
-            let link_mtu = link_mtu.unwrap_or(mtu);
-            if !(68..=65535).contains(&link_mtu) {
-                return Err(format!("--link-mtu must be 68..=65535, got {link_mtu}"));
-            }
-            if !valid_sim(&sim) {
-                return Err(format!("--sim must be 1..=32 chars of [A-Za-z0-9._-], got '{sim}'"));
-            }
-
-            let bw_a2b = parse_rate(&bw)?;
-            let bw_rev = match bw_b2a {
-                Some(ref s) => parse_rate(s)?,
-                None => bw_a2b,
-            };
-            let delay_a2b = parse_duration(&delay)?;
-            let delay_rev = match delay_b2a {
-                Some(ref s) => parse_duration(s)?,
-                None => delay_a2b,
-            };
-            let jitter_a2b = parse_duration(&jitter)?;
-            let jitter_rev = match jitter_b2a {
-                Some(ref s) => parse_duration(s)?,
-                None => jitter_a2b,
-            };
-            let j_dist = parse_jitter_dist(&jitter_dist)?;
-            let j_corr = parse_corr(&jitter_corr)?;
-            let buffer_bytes = parse_size(&buffer)?;
-            let ecn_k_bytes = ecn_k.as_deref().map(parse_size).transpose()?;
-            if let Some(k) = ecn_k_bytes {
-                if k > buffer_bytes {
-                    return Err(format!("--ecn-k ({k} B) must be <= --buffer ({buffer_bytes} B)"));
+            let (topo, delay_s, bw_s) = if let Some(path) = topo_path {
+                let forbidden: [(&str, bool); 20] = [
+                    ("--delay", delay.is_some()),
+                    ("--delay-b2a", delay_b2a.is_some()),
+                    ("--jitter", jitter.is_some()),
+                    ("--jitter-b2a", jitter_b2a.is_some()),
+                    ("--jitter-dist", jitter_dist.is_some()),
+                    ("--jitter-corr", jitter_corr.is_some()),
+                    ("--bw", bw.is_some()),
+                    ("--bw-b2a", bw_b2a.is_some()),
+                    ("--buffer", buffer.is_some()),
+                    ("--ecn-k", ecn_k.is_some()),
+                    ("--framing", framing.is_some()),
+                    ("--loss", loss.is_some()),
+                    ("--ge-p-bad", ge_p_bad.is_some()),
+                    ("--ge-p-good", ge_p_good.is_some()),
+                    ("--ge-loss-bad", ge_loss_bad.is_some()),
+                    ("--ge-loss-good", ge_loss_good.is_some()),
+                    ("--blackhole", blackhole),
+                    ("--seed", seed.is_some()),
+                    ("--mtu", mtu.is_some()),
+                    ("--link-mtu", link_mtu.is_some()),
+                ];
+                if let Some((flag, _)) = forbidden.into_iter().find(|(_, set)| *set) {
+                    return Err(format!("{flag} cannot be used with a topology file (configure links/seed in {})", path.display()));
                 }
-            }
-            let frame = parse_framing(&framing)?;
-            let loss_model = parse_loss_model(
-                &loss,
-                ge_p_bad.as_deref(),
-                ge_p_good.as_deref(),
-                ge_loss_bad.as_deref(),
-                ge_loss_good.as_deref(),
-            )?;
+                let mut t = Topology::from_file(&path)?;
+                if let Some(s) = sim {
+                    if !valid_sim(&s) {
+                        return Err(format!("--sim must be 1..=32 chars of [A-Za-z0-9._-], got '{s}'"));
+                    }
+                    t.sim = s;
+                }
+                if let Some(c) = core {
+                    t.core = Some(c);
+                }
+                if let Some(ref sp) = spin {
+                    let spin_ns = parse_duration(sp)?;
+                    if spin_ns > 500_000 {
+                        return Err(format!("--spin must be <= 500us, got {sp}"));
+                    }
+                    t.spin_ns = spin_ns;
+                }
+                (t, String::new(), String::new())
+            } else {
+                let delay_s = delay.unwrap_or_else(|| "0ms".into());
+                let jitter_s = jitter.unwrap_or_else(|| "0".into());
+                let jitter_dist_s = jitter_dist.unwrap_or_else(|| "exp".into());
+                let jitter_corr_s = jitter_corr.unwrap_or_else(|| "0.0".into());
+                let bw_s = bw.unwrap_or_else(|| "1Gbps".into());
+                let buffer_s = buffer.unwrap_or_else(|| "512KB".into());
+                let framing_s = framing.unwrap_or_else(|| "ethernet".into());
+                let loss_s = loss.unwrap_or_else(|| "0.0".into());
+                let seed = seed.unwrap_or(0);
+                let sim = sim.unwrap_or_else(|| "default".into());
+                let spin_s = spin.unwrap_or_else(|| "0".into());
+                let mtu = mtu.unwrap_or(1500);
 
-            let port_a2b = PortConfig {
-                mtu: link_mtu,
-                blackhole,
-                bw_bps: bw_a2b,
-                delay_ns: delay_a2b,
-                jitter_mean_ns: jitter_a2b,
-                jitter_dist: j_dist,
-                jitter_corr: j_corr,
-                buffer_bytes,
-                ecn_k_bytes,
-                framing: frame,
-                loss: loss_model,
-            };
-            let port_b2a = PortConfig {
-                bw_bps: bw_rev,
-                delay_ns: delay_rev,
-                jitter_mean_ns: jitter_rev,
-                ..port_a2b.clone()
+                let spin_ns = parse_duration(&spin_s)?;
+                if spin_ns > 500_000 {
+                    return Err(format!("--spin must be <= 500us, got {spin_s}"));
+                }
+                if !(68..=65535).contains(&mtu) {
+                    return Err(format!("--mtu must be 68..=65535, got {mtu}"));
+                }
+                let link_mtu = link_mtu.unwrap_or(mtu);
+                if !(68..=65535).contains(&link_mtu) {
+                    return Err(format!("--link-mtu must be 68..=65535, got {link_mtu}"));
+                }
+                if !valid_sim(&sim) {
+                    return Err(format!("--sim must be 1..=32 chars of [A-Za-z0-9._-], got '{sim}'"));
+                }
+
+                let bw_a2b = parse_rate(&bw_s)?;
+                let bw_rev = match bw_b2a {
+                    Some(ref s) => parse_rate(s)?,
+                    None => bw_a2b,
+                };
+                let delay_a2b = parse_duration(&delay_s)?;
+                let delay_rev = match delay_b2a {
+                    Some(ref s) => parse_duration(s)?,
+                    None => delay_a2b,
+                };
+                let jitter_a2b = parse_duration(&jitter_s)?;
+                let jitter_rev = match jitter_b2a {
+                    Some(ref s) => parse_duration(s)?,
+                    None => jitter_a2b,
+                };
+                let j_dist = parse_jitter_dist(&jitter_dist_s)?;
+                let j_corr = parse_corr(&jitter_corr_s)?;
+                let buffer_bytes = parse_size(&buffer_s)?;
+                let ecn_k_bytes = ecn_k.as_deref().map(parse_size).transpose()?;
+                if let Some(k) = ecn_k_bytes {
+                    if k > buffer_bytes {
+                        return Err(format!("--ecn-k ({k} B) must be <= --buffer ({buffer_bytes} B)"));
+                    }
+                }
+                let frame = parse_framing(&framing_s)?;
+                let loss_model = parse_loss_model(
+                    &loss_s,
+                    ge_p_bad.as_deref(),
+                    ge_p_good.as_deref(),
+                    ge_loss_bad.as_deref(),
+                    ge_loss_good.as_deref(),
+                )?;
+
+                let port_a2b = PortConfig {
+                    mtu: link_mtu,
+                    blackhole,
+                    bw_bps: bw_a2b,
+                    delay_ns: delay_a2b,
+                    fwd_delay_ns: 0,
+                    jitter_mean_ns: jitter_a2b,
+                    jitter_dist: j_dist,
+                    jitter_corr: j_corr,
+                    buffer_bytes,
+                    ecn_k_bytes,
+                    framing: frame,
+                    loss: loss_model,
+                };
+                let port_b2a = PortConfig {
+                    bw_bps: bw_rev,
+                    delay_ns: delay_rev,
+                    jitter_mean_ns: jitter_rev,
+                    ..port_a2b.clone()
+                };
+                let t = Topology::two_machine(sim, seed, core, spin_ns, mtu, [port_a2b, port_b2a]);
+                (t, delay_s, bw_s)
             };
 
             #[cfg(target_os = "linux")]
             {
-                if let Some(c) = core {
+                if let Some(c) = topo.core {
                     check_core(c)?;
                 }
-                let ctrl_path = format!("{}/control.sock", run_dir_of(&sim));
+                let ctrl_path = format!("{}/control.sock", run_dir_of(&topo.sim));
                 if ctrl_path.len() >= 108 {
                     return Err(format!(
                         "control.sock path is {} bytes, must be < 108",
@@ -220,46 +290,48 @@ fn run(cmd: Cmd) -> Res<()> {
                     ));
                 }
                 ns::up(ns::Config {
-                    sim,
-                    delay_s: delay,
-                    bw_s: bw,
-                    seed,
-                    spin_ns,
-                    core,
-                    mtu,
-                    port_cfgs: [port_a2b, port_b2a],
+                    topo,
+                    delay_s,
+                    bw_s,
                     max_inflight_bytes,
                     no_cgroup,
                 })
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = (core, max_inflight_bytes, no_cgroup, seed, port_a2b, port_b2a);
+                let _ = (topo, delay_s, bw_s, max_inflight_bytes, no_cgroup);
                 Err("netsim runtime is only supported on Linux".into())
             }
         }
         Cmd::Exec { sim, machine, cmd } => {
-            if !MACHINES.contains(&machine.as_str()) {
-                return Err(format!("machine must be one of {}, got '{machine}'", MACHINES.join(", ")));
-            }
             #[cfg(target_os = "linux")]
             {
-                control::exec_client(&sim, &machine, cmd)
+                control::exec_client(sim.as_deref(), &machine, cmd)
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = (sim, cmd);
+                let _ = (sim, machine, cmd);
                 Err("netsim runtime is only supported on Linux".into())
             }
         }
         Cmd::Stats { sim, reset } => {
             #[cfg(target_os = "linux")]
             {
-                control::stats_client(&sim, reset)
+                control::stats_client(sim.as_deref(), reset)
             }
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = (sim, reset);
+                Err("netsim runtime is only supported on Linux".into())
+            }
+        }
+        Cmd::Ls => {
+            #[cfg(target_os = "linux")]
+            {
+                control::ls_client()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
                 Err("netsim runtime is only supported on Linux".into())
             }
         }
@@ -271,7 +343,6 @@ fn err(msg: &str) -> ! {
     std::process::exit(2)
 }
 
-/// Base directory holding one subdir per sim: `$XDG_RUNTIME_DIR/netsim` or `/tmp/netsim-<uid>`.
 #[cfg(target_os = "linux")]
 pub(crate) fn base_dir() -> std::path::PathBuf {
     match std::env::var_os("XDG_RUNTIME_DIR") {
@@ -285,188 +356,12 @@ pub(crate) fn run_dir_of(sim: &str) -> String {
     format!("{}/{}", base_dir().display(), sim)
 }
 
-fn parse_duration(s: &str) -> Res<u64> {
-    // Longest unit first: "ns", "us" and "ms" all end in 's'.
-    let (digits, mult) = if let Some(d) = s.strip_suffix("ns") {
-        (d, 1)
-    } else if let Some(d) = s.strip_suffix("us") {
-        (d, 1_000)
-    } else if let Some(d) = s.strip_suffix("ms") {
-        (d, 1_000_000)
-    } else if s == "0" {
-        ("0", 1)
-    } else if let Some(d) = s.strip_suffix('s') {
-        (d, 1_000_000_000)
-    } else {
-        return Err(format!("expected '0' or a number with ns/us/ms/s, got '{s}'"));
-    };
-    let n: u64 = digits.parse().map_err(|_| format!("number out of range: '{s}'"))?;
-    n.checked_mul(mult).ok_or_else(|| format!("duration overflow: '{s}'"))
-}
-
-fn parse_rate(s: &str) -> Res<Option<u64>> {
-    if s == "0" {
-        return Ok(None);
-    }
-    let (num_str, mult) = if let Some(d) = s.strip_suffix("Tbps") {
-        (d, 1_000_000_000_000.0)
-    } else if let Some(d) = s.strip_suffix("Gbps") {
-        (d, 1_000_000_000.0)
-    } else if let Some(d) = s.strip_suffix("Mbps") {
-        (d, 1_000_000.0)
-    } else if let Some(d) = s.strip_suffix("Kbps") {
-        (d, 1_000.0)
-    } else if let Some(d) = s.strip_suffix("bps") {
-        (d, 1.0)
-    } else {
-        return Err(format!("expected '0' or a number with bps/Kbps/Mbps/Gbps/Tbps, got '{s}'"));
-    };
-    if num_str.is_empty()
-        || num_str.trim() != num_str
-        || num_str.starts_with('-')
-        || num_str.starts_with('+')
-    {
-        return Err(format!("invalid rate '{s}'"));
-    }
-    let val: f64 = num_str.parse().map_err(|_| format!("invalid rate '{s}'"))?;
-    if !val.is_finite() || val < 0.0 {
-        return Err(format!("rate must be finite and non-negative, got '{s}'"));
-    }
-    if val == 0.0 {
-        return Ok(None);
-    }
-    let scaled = val * mult;
-    if !scaled.is_finite() || scaled > MAX_BW_BPS as f64 {
-        return Err(format!("rate exceeds max 1Tbps or overflows: '{s}'"));
-    }
-    let bps = scaled.round() as u64;
-    if bps == 0 {
-        return Err(format!("positive rate '{s}' rounds to 0 bps"));
-    }
-    if bps > MAX_BW_BPS {
-        return Err(format!("rate exceeds max 1Tbps: '{s}'"));
-    }
-    Ok(Some(bps))
-}
-
-fn parse_size(s: &str) -> Res<u64> {
-    let (digits, mult) = if let Some(d) = s.strip_suffix("GB") {
-        (d, 1_000_000_000u64)
-    } else if let Some(d) = s.strip_suffix("MB") {
-        (d, 1_000_000u64)
-    } else if let Some(d) = s.strip_suffix("KB") {
-        (d, 1_000u64)
-    } else if let Some(d) = s.strip_suffix('B') {
-        (d, 1u64)
-    } else {
-        return Err(format!("expected size with B/KB/MB/GB, got '{s}'"));
-    };
-    let n: u64 = digits.parse().map_err(|_| format!("size out of range: '{s}'"))?;
-    let bytes = n.checked_mul(mult).ok_or_else(|| format!("size overflow: '{s}'"))?;
-    if bytes == 0 {
-        return Err(format!("size must be >= 1 byte, got '{s}'"));
-    }
-    Ok(bytes)
-}
-
-fn parse_prob(s: &str) -> Res<f64> {
-    let (num_str, div) = if let Some(d) = s.strip_suffix('%') {
-        (d, 100.0)
-    } else {
-        (s, 1.0)
-    };
-    if num_str.is_empty() || num_str.trim() != num_str {
-        return Err(format!("invalid probability '{s}'"));
-    }
-    let raw: f64 = num_str.parse().map_err(|_| format!("invalid probability '{s}'"))?;
-    let p = raw / div;
-    if !p.is_finite() || !(0.0..=1.0).contains(&p) {
-        return Err(format!("probability must be finite in [0, 1], got '{s}'"));
-    }
-    Ok(p)
-}
-
-fn parse_corr(s: &str) -> Res<f64> {
-    if s.is_empty() || s.trim() != s {
-        return Err(format!("invalid correlation '{s}'"));
-    }
-    let r: f64 = s.parse().map_err(|_| format!("invalid correlation '{s}'"))?;
-    if !r.is_finite() || !(0.0..1.0).contains(&r) {
-        return Err(format!("--jitter-corr must be finite in [0.0, 1.0), got '{s}'"));
-    }
-    Ok(r)
-}
-
-fn parse_jitter_dist(s: &str) -> Res<JitterDist> {
-    match s {
-        "exp" => Ok(JitterDist::Exp),
-        "pareto" => Ok(JitterDist::Pareto),
-        "uniform" => Ok(JitterDist::Uniform),
-        _ => Err(format!("--jitter-dist must be exp, pareto, or uniform, got '{s}'")),
-    }
-}
-
-fn parse_framing(s: &str) -> Res<Framing> {
-    match s {
-        "ethernet" => Ok(Framing::Ethernet),
-        "none" => Ok(Framing::None),
-        _ => Err(format!("--framing must be ethernet or none, got '{s}'")),
-    }
-}
-
-fn parse_loss_model(
-    loss: &str,
-    ge_p_bad: Option<&str>,
-    ge_p_good: Option<&str>,
-    ge_loss_bad: Option<&str>,
-    ge_loss_good: Option<&str>,
-) -> Res<LossModel> {
-    let p_loss = parse_prob(loss)?;
-    let any_ge = ge_p_bad.is_some()
-        || ge_p_good.is_some()
-        || ge_loss_bad.is_some()
-        || ge_loss_good.is_some();
-    if any_ge {
-        let (Some(pb), Some(pg), Some(lb)) = (ge_p_bad, ge_p_good, ge_loss_bad) else {
-            return Err(
-                "--ge-p-bad, --ge-p-good, and --ge-loss-bad must all be specified together".into(),
-            );
-        };
-        if p_loss > 0.0 {
-            return Err("--loss > 0 is mutually exclusive with --ge-*".into());
-        }
-        Ok(LossModel::GilbertElliott {
-            p_bad: parse_prob(pb)?,
-            p_good: parse_prob(pg)?,
-            loss_bad: parse_prob(lb)?,
-            loss_good: match ge_loss_good {
-                Some(lg) => parse_prob(lg)?,
-                None => 0.0,
-            },
-        })
-    } else if p_loss == 0.0 {
-        Ok(LossModel::None)
-    } else {
-        Ok(LossModel::Bernoulli(p_loss))
-    }
-}
-
-fn valid_sim(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 32
-        && name != "."
-        && name != ".."
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-}
-
-/// Reject a core outside the current process's affinity mask.
 #[cfg(target_os = "linux")]
 fn check_core(core: u32) -> Result<(), String> {
     let mut mask = [0u64; 16];
     if (core as usize) >= mask.len() * 64 {
         return Err(format!("core {core} is out of range"));
     }
-    // SAFETY: mask is 128 bytes, the size of a kernel cpu_set_t on x86_64.
     let rc = unsafe { libc::sched_getaffinity(0, (16 * 8) as _, mask.as_mut_ptr().cast()) };
     if rc != 0 {
         return Err(format!("sched_getaffinity failed: {}", io_err(&std::io::Error::last_os_error())));
@@ -482,12 +377,10 @@ pub(crate) fn io_err(e: &std::io::Error) -> String {
     e.to_string()
 }
 
-/// Write every byte of `s` to a blocking file descriptor, retrying EINTR.
 #[cfg(target_os = "linux")]
 pub(crate) fn write_all(fd: libc::c_int, s: &[u8]) -> std::io::Result<()> {
     let mut b = s;
     while !b.is_empty() {
-        // SAFETY: b is a valid read slice for b.len() bytes.
         let n = unsafe { libc::write(fd, b.as_ptr().cast(), b.len()) };
         if n < 0 {
             let e = std::io::Error::last_os_error();
@@ -507,6 +400,8 @@ pub(crate) fn write_all(fd: libc::c_int, s: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::port::LossModel;
+    use crate::topo::parse_prob;
 
     #[test]
     fn durations_parse_with_checked_arithmetic() {
@@ -581,10 +476,8 @@ mod tests {
             parse_loss_model("0", Some("0.02"), Some("0.2"), Some("1.0"), None).unwrap(),
             LossModel::GilbertElliott { p_bad: 0.02, p_good: 0.2, loss_bad: 1.0, loss_good: 0.0 }
         );
-        // Partial GE flags rejected
         assert!(parse_loss_model("0", Some("0.02"), Some("0.2"), None, None).is_err());
         assert!(parse_loss_model("0", None, None, None, Some("0.01")).is_err());
-        // Mutual exclusion with --loss > 0
         assert!(parse_loss_model("0.01", Some("0.02"), Some("0.2"), Some("1.0"), None).is_err());
     }
 
