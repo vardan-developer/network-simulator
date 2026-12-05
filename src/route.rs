@@ -120,6 +120,10 @@ mod tests {
             ecn_k_bytes: None,
             framing: Framing::Ethernet,
             loss: LossModel::None,
+            corrupt_p: 0.0,
+            duplicate_p: 0.0,
+            reorder_p: 0.0,
+            reorder_delay_ns: 0,
         }
     }
 

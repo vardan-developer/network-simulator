@@ -85,6 +85,15 @@ pub struct LinkSpec {
     pub parallel_idx: Option<usize>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkDir {
+    #[default]
+    Both,
+    A2b,
+    B2a,
+}
+
 #[derive(Debug, Clone)]
 pub struct Topology {
     pub sim: String,
@@ -106,6 +115,8 @@ pub struct Topology {
     pub node_by_name: HashMap<String, usize>,
     pub machine_by_name: HashMap<String, usize>,
     pub machine_out_port: Vec<Option<usize>>,
+    pub machine_link: Vec<Option<usize>>,
+    pub ip_to_machine: HashMap<u32, usize>,
     pub broadcast_ips: HashSet<[u8; 4]>,
 }
 
@@ -162,8 +173,36 @@ impl Topology {
             node_by_name: HashMap::from([("a".into(), 0), ("b".into(), 1)]),
             machine_by_name: HashMap::from([("a".into(), 0), ("b".into(), 1)]),
             machine_out_port: vec![Some(0), Some(1)],
+            machine_link: vec![Some(0), Some(0)],
+            ip_to_machine: HashMap::from([
+                (u32::from_be_bytes([10, 0, 0, 1]), 0),
+                (u32::from_be_bytes([10, 0, 0, 2]), 1),
+            ]),
             broadcast_ips: HashSet::from([[10, 0, 0, 255]]),
         }
+    }
+
+    pub fn resolve_link_ports(
+        &self,
+        a: &str,
+        b: &str,
+        index: Option<usize>,
+        dir: LinkDir,
+    ) -> Result<(usize, Vec<usize>), String> {
+        let link_id = self.resolve_link(a, b, index)?;
+        let link = &self.links[link_id];
+        let a_nid = self.node_by_name[a];
+        let (ab, ba) = if link.a_node == a_nid {
+            (link.port_ab, link.port_ba)
+        } else {
+            (link.port_ba, link.port_ab)
+        };
+        let ports = match dir {
+            LinkDir::Both => vec![ab, ba],
+            LinkDir::A2b => vec![ab],
+            LinkDir::B2a => vec![ba],
+        };
+        Ok((link_id, ports))
     }
 
     pub fn resolve_link(&self, a: &str, b: &str, index: Option<usize>) -> Result<usize, String> {
@@ -424,6 +463,10 @@ impl PortLayer {
                 ecn_k_bytes: None,
                 framing: Framing::Ethernet,
                 loss: LossModel::None,
+                corrupt_p: 0.0,
+                duplicate_p: 0.0,
+                reorder_p: 0.0,
+                reorder_delay_ns: 0,
             },
             cost: 1,
             ecn_k_span: None,
@@ -1540,6 +1583,7 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
     let mut links = Vec::with_capacity(resolved_links.len());
     let link_count = resolved_links.len();
     let mut machine_out_port = vec![None; machines.len()];
+    let mut machine_link = vec![None; machines.len()];
 
     for rl in resolved_links {
         let _ = rl.line_start;
@@ -1583,12 +1627,15 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
 
         if let NodeKind::Machine(mid) = nodes[rl.a_node].kind {
             machine_out_port[mid] = Some(pid_ab);
+            machine_link[mid] = Some(link_id);
         }
         if let NodeKind::Machine(mid) = nodes[rl.b_node].kind {
             machine_out_port[mid] = Some(pid_ba);
+            machine_link[mid] = Some(link_id);
         }
     }
 
+    let mut ip_to_machine = HashMap::new();
     for (mid, m) in machines.iter_mut().enumerate() {
         if let Some(mtu) = machine_explicit_mtu[mid] {
             m.mtu = mtu;
@@ -1596,6 +1643,9 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
             m.mtu = ports[pid].cfg.mtu;
         } else {
             m.mtu = 1500;
+        }
+        for &(ip, _) in &m.ips {
+            ip_to_machine.insert(u32::from_be_bytes(ip), mid);
         }
     }
 
@@ -1618,6 +1668,8 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         node_by_name,
         machine_by_name,
         machine_out_port,
+        machine_link,
+        ip_to_machine,
         broadcast_ips,
     })
 }
@@ -1723,12 +1775,21 @@ fn is_all_martian_net(net: Ipv4Net) -> bool {
         || (p == 32 && o == [255, 255, 255, 255])
 }
 
-fn line_at(src: &str, offset: usize) -> usize {
+pub(crate) fn line_at(src: &str, offset: usize) -> usize {
     1 + src[..offset.min(src.len())].bytes().filter(|&b| b == b'\n').count()
 }
 
-fn at_err(file: &str, src: &str, offset: usize, msg: &str) -> String {
+pub(crate) fn at_err(file: &str, src: &str, offset: usize, msg: &str) -> String {
     format!("{file}:{}: {msg}", line_at(src, offset))
+}
+
+pub(crate) fn parse_link_dir(s: &str) -> Result<LinkDir, String> {
+    match s {
+        "both" => Ok(LinkDir::Both),
+        "a2b" => Ok(LinkDir::A2b),
+        "b2a" => Ok(LinkDir::B2a),
+        _ => Err(format!("dir must be both, a2b, or b2a, got '{s}'")),
+    }
 }
 
 // ---------------------------------------------------------------- shared parsers & validators

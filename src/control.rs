@@ -3,13 +3,16 @@ use std::io::{Error, ErrorKind, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::ns::reexec;
+use crate::scenario::{FaultSpec, ScenarioEvent, parse_scenario_file};
 use crate::topo::valid_sim;
 use crate::{Res, base_dir, io_err, run_dir_of, write_all};
 
@@ -17,33 +20,66 @@ pub(crate) enum CtrlReq {
     Info,
     Stats { reset: bool },
     ExecBegin { machine: String },
-    ExecAttach { machine: String, run_id: String, pid: i32 },
-    FaultDown { a: String, b: String, index: Option<usize> },
+    ExecAttach { machine: String, run_id: String, machine_epoch: u64, pid: i32 },
+    FaultDown { a: String, b: String, index: Option<usize>, duration_ns: Option<u64> },
+    FaultApply { spec: FaultSpec, duration_ns: Option<u64> },
+    FaultResume { machine: String },
+    FaultRestart { machine: String },
     FaultLs,
     FaultClear { id: Option<u64> },
+    ScenarioRun { events: Vec<ScenarioEvent> },
+    ScenarioClear,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case", deny_unknown_fields)]
 enum RawCtrlReq {
-    Info,
+    Info {},
     Stats {
         #[serde(default)]
         reset: bool,
     },
-    ExecBegin { machine: String },
-    ExecAttach { machine: String, run_id: String },
+    ExecBegin {
+        machine: String,
+    },
+    ExecAttach {
+        machine: String,
+        run_id: String,
+        machine_epoch: u64,
+    },
     FaultDown {
         a: String,
         b: String,
         #[serde(default)]
         index: Option<usize>,
+        #[serde(default)]
+        duration_ns: Option<u64>,
     },
-    FaultLs,
+    FaultApply {
+        spec: FaultSpec,
+        #[serde(default)]
+        duration_ns: Option<u64>,
+    },
+    FaultResume {
+        machine: String,
+    },
+    FaultRestart {
+        machine: String,
+    },
+    FaultLs {},
     FaultClear {
         #[serde(default)]
         id: Option<u64>,
     },
+    ScenarioRun {
+        events: Vec<ScenarioEvent>,
+    },
+    ScenarioClear {},
+}
+
+pub(crate) struct CtrlMsg {
+    pub req: CtrlReq,
+    pub rsp_tx: SyncSender<CtrlRsp>,
 }
 
 pub(crate) struct CtrlRsp {
@@ -65,9 +101,12 @@ impl CtrlRsp {
     }
 }
 
-const DEADLINE: Duration = Duration::from_secs(2);
+const REQ_DEADLINE: Duration = Duration::from_secs(2);
+const RSP_DEADLINE: Duration = Duration::from_secs(2);
+const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
-const MAX_LINE: usize = 4096;
+const PROBE_MAX_LINE: usize = 4096;
+const MAX_REQ_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
 
 #[repr(C, align(8))]
@@ -75,14 +114,25 @@ struct CmsgBuf([u8; 64]);
 
 // ---------------------------------------------------------------- control thread
 
+const MAX_CONCURRENT_CLIENTS: usize = 64;
+
+struct ClientGuard(Arc<AtomicUsize>);
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub(crate) fn serve(
     listen_fd: i32,
     shutdown_efd: i32,
     ctrl_efd: i32,
-    req_tx: Sender<CtrlReq>,
-    rsp_rx: Receiver<CtrlRsp>,
+    req_tx: Sender<CtrlMsg>,
 ) {
+    let active = Arc::new(AtomicUsize::new(0));
+    let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
     loop {
+        workers.retain(|h| !h.is_finished());
         let mut pfds = [
             libc::pollfd { fd: listen_fd, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: shutdown_efd, events: libc::POLLIN, revents: 0 },
@@ -112,79 +162,95 @@ pub(crate) fn serve(
             continue;
         }
         let client = unsafe { OwnedFd::from_raw_fd(fd) };
-        handle_client(client.as_raw_fd(), shutdown_efd, ctrl_efd, &req_tx, &rsp_rx);
+        if active.load(Ordering::Relaxed) >= MAX_CONCURRENT_CLIENTS {
+            bad(client.as_raw_fd(), shutdown_efd, Instant::now() + RSP_DEADLINE, "too many concurrent control clients");
+            continue;
+        }
+        active.fetch_add(1, Ordering::Relaxed);
+        let guard = ClientGuard(Arc::clone(&active));
+        let tx = req_tx.clone();
+        if let Ok(h) = std::thread::Builder::new().name("ctrl-client".into()).spawn(move || {
+            let _g = guard;
+            handle_client(client.as_raw_fd(), shutdown_efd, ctrl_efd, &tx);
+        }) {
+            workers.push(h);
+        }
     }
     unsafe { libc::close(listen_fd) };
+    for h in workers {
+        let _ = h.join();
+    }
 }
 
 fn handle_client(
     fd: i32,
     shutdown_efd: i32,
     ctrl_efd: i32,
-    req_tx: &Sender<CtrlReq>,
-    rsp_rx: &Receiver<CtrlRsp>,
+    req_tx: &Sender<CtrlMsg>,
 ) {
-    let deadline = Instant::now() + DEADLINE;
     let mut pending_machine: Option<String> = None;
     loop {
-        let Some(line) = read_line(fd, shutdown_efd, deadline) else { return };
+        let req_deadline = Instant::now() + REQ_DEADLINE;
+        let Some(line) = read_line(fd, shutdown_efd, req_deadline) else { return };
         let raw: RawCtrlReq = match serde_json::from_slice(&line) {
             Ok(v) => v,
             Err(e) => {
-                bad(fd, shutdown_efd, deadline, &format!("bad request: {e}"));
+                bad(fd, shutdown_efd, Instant::now() + RSP_DEADLINE, &format!("bad request: {e}"));
                 return;
             }
         };
         let req = match raw {
-            RawCtrlReq::Info => CtrlReq::Info,
+            RawCtrlReq::Info {} => CtrlReq::Info,
             RawCtrlReq::Stats { reset } => CtrlReq::Stats { reset },
             RawCtrlReq::ExecBegin { machine } => CtrlReq::ExecBegin { machine },
-            RawCtrlReq::ExecAttach { machine, run_id } => {
+            RawCtrlReq::ExecAttach { machine, run_id, machine_epoch } => {
                 let Some(expected) = pending_machine.take() else {
-                    bad(fd, shutdown_efd, deadline, "exec_attach requires prior exec_begin");
+                    bad(fd, shutdown_efd, Instant::now() + RSP_DEADLINE, "exec_attach requires prior exec_begin");
                     return;
                 };
                 if machine != expected {
-                    bad(fd, shutdown_efd, deadline, "exec_attach machine does not match exec_begin");
+                    bad(fd, shutdown_efd, Instant::now() + RSP_DEADLINE, "exec_attach machine does not match exec_begin");
                     return;
                 }
                 match peer_pid(fd) {
-                    Some(pid) => CtrlReq::ExecAttach { machine, run_id, pid },
+                    Some(pid) => CtrlReq::ExecAttach { machine, run_id, machine_epoch, pid },
                     None => {
-                        bad(fd, shutdown_efd, deadline, "SO_PEERCRED failed");
+                        bad(fd, shutdown_efd, Instant::now() + RSP_DEADLINE, "SO_PEERCRED failed");
                         return;
                     }
                 }
             }
-            RawCtrlReq::FaultDown { a, b, index } => CtrlReq::FaultDown { a, b, index },
-            RawCtrlReq::FaultLs => CtrlReq::FaultLs,
+            RawCtrlReq::FaultDown { a, b, index, duration_ns } => {
+                CtrlReq::FaultDown { a, b, index, duration_ns }
+            }
+            RawCtrlReq::FaultApply { spec, duration_ns } => {
+                CtrlReq::FaultApply { spec, duration_ns }
+            }
+            RawCtrlReq::FaultResume { machine } => CtrlReq::FaultResume { machine },
+            RawCtrlReq::FaultRestart { machine } => CtrlReq::FaultRestart { machine },
+            RawCtrlReq::FaultLs {} => CtrlReq::FaultLs,
             RawCtrlReq::FaultClear { id } => CtrlReq::FaultClear { id },
+            RawCtrlReq::ScenarioRun { events } => CtrlReq::ScenarioRun { events },
+            RawCtrlReq::ScenarioClear {} => CtrlReq::ScenarioClear,
         };
         let begin_machine = match &req {
             CtrlReq::ExecBegin { machine } => Some(machine.clone()),
             _ => None,
         };
-        let last = matches!(
-            req,
-            CtrlReq::ExecAttach { .. }
-                | CtrlReq::Stats { .. }
-                | CtrlReq::Info
-                | CtrlReq::FaultDown { .. }
-                | CtrlReq::FaultLs
-                | CtrlReq::FaultClear { .. }
-        );
-        if req_tx.send(req).is_err() {
-            bad(fd, shutdown_efd, deadline, "sim is shutting down");
+        let last = !matches!(req, CtrlReq::ExecBegin { .. });
+        let (rsp_tx, rsp_rx): (SyncSender<CtrlRsp>, Receiver<CtrlRsp>) = sync_channel(1);
+        if req_tx.send(CtrlMsg { req, rsp_tx }).is_err() {
+            bad(fd, shutdown_efd, Instant::now() + RSP_DEADLINE, "sim is shutting down");
             return;
         }
         if write_all(ctrl_efd, &1u64.to_ne_bytes()).is_err() {
-            bad(fd, shutdown_efd, deadline, "cannot wake the engine");
+            bad(fd, shutdown_efd, Instant::now() + RSP_DEADLINE, "cannot wake the engine");
             return;
         }
         let rsp = match rsp_rx.recv() {
             Ok(r) => r,
             Err(_) => {
-                bad(fd, shutdown_efd, deadline, "sim is shutting down");
+                bad(fd, shutdown_efd, Instant::now() + RSP_DEADLINE, "sim is shutting down");
                 return;
             }
         };
@@ -193,7 +259,8 @@ fn handle_client(
                 pending_machine = Some(m);
             }
         }
-        let ok = write_frame(fd, shutdown_efd, deadline, &rsp.line, &rsp.fds).is_ok();
+        let rsp_deadline = Instant::now() + RSP_DEADLINE;
+        let ok = write_frame(fd, shutdown_efd, rsp_deadline, &rsp.line, &rsp.fds).is_ok();
         if last || !ok {
             return;
         }
@@ -313,18 +380,15 @@ fn write_frame(
 
 fn read_line(fd: i32, shutdown_efd: i32, deadline: Instant) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
+    let mut tmp = [0u8; 16_384];
     loop {
-        if let Some(p) = buf.iter().position(|&b| b == b'\n') {
-            return Some(buf[..p].to_vec());
-        }
-        if buf.len() >= MAX_LINE {
+        if buf.len() > MAX_REQ_BYTES {
             return None;
         }
         if !poll_until(fd, libc::POLLIN, shutdown_efd, deadline) {
             return None;
         }
-        let mut tmp = [0u8; 1024];
-        let cap = (MAX_LINE - buf.len()).min(tmp.len());
+        let cap = (MAX_REQ_BYTES + 1 - buf.len()).min(tmp.len());
         let r = unsafe { libc::read(fd, tmp.as_mut_ptr().cast::<std::ffi::c_void>(), cap) };
         if r < 0 {
             let e = Error::last_os_error();
@@ -336,7 +400,11 @@ fn read_line(fd: i32, shutdown_efd: i32, deadline: Instant) -> Option<Vec<u8>> {
         if r == 0 {
             return None;
         }
+        let prev_len = buf.len();
         buf.extend_from_slice(&tmp[..r as usize]);
+        if let Some(rel) = buf[prev_len..].iter().position(|&b| b == b'\n') {
+            return Some(buf[..prev_len + rel].to_vec());
+        }
     }
 }
 
@@ -488,7 +556,7 @@ fn probe_sim(sim_dir: &Path) -> Option<SimInfo> {
                 links: v.get("links")?.as_u64()?,
             });
         }
-        if buf.len() >= MAX_LINE {
+        if buf.len() >= PROBE_MAX_LINE {
             return None;
         }
         if !poll_fd(sock.as_raw_fd(), libc::POLLIN, deadline) {
@@ -609,9 +677,13 @@ fn send_cmd(fd: i32, v: &Value) -> Res<()> {
 }
 
 fn read_frame(fd: i32) -> Res<(Value, Vec<OwnedFd>)> {
+    let deadline = Instant::now() + CLIENT_READ_TIMEOUT;
     let mut fds: Vec<OwnedFd> = Vec::new();
     let mut buf = Vec::new();
     loop {
+        if !poll_fd(fd, libc::POLLIN, deadline) {
+            return Err("read timed out".into());
+        }
         let mut tmp = [0u8; 8192];
         let mut cbuf = CmsgBuf([0u8; 64]);
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -660,20 +732,20 @@ fn read_frame(fd: i32) -> Res<(Value, Vec<OwnedFd>)> {
         if r == 0 {
             return Err("sim closed the connection".into());
         }
+        let prev_len = buf.len();
         buf.extend_from_slice(&tmp[..r as usize]);
-        if buf.contains(&b'\n') {
-            break;
+        if let Some(rel) = buf[prev_len..].iter().position(|&b| b == b'\n') {
+            let nl = prev_len + rel;
+            let v: Value = serde_json::from_slice(&buf[..nl]).map_err(|e| format!("bad reply: {e}"))?;
+            if !v.get("ok").and_then(|o| o.as_bool()).unwrap_or(false) {
+                return Err(v.get("error").and_then(|e| e.as_str()).unwrap_or("unknown error").to_string());
+            }
+            return Ok((v, fds));
         }
         if buf.len() > MAX_REPLY_BYTES {
             return Err("reply too large".into());
         }
     }
-    let nl = buf.iter().position(|&b| b == b'\n').unwrap_or(buf.len());
-    let v: Value = serde_json::from_slice(&buf[..nl]).map_err(|e| format!("bad reply: {e}"))?;
-    if !v.get("ok").and_then(|o| o.as_bool()).unwrap_or(false) {
-        return Err(v.get("error").and_then(|e| e.as_str()).unwrap_or("unknown error").to_string());
-    }
-    Ok((v, fds))
 }
 
 fn run_simple_cmd(sim: Option<&str>, req: &Value) -> Res<Value> {
@@ -698,8 +770,37 @@ pub(crate) fn fault_down_client(
     a: &str,
     b: &str,
     index: Option<usize>,
+    duration_ns: Option<u64>,
 ) -> Res<()> {
-    let v = run_simple_cmd(sim, &json!({ "cmd": "fault_down", "a": a, "b": b, "index": index }))?;
+    let v = run_simple_cmd(
+        sim,
+        &json!({ "cmd": "fault_down", "a": a, "b": b, "index": index, "duration_ns": duration_ns }),
+    )?;
+    println!("{}", serde_json::to_string(&v).unwrap());
+    Ok(())
+}
+
+pub(crate) fn fault_apply_client(
+    sim: Option<&str>,
+    spec: FaultSpec,
+    duration_ns: Option<u64>,
+) -> Res<()> {
+    let v = run_simple_cmd(
+        sim,
+        &json!({ "cmd": "fault_apply", "spec": spec, "duration_ns": duration_ns }),
+    )?;
+    println!("{}", serde_json::to_string(&v).unwrap());
+    Ok(())
+}
+
+pub(crate) fn fault_resume_client(sim: Option<&str>, machine: &str) -> Res<()> {
+    let v = run_simple_cmd(sim, &json!({ "cmd": "fault_resume", "machine": machine }))?;
+    println!("{}", serde_json::to_string(&v).unwrap());
+    Ok(())
+}
+
+pub(crate) fn fault_restart_client(sim: Option<&str>, machine: &str) -> Res<()> {
+    let v = run_simple_cmd(sim, &json!({ "cmd": "fault_restart", "machine": machine }))?;
     println!("{}", serde_json::to_string(&v).unwrap());
     Ok(())
 }
@@ -716,6 +817,19 @@ pub(crate) fn fault_clear_client(sim: Option<&str>, id: Option<u64>) -> Res<()> 
     Ok(())
 }
 
+pub(crate) fn scenario_run_client(sim: Option<&str>, path: &Path) -> Res<()> {
+    let events = parse_scenario_file(path)?;
+    let v = run_simple_cmd(sim, &json!({ "cmd": "scenario_run", "events": events }))?;
+    println!("{}", serde_json::to_string(&v).unwrap());
+    Ok(())
+}
+
+pub(crate) fn scenario_clear_client(sim: Option<&str>) -> Res<()> {
+    let v = run_simple_cmd(sim, &json!({ "cmd": "scenario_clear" }))?;
+    println!("{}", serde_json::to_string(&v).unwrap());
+    Ok(())
+}
+
 pub(crate) fn exec_client(sim: Option<&str>, machine: &str, cmd: Vec<String>) -> Res<()> {
     let sim = resolve_sim(sim)?;
     let sock = connect(&sim)?;
@@ -725,6 +839,10 @@ pub(crate) fn exec_client(sim: Option<&str>, machine: &str, cmd: Vec<String>) ->
         return Err(format!("unexpected {} fds in exec_begin reply", fds1.len()));
     }
     let run_id = v.get("run_id").and_then(|r| r.as_str()).unwrap_or("").to_string();
+    let machine_epoch = v
+        .get("machine_epoch")
+        .and_then(|e| e.as_u64())
+        .ok_or_else(|| "missing machine_epoch in exec_begin reply".to_string())?;
     let cgroup_dir = v.get("cgroup_dir").and_then(|c| c.as_str()).map(str::to_string);
 
     if let Some(dir) = cgroup_dir {
@@ -758,7 +876,12 @@ pub(crate) fn exec_client(sim: Option<&str>, machine: &str, cmd: Vec<String>) ->
 
     send_cmd(
         sock.as_raw_fd(),
-        &json!({ "cmd": "exec_attach", "machine": machine, "run_id": run_id }),
+        &json!({
+            "cmd": "exec_attach",
+            "machine": machine,
+            "run_id": run_id,
+            "machine_epoch": machine_epoch,
+        }),
     )?;
     let (v, fds) = read_frame(sock.as_raw_fd())?;
     drop(sock);
@@ -848,7 +971,56 @@ mod tests {
     }
 
     #[test]
-    fn raw_ctrl_req_rejects_unknown_fields() {
+    fn read_line_exact_and_over_limit_with_concurrent_writer() {
+        let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        assert!(efd >= 0);
+        let shutdown = unsafe { OwnedFd::from_raw_fd(efd) };
+
+        // 1. > 64 KiB scenario request succeeds
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }, 0);
+        let rfd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wfd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let big_payload = vec![b'a'; 128 * 1024];
+        let mut big_line = big_payload.clone();
+        big_line.push(b'\n');
+        let writer = std::thread::spawn(move || write_all(wfd.as_raw_fd(), &big_line).unwrap());
+        let got = read_line(rfd.as_raw_fd(), shutdown.as_raw_fd(), Instant::now() + Duration::from_secs(5)).unwrap();
+        writer.join().unwrap();
+        assert_eq!(got.len(), 128 * 1024);
+
+        // 2. Exact MAX_REQ_BYTES (excluding '\n') succeeds
+        let mut fds2 = [0i32; 2];
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds2.as_mut_ptr()) }, 0);
+        let rfd2 = unsafe { OwnedFd::from_raw_fd(fds2[0]) };
+        let wfd2 = unsafe { OwnedFd::from_raw_fd(fds2[1]) };
+        let exact_writer = std::thread::spawn(move || {
+            let mut msg = vec![b'b'; MAX_REQ_BYTES];
+            msg.push(b'\n');
+            write_all(wfd2.as_raw_fd(), &msg).unwrap();
+        });
+        let got2 = read_line(rfd2.as_raw_fd(), shutdown.as_raw_fd(), Instant::now() + Duration::from_secs(5)).unwrap();
+        exact_writer.join().unwrap();
+        assert_eq!(got2.len(), MAX_REQ_BYTES);
+
+        // 3. MAX_REQ_BYTES + 1 without '\n' rejected cleanly
+        let mut fds3 = [0i32; 2];
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds3.as_mut_ptr()) }, 0);
+        let rfd3 = unsafe { OwnedFd::from_raw_fd(fds3[0]) };
+        let wfd3 = unsafe { OwnedFd::from_raw_fd(fds3[1]) };
+        let over_writer = std::thread::spawn(move || {
+            let mut msg = vec![b'c'; MAX_REQ_BYTES + 1];
+            msg.push(b'\n');
+            let _ = write_all(wfd3.as_raw_fd(), &msg);
+        });
+        let got3 = read_line(rfd3.as_raw_fd(), shutdown.as_raw_fd(), Instant::now() + Duration::from_secs(5));
+        drop(rfd3);
+        over_writer.join().unwrap();
+        assert!(got3.is_none());
+    }
+
+    #[test]
+    fn raw_ctrl_req_rejects_unknown_nested_fields() {
         assert!(serde_json::from_slice::<RawCtrlReq>(br#"{"cmd":"fault_clear","idd":7}"#).is_err());
         assert!(
             serde_json::from_slice::<RawCtrlReq>(
@@ -856,6 +1028,41 @@ mod tests {
             )
             .is_err()
         );
+        // Nested unknown field in FaultSpec / LossSpec / ScenarioEvent / ScenarioAction
+        assert!(
+            serde_json::from_slice::<RawCtrlReq>(
+                br#"{"cmd":"fault_apply","spec":{"kind":"corrupt","a":"a","b":"b","p":0.1,"extra":1}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_slice::<RawCtrlReq>(
+                br#"{"cmd":"fault_apply","spec":{"kind":"loss","a":"a","b":"b","model":{"type":"bernoulli","p":0.1,"extra":1}}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_slice::<RawCtrlReq>(
+                br#"{"cmd":"scenario_run","events":[{"at_ns":0,"action":{"action":"clear"},"bogus":1}]}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_slice::<RawCtrlReq>(
+                br#"{"cmd":"scenario_run","events":[{"at_ns":0,"action":{"action":"clear","duration_ns":100}}]}"#
+            )
+            .is_err()
+        );
+        // Valid nested request parses, and wire-IR validator catches bad range
+        let parsed = serde_json::from_slice::<RawCtrlReq>(
+            br#"{"cmd":"fault_apply","spec":{"kind":"throttle","a":"a","b":"b","bw_bps":0}}"#,
+        )
+        .unwrap();
+        if let RawCtrlReq::FaultApply { spec, duration_ns } = parsed {
+            assert!(crate::scenario::validate_fault_spec(&spec, duration_ns).is_err());
+        } else {
+            panic!("expected FaultApply");
+        }
         assert!(matches!(
             serde_json::from_slice::<RawCtrlReq>(br#"{"cmd":"fault_clear","id":7}"#).unwrap(),
             RawCtrlReq::FaultClear { id: Some(7) }

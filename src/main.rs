@@ -7,6 +7,7 @@ mod ns;
 mod packet;
 mod port;
 mod route;
+mod scenario;
 mod sim;
 mod topo;
 
@@ -14,10 +15,11 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
-use crate::port::PortConfig;
+use crate::port::{LossModel, PortConfig};
+use crate::scenario::{FaultSpec, LossSpec, validate_duration_opt, validate_fault_spec};
 use crate::topo::{
-    Topology, parse_corr, parse_duration, parse_framing, parse_jitter_dist, parse_loss_model,
-    parse_rate, parse_size, valid_sim,
+    Topology, parse_corr, parse_duration, parse_framing, parse_jitter_dist, parse_link_dir,
+    parse_loss_model, parse_prob, parse_rate, parse_size, valid_sim,
 };
 
 #[derive(Parser)]
@@ -111,8 +113,25 @@ enum Cmd {
         #[command(subcommand)]
         action: FaultCmd,
     },
+    /// Run or clear timed fault scenarios.
+    Scenario {
+        #[arg(long, global = true, value_name = "name")]
+        sim: Option<String>,
+        #[command(subcommand)]
+        action: ScenarioCmd,
+    },
     /// List running simulations.
     Ls,
+}
+
+#[derive(Subcommand)]
+enum ScenarioCmd {
+    /// Schedule a scenario from a TOML file.
+    Run {
+        file: PathBuf,
+    },
+    /// Cancel all pending scenario events.
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -121,9 +140,203 @@ enum FaultCmd {
     Down {
         a: String,
         b: String,
-        /// Parallel link index (required when multiple links connect a and b).
         #[arg(long, value_name = "n")]
         index: Option<usize>,
+        #[arg(long, value_name = "dur")]
+        duration: Option<String>,
+    },
+    /// Flap a link repeatedly between down and up.
+    Flap {
+        a: String,
+        b: String,
+        #[arg(long, value_name = "dur")]
+        up: String,
+        #[arg(long, value_name = "dur")]
+        down: String,
+        #[arg(long, value_name = "n")]
+        index: Option<usize>,
+        #[arg(long, value_name = "dur")]
+        duration: Option<String>,
+    },
+    /// Apply Bernoulli or Gilbert-Elliott packet loss to a link.
+    Loss {
+        a: String,
+        b: String,
+        #[arg(value_name = "prob|pct", allow_hyphen_values = true)]
+        val: Option<String>,
+        #[arg(long, value_name = "prob|pct", allow_hyphen_values = true)]
+        p: Option<String>,
+        #[arg(long, value_name = "prob", allow_hyphen_values = true)]
+        ge_p_bad: Option<String>,
+        #[arg(long, value_name = "prob", allow_hyphen_values = true)]
+        ge_p_good: Option<String>,
+        #[arg(long, value_name = "prob", allow_hyphen_values = true)]
+        ge_loss_bad: Option<String>,
+        #[arg(long, value_name = "prob", allow_hyphen_values = true)]
+        ge_loss_good: Option<String>,
+        #[arg(long, value_name = "both|a2b|b2a", default_value = "both")]
+        dir: String,
+        #[arg(long, value_name = "n")]
+        index: Option<usize>,
+        #[arg(long, value_name = "dur")]
+        duration: Option<String>,
+    },
+    /// Flip 1 random bit in the IPv4 payload with probability p.
+    Corrupt {
+        a: String,
+        b: String,
+        #[arg(value_name = "prob|pct", allow_hyphen_values = true)]
+        val: Option<String>,
+        #[arg(long, value_name = "prob|pct", allow_hyphen_values = true)]
+        p: Option<String>,
+        #[arg(long, value_name = "both|a2b|b2a", default_value = "both")]
+        dir: String,
+        #[arg(long, value_name = "n")]
+        index: Option<usize>,
+        #[arg(long, value_name = "dur")]
+        duration: Option<String>,
+    },
+    /// Duplicate admitted packets with probability p.
+    Duplicate {
+        a: String,
+        b: String,
+        #[arg(value_name = "prob|pct", allow_hyphen_values = true)]
+        val: Option<String>,
+        #[arg(long, value_name = "prob|pct", allow_hyphen_values = true)]
+        p: Option<String>,
+        #[arg(long, value_name = "both|a2b|b2a", default_value = "both")]
+        dir: String,
+        #[arg(long, value_name = "n")]
+        index: Option<usize>,
+        #[arg(long, value_name = "dur")]
+        duration: Option<String>,
+    },
+    /// Reorder packets with probability p by adding extra delay exempt from FIFO.
+    Reorder {
+        a: String,
+        b: String,
+        #[arg(value_name = "prob|pct", allow_hyphen_values = true)]
+        val: Option<String>,
+        #[arg(long, value_name = "prob|pct", allow_hyphen_values = true)]
+        p: Option<String>,
+        #[arg(long, value_name = "dur", default_value = "10ms")]
+        delay: String,
+        #[arg(long, value_name = "both|a2b|b2a", default_value = "both")]
+        dir: String,
+        #[arg(long, value_name = "n")]
+        index: Option<usize>,
+        #[arg(long, value_name = "dur")]
+        duration: Option<String>,
+    },
+    /// Add extra propagation delay to a link.
+    Delay {
+        a: String,
+        b: String,
+        #[arg(value_name = "dur")]
+        val: Option<String>,
+        #[arg(long, value_name = "dur")]
+        delay: Option<String>,
+        #[arg(long, value_name = "both|a2b|b2a", default_value = "both")]
+        dir: String,
+        #[arg(long, value_name = "n")]
+        index: Option<usize>,
+        #[arg(long, value_name = "dur")]
+        duration: Option<String>,
+    },
+    /// Add jitter to a link.
+    Jitter {
+        a: String,
+        b: String,
+        #[arg(value_name = "dur")]
+        val: Option<String>,
+        #[arg(long, value_name = "dur")]
+        jitter: Option<String>,
+        #[arg(long, value_name = "exp|pareto|uniform")]
+        dist: Option<String>,
+        #[arg(long, value_name = "rho", allow_hyphen_values = true)]
+        corr: Option<String>,
+        #[arg(long, value_name = "both|a2b|b2a", default_value = "both")]
+        dir: String,
+        #[arg(long, value_name = "n")]
+        index: Option<usize>,
+        #[arg(long, value_name = "dur")]
+        duration: Option<String>,
+    },
+    /// Override bandwidth on a link.
+    Throttle {
+        a: String,
+        b: String,
+        #[arg(value_name = "rate")]
+        val: Option<String>,
+        #[arg(long, value_name = "rate")]
+        bw: Option<String>,
+        #[arg(long, value_name = "both|a2b|b2a", default_value = "both")]
+        dir: String,
+        #[arg(long, value_name = "n")]
+        index: Option<usize>,
+        #[arg(long, value_name = "dur")]
+        duration: Option<String>,
+    },
+    /// Lower MTU on a link.
+    Mtu {
+        a: String,
+        b: String,
+        #[arg(value_name = "bytes")]
+        val: Option<usize>,
+        #[arg(long, value_name = "bytes")]
+        mtu: Option<usize>,
+        #[arg(long, value_name = "both|a2b|b2a", default_value = "both")]
+        dir: String,
+        #[arg(long, value_name = "n")]
+        index: Option<usize>,
+        #[arg(long, value_name = "dur")]
+        duration: Option<String>,
+    },
+    /// Drop oversized DF packets silently without ICMP frag-needed.
+    Blackhole {
+        a: String,
+        b: String,
+        #[arg(long, value_name = "both|a2b|b2a", default_value = "both")]
+        dir: String,
+        #[arg(long, value_name = "n")]
+        index: Option<usize>,
+        #[arg(long, value_name = "dur")]
+        duration: Option<String>,
+    },
+    /// Partition machines into isolated groups (drop traffic between groups).
+    Partition {
+        #[arg(long = "group", value_name = "M1[,M2...]")]
+        group: Vec<String>,
+        #[arg(value_name = "M1[,M2...]")]
+        groups: Vec<String>,
+        #[arg(long, value_name = "dur")]
+        duration: Option<String>,
+    },
+    /// Take a machine's link down without reconverging routes.
+    Isolate {
+        machine: String,
+        #[arg(long, value_name = "dur")]
+        duration: Option<String>,
+    },
+    /// Freeze a machine's cgroup.
+    Pause {
+        machine: String,
+        #[arg(long, value_name = "dur")]
+        duration: Option<String>,
+    },
+    /// Unfreeze a paused machine's cgroup.
+    Resume {
+        machine: String,
+    },
+    /// Simulate sudden power loss on a machine (gate traffic, kill cgroup, close namespaces).
+    Crash {
+        machine: String,
+        #[arg(long, value_name = "dur")]
+        duration: Option<String>,
+    },
+    /// Recreate fresh namespaces and tun for a crashed machine.
+    Restart {
+        machine: String,
     },
     /// List active faults.
     Ls,
@@ -292,6 +505,10 @@ fn run(cmd: Cmd) -> Res<()> {
                     ecn_k_bytes,
                     framing: frame,
                     loss: loss_model,
+                    corrupt_p: 0.0,
+                    duplicate_p: 0.0,
+                    reorder_p: 0.0,
+                    reorder_delay_ns: 0,
                 };
                 let port_b2a = PortConfig {
                     bw_bps: bw_rev,
@@ -352,19 +569,276 @@ fn run(cmd: Cmd) -> Res<()> {
             }
         }
         Cmd::Fault { sim, action } => {
+            #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+            enum PreparedFault {
+                Down { a: String, b: String, index: Option<usize>, duration_ns: Option<u64> },
+                Apply { spec: FaultSpec, duration_ns: Option<u64> },
+                Resume { machine: String },
+                Restart { machine: String },
+                Ls,
+                Clear { id: Option<u64> },
+            }
+
+            let opt_dur = |d: Option<String>| -> Res<Option<u64>> {
+                let ns = d.as_deref().map(parse_duration).transpose()?;
+                validate_duration_opt(ns)?;
+                Ok(ns)
+            };
+            let one_of = |pos: Option<String>, flag: Option<String>, name: &str| -> Res<String> {
+                match (pos, flag) {
+                    (Some(v), None) | (None, Some(v)) => Ok(v),
+                    (Some(_), Some(_)) => Err(format!("specify either positional value or {name}, not both")),
+                    (None, None) => Err(format!("missing required {name}")),
+                }
+            };
+
+            let prep = match action {
+                FaultCmd::Down { a, b, index, duration } => {
+                    PreparedFault::Down { a, b, index, duration_ns: opt_dur(duration)? }
+                }
+                FaultCmd::Flap { a, b, up, down, index, duration } => {
+                    let duration_ns = opt_dur(duration)?;
+                    let spec = FaultSpec::Flap {
+                        a,
+                        b,
+                        index,
+                        up_ns: parse_duration(&up)?,
+                        down_ns: parse_duration(&down)?,
+                    };
+                    validate_fault_spec(&spec, duration_ns)?;
+                    PreparedFault::Apply { spec, duration_ns }
+                }
+                FaultCmd::Loss {
+                    a,
+                    b,
+                    val,
+                    p,
+                    ge_p_bad,
+                    ge_p_good,
+                    ge_loss_bad,
+                    ge_loss_good,
+                    dir,
+                    index,
+                    duration,
+                } => {
+                    let duration_ns = opt_dur(duration)?;
+                    let dir = parse_link_dir(&dir)?;
+                    let p_str = match (val, p) {
+                        (Some(v), None) | (None, Some(v)) => Some(v),
+                        (Some(_), Some(_)) => {
+                            return Err("specify either positional probability or --p, not both".into());
+                        }
+                        (None, None) => None,
+                    };
+                    let any_ge = ge_p_bad.is_some()
+                        || ge_p_good.is_some()
+                        || ge_loss_bad.is_some()
+                        || ge_loss_good.is_some();
+                    if p_str.is_none() && !any_ge {
+                        return Err("loss requires probability or --ge-p-bad/--ge-p-good/--ge-loss-bad".into());
+                    }
+                    let model = match parse_loss_model(
+                        p_str.as_deref().unwrap_or("0"),
+                        ge_p_bad.as_deref(),
+                        ge_p_good.as_deref(),
+                        ge_loss_bad.as_deref(),
+                        ge_loss_good.as_deref(),
+                    )? {
+                        LossModel::None => return Err("loss probability must be > 0".into()),
+                        LossModel::Bernoulli(p) => LossSpec::Bernoulli { p },
+                        LossModel::GilbertElliott { p_bad, p_good, loss_bad, loss_good } => {
+                            LossSpec::GilbertElliott { p_bad, p_good, loss_bad, loss_good }
+                        }
+                    };
+                    let spec = FaultSpec::Loss { a, b, index, dir, model };
+                    validate_fault_spec(&spec, duration_ns)?;
+                    PreparedFault::Apply { spec, duration_ns }
+                }
+                FaultCmd::Corrupt { a, b, val, p, dir, index, duration } => {
+                    let duration_ns = opt_dur(duration)?;
+                    let spec = FaultSpec::Corrupt {
+                        a,
+                        b,
+                        index,
+                        dir: parse_link_dir(&dir)?,
+                        p: parse_prob(&one_of(val, p, "--p")?)?,
+                    };
+                    validate_fault_spec(&spec, duration_ns)?;
+                    PreparedFault::Apply { spec, duration_ns }
+                }
+                FaultCmd::Duplicate { a, b, val, p, dir, index, duration } => {
+                    let duration_ns = opt_dur(duration)?;
+                    let spec = FaultSpec::Duplicate {
+                        a,
+                        b,
+                        index,
+                        dir: parse_link_dir(&dir)?,
+                        p: parse_prob(&one_of(val, p, "--p")?)?,
+                    };
+                    validate_fault_spec(&spec, duration_ns)?;
+                    PreparedFault::Apply { spec, duration_ns }
+                }
+                FaultCmd::Reorder { a, b, val, p, delay, dir, index, duration } => {
+                    let duration_ns = opt_dur(duration)?;
+                    let spec = FaultSpec::Reorder {
+                        a,
+                        b,
+                        index,
+                        dir: parse_link_dir(&dir)?,
+                        p: parse_prob(&one_of(val, p, "--p")?)?,
+                        delay_ns: parse_duration(&delay)?,
+                    };
+                    validate_fault_spec(&spec, duration_ns)?;
+                    PreparedFault::Apply { spec, duration_ns }
+                }
+                FaultCmd::Delay { a, b, val, delay, dir, index, duration } => {
+                    let duration_ns = opt_dur(duration)?;
+                    let spec = FaultSpec::Delay {
+                        a,
+                        b,
+                        index,
+                        dir: parse_link_dir(&dir)?,
+                        add_ns: parse_duration(&one_of(val, delay, "--delay")?)?,
+                    };
+                    validate_fault_spec(&spec, duration_ns)?;
+                    PreparedFault::Apply { spec, duration_ns }
+                }
+                FaultCmd::Jitter { a, b, val, jitter, dist, corr, dir, index, duration } => {
+                    let duration_ns = opt_dur(duration)?;
+                    let spec = FaultSpec::Jitter {
+                        a,
+                        b,
+                        index,
+                        dir: parse_link_dir(&dir)?,
+                        add_ns: parse_duration(&one_of(val, jitter, "--jitter")?)?,
+                        dist: dist.as_deref().map(parse_jitter_dist).transpose()?,
+                        corr: corr.as_deref().map(parse_corr).transpose()?,
+                    };
+                    validate_fault_spec(&spec, duration_ns)?;
+                    PreparedFault::Apply { spec, duration_ns }
+                }
+                FaultCmd::Throttle { a, b, val, bw, dir, index, duration } => {
+                    let duration_ns = opt_dur(duration)?;
+                    let bw_s = one_of(val, bw, "--bw")?;
+                    let bw_bps = parse_rate(&bw_s)?
+                        .ok_or_else(|| "throttle rate must be > 0".to_string())?;
+                    let spec = FaultSpec::Throttle {
+                        a,
+                        b,
+                        index,
+                        dir: parse_link_dir(&dir)?,
+                        bw_bps,
+                    };
+                    validate_fault_spec(&spec, duration_ns)?;
+                    PreparedFault::Apply { spec, duration_ns }
+                }
+                FaultCmd::Mtu { a, b, val, mtu, dir, index, duration } => {
+                    let duration_ns = opt_dur(duration)?;
+                    let mtu = match (val, mtu) {
+                        (Some(v), None) | (None, Some(v)) => v,
+                        (Some(_), Some(_)) => {
+                            return Err("specify either positional MTU or --mtu, not both".into());
+                        }
+                        (None, None) => return Err("missing required --mtu".into()),
+                    };
+                    let spec = FaultSpec::Mtu {
+                        a,
+                        b,
+                        index,
+                        dir: parse_link_dir(&dir)?,
+                        mtu,
+                    };
+                    validate_fault_spec(&spec, duration_ns)?;
+                    PreparedFault::Apply { spec, duration_ns }
+                }
+                FaultCmd::Blackhole { a, b, dir, index, duration } => {
+                    let duration_ns = opt_dur(duration)?;
+                    let spec = FaultSpec::Blackhole {
+                        a,
+                        b,
+                        index,
+                        dir: parse_link_dir(&dir)?,
+                    };
+                    validate_fault_spec(&spec, duration_ns)?;
+                    PreparedFault::Apply { spec, duration_ns }
+                }
+                FaultCmd::Partition { group, groups, duration } => {
+                    let duration_ns = opt_dur(duration)?;
+                    let raw_groups: Vec<String> = group.into_iter().chain(groups).collect();
+                    let parsed_groups: Vec<Vec<String>> = raw_groups
+                        .into_iter()
+                        .map(|g| g.split(',').map(|s| s.trim().to_string()).collect())
+                        .collect();
+                    let spec = FaultSpec::Partition { groups: parsed_groups };
+                    validate_fault_spec(&spec, duration_ns)?;
+                    PreparedFault::Apply { spec, duration_ns }
+                }
+                FaultCmd::Isolate { machine, duration } => {
+                    let duration_ns = opt_dur(duration)?;
+                    let spec = FaultSpec::Isolate { machine };
+                    validate_fault_spec(&spec, duration_ns)?;
+                    PreparedFault::Apply { spec, duration_ns }
+                }
+                FaultCmd::Pause { machine, duration } => {
+                    let duration_ns = opt_dur(duration)?;
+                    let spec = FaultSpec::Pause { machine };
+                    validate_fault_spec(&spec, duration_ns)?;
+                    PreparedFault::Apply { spec, duration_ns }
+                }
+                FaultCmd::Resume { machine } => PreparedFault::Resume { machine },
+                FaultCmd::Crash { machine, duration } => {
+                    let duration_ns = opt_dur(duration)?;
+                    let spec = FaultSpec::Crash { machine };
+                    validate_fault_spec(&spec, duration_ns)?;
+                    PreparedFault::Apply { spec, duration_ns }
+                }
+                FaultCmd::Restart { machine } => PreparedFault::Restart { machine },
+                FaultCmd::Ls => PreparedFault::Ls,
+                FaultCmd::Clear { id } => PreparedFault::Clear { id },
+            };
+
             #[cfg(target_os = "linux")]
             {
-                match action {
-                    FaultCmd::Down { a, b, index } => {
-                        control::fault_down_client(sim.as_deref(), &a, &b, index)
+                match prep {
+                    PreparedFault::Down { a, b, index, duration_ns } => {
+                        control::fault_down_client(sim.as_deref(), &a, &b, index, duration_ns)
                     }
-                    FaultCmd::Ls => control::fault_ls_client(sim.as_deref()),
-                    FaultCmd::Clear { id } => control::fault_clear_client(sim.as_deref(), id),
+                    PreparedFault::Apply { spec, duration_ns } => {
+                        control::fault_apply_client(sim.as_deref(), spec, duration_ns)
+                    }
+                    PreparedFault::Resume { machine } => {
+                        control::fault_resume_client(sim.as_deref(), &machine)
+                    }
+                    PreparedFault::Restart { machine } => {
+                        control::fault_restart_client(sim.as_deref(), &machine)
+                    }
+                    PreparedFault::Ls => control::fault_ls_client(sim.as_deref()),
+                    PreparedFault::Clear { id } => control::fault_clear_client(sim.as_deref(), id),
                 }
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = (sim, action);
+                let _ = (sim, prep);
+                Err("netsim runtime is only supported on Linux".into())
+            }
+        }
+        Cmd::Scenario { sim, action } => {
+            #[cfg(target_os = "linux")]
+            {
+                match action {
+                    ScenarioCmd::Run { file } => control::scenario_run_client(sim.as_deref(), &file),
+                    ScenarioCmd::Clear => control::scenario_clear_client(sim.as_deref()),
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                match action {
+                    ScenarioCmd::Run { file } => {
+                        let _ = scenario::parse_scenario_file(&file)?;
+                    }
+                    ScenarioCmd::Clear => {}
+                }
+                let _ = sim;
                 Err("netsim runtime is only supported on Linux".into())
             }
         }

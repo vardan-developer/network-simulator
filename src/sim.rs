@@ -1,7 +1,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::BinaryHeap;
 
 use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::{RngCore, SeedableRng};
@@ -10,22 +10,144 @@ use crate::packet::{
     PktErr, build_icmp_echo_reply, build_icmp_error, checksum, decrement_ttl, extract_flow_key,
     is_multicast, parse_ipv4, select_ecmp_hop,
 };
-use crate::port::{EnqueueOutcome, MonoTime, Port};
+use crate::port::{EnqueueOutcome, JitterDist, LossModel, MonoTime, Port};
 use crate::route::{self, RoutingTable};
-use crate::topo::{NodeKind, Topology};
+use crate::scenario::{
+    FaultSpec, LossSpec, MAX_SCENARIO_EVENTS, ScenarioAction, ScenarioEvent, validate_fault_spec,
+    validate_scenario_events,
+};
+use crate::topo::{LinkDir, MachineSpec, NodeKind, Topology};
 
 pub const MAX_INFLIGHT_PKTS: u64 = 65_536;
 pub const MAX_ACTIVE_FAULTS: usize = 4_096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FaultKind {
-    Down,
+pub enum MachineState {
+    Running,
+    Paused,
+    Crashing,
+    Crashed,
 }
 
-impl FaultKind {
+impl MachineState {
     pub fn as_str(self) -> &'static str {
         match self {
-            FaultKind::Down => "down",
+            MachineState::Running => "running",
+            MachineState::Paused => "paused",
+            MachineState::Crashing => "crashing",
+            MachineState::Crashed => "crashed",
+        }
+    }
+}
+
+pub(crate) trait LifecycleOps {
+    fn has_cgroups(&self) -> bool;
+    fn cgroup_write_freeze(&mut self, mid: usize, epoch: u64, freeze: bool) -> Result<(), String>;
+    fn cgroup_wait_frozen(&mut self, mid: usize, epoch: u64, want: bool, timeout_ms: u64) -> Result<(), String>;
+    fn cgroup_read_frozen(&mut self, mid: usize, epoch: u64) -> Result<bool, String>;
+    fn cgroup_kill_and_wait(&mut self, mid: usize, epoch: u64, timeout_ms: u64) -> Result<(), String>;
+    fn cgroup_retire_gen(&mut self, mid: usize, epoch: u64) -> Result<(), String>;
+    fn cgroup_create_gen(&mut self, mid: usize, epoch: u64) -> Result<(), String>;
+    fn detach_tun(&mut self, mid: usize) -> Result<(), String>;
+    fn close_machine(&mut self, mid: usize);
+    fn create_and_attach_machine(&mut self, mid: usize, spec: &MachineSpec) -> Result<(), String>;
+}
+
+#[cfg(test)]
+pub(crate) struct NoopLifecycleOps;
+
+#[cfg(test)]
+impl LifecycleOps for NoopLifecycleOps {
+    fn has_cgroups(&self) -> bool {
+        false
+    }
+    fn cgroup_write_freeze(&mut self, _: usize, _: u64, _: bool) -> Result<(), String> {
+        Err("cgroups are disabled".into())
+    }
+    fn cgroup_wait_frozen(&mut self, _: usize, _: u64, _: bool, _: u64) -> Result<(), String> {
+        Err("cgroups are disabled".into())
+    }
+    fn cgroup_read_frozen(&mut self, _: usize, _: u64) -> Result<bool, String> {
+        Err("cgroups are disabled".into())
+    }
+    fn cgroup_kill_and_wait(&mut self, _: usize, _: u64, _: u64) -> Result<(), String> {
+        Err("cgroups are disabled".into())
+    }
+    fn cgroup_retire_gen(&mut self, _: usize, _: u64) -> Result<(), String> {
+        Err("cgroups are disabled".into())
+    }
+    fn cgroup_create_gen(&mut self, _: usize, _: u64) -> Result<(), String> {
+        Err("cgroups are disabled".into())
+    }
+    fn detach_tun(&mut self, _: usize) -> Result<(), String> {
+        Err("cgroups are disabled".into())
+    }
+    fn close_machine(&mut self, _: usize) {}
+    fn create_and_attach_machine(&mut self, _: usize, _: &MachineSpec) -> Result<(), String> {
+        Err("cgroups are disabled".into())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ActiveFaultKind {
+    Down { link_id: usize },
+    Flap { link_id: usize, up_ns: u64, down_ns: u64, currently_down: bool, phase_seq: u64 },
+    Isolate { mid: usize, link_id: usize },
+    Delay { link_id: usize, ports: Vec<usize>, add_ns: u64 },
+    Jitter { link_id: usize, ports: Vec<usize>, add_ns: u64, dist: Option<JitterDist>, corr: Option<f64> },
+    Throttle { link_id: usize, ports: Vec<usize>, bw_bps: u64 },
+    Mtu { link_id: usize, ports: Vec<usize>, mtu: usize },
+    Blackhole { link_id: usize, ports: Vec<usize> },
+    Loss { link_id: usize, ports: Vec<usize>, model: LossModel },
+    Corrupt { link_id: usize, ports: Vec<usize>, p: f64 },
+    Duplicate { link_id: usize, ports: Vec<usize>, p: f64 },
+    Reorder { link_id: usize, ports: Vec<usize>, p: f64, delay_ns: u64 },
+    Partition { groups: Vec<Option<usize>>, group_names: Vec<Vec<String>> },
+    Pause { mid: usize },
+    Crash { mid: usize },
+}
+
+impl ActiveFaultKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ActiveFaultKind::Down { .. } => "down",
+            ActiveFaultKind::Flap { .. } => "flap",
+            ActiveFaultKind::Isolate { .. } => "isolate",
+            ActiveFaultKind::Delay { .. } => "delay",
+            ActiveFaultKind::Jitter { .. } => "jitter",
+            ActiveFaultKind::Throttle { .. } => "throttle",
+            ActiveFaultKind::Mtu { .. } => "mtu",
+            ActiveFaultKind::Blackhole { .. } => "blackhole",
+            ActiveFaultKind::Loss { .. } => "loss",
+            ActiveFaultKind::Corrupt { .. } => "corrupt",
+            ActiveFaultKind::Duplicate { .. } => "duplicate",
+            ActiveFaultKind::Reorder { .. } => "reorder",
+            ActiveFaultKind::Partition { .. } => "partition",
+            ActiveFaultKind::Pause { .. } => "pause",
+            ActiveFaultKind::Crash { .. } => "crash",
+        }
+    }
+
+    fn affected_ports(&self, topo: &Topology) -> Vec<usize> {
+        match self {
+            ActiveFaultKind::Down { link_id }
+            | ActiveFaultKind::Flap { link_id, .. }
+            | ActiveFaultKind::Isolate { link_id, .. } => {
+                let l = &topo.links[*link_id];
+                vec![l.port_ab, l.port_ba]
+            }
+            ActiveFaultKind::Delay { ports, .. }
+            | ActiveFaultKind::Jitter { ports, .. }
+            | ActiveFaultKind::Throttle { ports, .. }
+            | ActiveFaultKind::Mtu { ports, .. }
+            | ActiveFaultKind::Blackhole { ports, .. }
+            | ActiveFaultKind::Loss { ports, .. }
+            | ActiveFaultKind::Corrupt { ports, .. }
+            | ActiveFaultKind::Duplicate { ports, .. }
+            | ActiveFaultKind::Reorder { ports, .. } => ports.clone(),
+            ActiveFaultKind::Partition { .. }
+            | ActiveFaultKind::Pause { .. }
+            | ActiveFaultKind::Crash { .. } => Vec::new(),
         }
     }
 }
@@ -33,15 +155,18 @@ impl FaultKind {
 #[derive(Debug, Clone)]
 pub struct ActiveFault {
     pub id: u64,
-    pub kind: FaultKind,
-    pub link_id: usize,
+    pub kind: ActiveFaultKind,
     pub created_at: MonoTime,
+    pub expires_at: Option<MonoTime>,
 }
 
 #[derive(Debug, Clone)]
-pub struct FaultDownResult {
+pub struct FaultApplyResult {
     pub id: u64,
-    pub link_id: usize,
+    pub kind: &'static str,
+    pub link_id: Option<usize>,
+    pub port_ids: Vec<usize>,
+    pub machine_id: Option<usize>,
     pub changed: bool,
     pub route_epoch: u64,
     pub reconverge_in_ns: Option<u64>,
@@ -50,6 +175,7 @@ pub struct FaultDownResult {
 #[derive(Debug, Clone)]
 pub struct FaultClearResult {
     pub cleared: Vec<u64>,
+    pub failed: Vec<(u64, String)>,
     pub changed: bool,
     pub route_epoch: u64,
     pub reconverge_in_ns: Option<u64>,
@@ -67,6 +193,8 @@ pub struct MachineStats {
     pub drop_host: u64,
     pub drop_short_write: u64,
     pub drop_overload: u64,
+    pub drop_partition: u64,
+    pub drop_crashed: u64,
     pub icmp_delivered: u64,
     pub icmp_drop_host: u64,
     pub icmp_drop_short_write: u64,
@@ -80,6 +208,7 @@ pub struct SwitchStats {
     pub drop_bad_checksum: u64,
     pub drop_ttl: u64,
     pub drop_no_route: u64,
+    pub drop_partition: u64,
     pub icmp_echo_reply: u64,
     pub icmp_port_unreachable: u64,
     pub icmp_proto_unreachable: u64,
@@ -90,10 +219,18 @@ pub struct SwitchStats {
 }
 
 pub enum SimEvent<C> {
-    Ingress { mid: usize, pkt: Vec<u8> },
-    Arrive { node: usize, pkt: Vec<u8>, port_check: Option<(usize, u64)> },
-    LocalDeliver { src_port: usize, dst_mid: usize, at: MonoTime, pkt: Vec<u8> },
+    Ingress { mid: usize, machine_epoch: u64, pkt: Vec<u8> },
+    Arrive {
+        node: usize,
+        pkt: Vec<u8>,
+        port_check: Option<(usize, u64)>,
+        dst_check: Option<(usize, u64)>,
+    },
+    LocalDeliver { src_port: usize, dst_mid: usize, machine_epoch: u64, at: MonoTime, pkt: Vec<u8> },
     Reconverge { route_epoch: u64 },
+    FlapToggle { fault_id: u64, phase_seq: u64 },
+    FaultExpire { fault_id: u64 },
+    ScenarioStep { scenario_epoch: u64, scenario_id: u64, action: ScenarioAction },
     Control(C),
 }
 
@@ -144,6 +281,10 @@ pub struct Sim<C> {
     pub switch_salts: Vec<[u64; 2]>,
     pub machine_stats: Vec<MachineStats>,
     pub switch_stats: Vec<SwitchStats>,
+    pub machine_state: Vec<MachineState>,
+    pub machine_epoch: Vec<u64>,
+    pub teardown_gen: Vec<Option<u64>>,
+    pub port_route_down: Vec<bool>,
     pub heap: BinaryHeap<HeapItem<C>>,
     pub seq: u64,
     pub inflight_bytes: u64,
@@ -158,6 +299,13 @@ pub struct Sim<C> {
     pub reconverge_superseded: u64,
     pub next_fault_id: u64,
     pub active_faults: Vec<ActiveFault>,
+    pub fault_expiry_errors: u64,
+    pub scenario_epoch: u64,
+    pub next_scenario_id: u64,
+    pub scenario_pending: usize,
+    pub scenario_executed: u64,
+    pub scenario_step_errors: u64,
+    pub stale_timer_count: usize,
 }
 
 impl<C> Sim<C> {
@@ -177,8 +325,8 @@ impl<C> Sim<C> {
                 )
             })
             .collect();
-        let port_down = vec![false; ports.len()];
-        let routes = route::compute(&topo.nodes, &topo.ports, &port_down);
+        let port_route_down = vec![false; ports.len()];
+        let routes = route::compute(&topo.nodes, &topo.ports, &port_route_down);
         let switch_salts: Vec<[u64; 2]> = (0..topo.switches.len())
             .map(|sid| {
                 let mut seed = [0u8; 32];
@@ -189,7 +337,8 @@ impl<C> Sim<C> {
                 [rng.next_u64(), rng.next_u64()]
             })
             .collect();
-        let machine_stats = vec![MachineStats::default(); topo.machines.len()];
+        let nmachines = topo.machines.len();
+        let machine_stats = vec![MachineStats::default(); nmachines];
         let switch_stats = vec![SwitchStats::default(); topo.switches.len()];
         Sim {
             topo,
@@ -198,6 +347,10 @@ impl<C> Sim<C> {
             switch_salts,
             machine_stats,
             switch_stats,
+            machine_state: vec![MachineState::Running; nmachines],
+            machine_epoch: vec![0; nmachines],
+            teardown_gen: vec![None; nmachines],
+            port_route_down,
             heap: BinaryHeap::new(),
             seq: 0,
             inflight_bytes: 0,
@@ -212,6 +365,13 @@ impl<C> Sim<C> {
             reconverge_superseded: 0,
             next_fault_id: 1,
             active_faults: Vec::new(),
+            fault_expiry_errors: 0,
+            scenario_epoch: 0,
+            next_scenario_id: 1,
+            scenario_pending: 0,
+            scenario_executed: 0,
+            scenario_step_errors: 0,
+            stale_timer_count: 0,
         }
     }
 
@@ -227,7 +387,11 @@ impl<C> Sim<C> {
                 self.inflight_bytes += pkt.len() as u64;
                 self.inflight_pkts += 1;
             }
-            SimEvent::Reconverge { .. } | SimEvent::Control(_) => {}
+            SimEvent::Reconverge { .. }
+            | SimEvent::FlapToggle { .. }
+            | SimEvent::FaultExpire { .. }
+            | SimEvent::ScenarioStep { .. }
+            | SimEvent::Control(_) => {}
         }
         self.seq += 1;
         self.heap.push(HeapItem { at, seq: self.seq, ev });
@@ -246,7 +410,8 @@ impl<C> Sim<C> {
         if self.inflight_bytes + len <= self.max_inflight_bytes
             && self.inflight_pkts < MAX_INFLIGHT_PKTS
         {
-            self.push(SimEvent::Ingress { mid, pkt }, at);
+            let machine_epoch = self.machine_epoch[mid];
+            self.push(SimEvent::Ingress { mid, machine_epoch, pkt }, at);
         } else {
             self.machine_stats[mid].drop_overload += 1;
             if let Some(pid) = out_pid {
@@ -264,29 +429,92 @@ impl<C> Sim<C> {
                 self.inflight_bytes -= pkt.len() as u64;
                 self.inflight_pkts -= 1;
             }
-            SimEvent::Reconverge { .. } | SimEvent::Control(_) => {}
+            SimEvent::Reconverge { .. }
+            | SimEvent::FlapToggle { .. }
+            | SimEvent::FaultExpire { .. }
+            | SimEvent::ScenarioStep { .. }
+            | SimEvent::Control(_) => {}
         }
         Some(item)
     }
 
+    #[cfg(test)]
     pub fn process_item(&mut self, item: HeapItem<C>) -> StepOutcome<C> {
+        self.process_item_with_ops(item, &mut NoopLifecycleOps)
+    }
+
+    pub(crate) fn process_item_with_ops(
+        &mut self,
+        item: HeapItem<C>,
+        ops: &mut dyn LifecycleOps,
+    ) -> StepOutcome<C> {
         let at = item.at;
         match item.ev {
-            SimEvent::Ingress { mid, pkt } => {
-                self.ingress(mid, pkt, at);
+            SimEvent::Ingress { mid, machine_epoch, pkt } => {
+                self.ingress(mid, machine_epoch, pkt, at);
                 StepOutcome::None
             }
-            SimEvent::Arrive { node, pkt, port_check } => self.arrive(node, pkt, at, port_check),
-            SimEvent::LocalDeliver { src_port, dst_mid, at: deliver_at, pkt } => {
-                StepOutcome::DeliverTun {
-                    mid: dst_mid,
-                    at: deliver_at,
-                    pkt,
-                    kind: DeliverKind::LocalIcmp { src_port },
+            SimEvent::Arrive { node, pkt, port_check, dst_check } => {
+                self.arrive(node, pkt, at, port_check, dst_check)
+            }
+            SimEvent::LocalDeliver { src_port, dst_mid, machine_epoch, at: deliver_at, pkt } => {
+                if matches!(self.machine_state[dst_mid], MachineState::Crashing | MachineState::Crashed)
+                    || self.machine_epoch[dst_mid] != machine_epoch
+                {
+                    self.machine_stats[dst_mid].drop_crashed += 1;
+                    StepOutcome::None
+                } else {
+                    StepOutcome::DeliverTun {
+                        mid: dst_mid,
+                        at: deliver_at,
+                        pkt,
+                        kind: DeliverKind::LocalIcmp { src_port },
+                    }
                 }
             }
             SimEvent::Reconverge { route_epoch } => {
                 self.apply_reconverge(route_epoch);
+                StepOutcome::None
+            }
+            SimEvent::FlapToggle { fault_id, phase_seq } => {
+                self.apply_flap_toggle(fault_id, phase_seq, at);
+                StepOutcome::None
+            }
+            SimEvent::FaultExpire { fault_id } => {
+                if self.active_faults.iter().any(|f| f.id == fault_id) {
+                    if self.fault_clear_with_ops(Some(fault_id), at, ops).is_err() {
+                        self.fault_expiry_errors += 1;
+                    }
+                }
+                StepOutcome::None
+            }
+            SimEvent::ScenarioStep { scenario_epoch, scenario_id, action } => {
+                let _ = scenario_id;
+                if scenario_epoch == self.scenario_epoch {
+                    self.scenario_pending = self.scenario_pending.saturating_sub(1);
+                    self.scenario_executed += 1;
+                    let res = match action {
+                        ScenarioAction::Fault { spec, duration_ns } => {
+                            self.fault_apply_with_ops(spec, duration_ns, at, ops).map(|_| ())
+                        }
+                        ScenarioAction::Resume { machine } => {
+                            self.resume_with_ops(&machine, ops).map(|_| ())
+                        }
+                        ScenarioAction::Restart { machine } => {
+                            self.restart_with_ops(&machine, ops).map(|_| ())
+                        }
+                        ScenarioAction::Clear {} => {
+                            match self.fault_clear_with_ops(None, at, ops) {
+                                Ok(r) if r.failed.is_empty() => Ok(()),
+                                Ok(_) => Err("partial clear failure".into()),
+                                Err(e) => Err(e),
+                            }
+                        }
+                    };
+                    if res.is_err() {
+                        self.scenario_step_errors += 1;
+                    }
+                }
                 StepOutcome::None
             }
             SimEvent::Control(req) => StepOutcome::Control { req, at },
@@ -346,103 +574,1027 @@ impl<C> Sim<C> {
         self.max_heap_len = 0;
         self.reconverge_applied = 0;
         self.reconverge_superseded = 0;
+        self.fault_expiry_errors = 0;
+        self.scenario_executed = 0;
+        self.scenario_step_errors = 0;
     }
 
+    #[cfg(test)]
     pub fn fault_down(
         &mut self,
         a: &str,
         b: &str,
         index: Option<usize>,
         at: MonoTime,
-    ) -> Result<FaultDownResult, String> {
-        if self.active_faults.len() >= MAX_ACTIVE_FAULTS {
-            return Err(format!("too many active faults (max {MAX_ACTIVE_FAULTS})"));
-        }
-        let link_id = self.topo.resolve_link(a, b, index)?;
-        let id = self.next_fault_id;
-        self.next_fault_id += 1;
-        self.active_faults.push(ActiveFault {
-            id,
-            kind: FaultKind::Down,
-            link_id,
-            created_at: at,
-        });
-        let changed = self.recompute_link_down(link_id);
-        let reconverge_in_ns = if changed {
-            self.schedule_reconverge(at);
-            Some(self.topo.reconverge_ns)
-        } else {
-            None
-        };
-        Ok(FaultDownResult {
-            id,
-            link_id,
-            changed,
-            route_epoch: self.route_epoch,
-            reconverge_in_ns,
-        })
+    ) -> Result<FaultApplyResult, String> {
+        self.fault_apply_with_ops(
+            FaultSpec::Down { a: a.into(), b: b.into(), index },
+            None,
+            at,
+            &mut NoopLifecycleOps,
+        )
     }
 
+    #[cfg(test)]
     pub fn fault_clear(
         &mut self,
         opt_id: Option<u64>,
         at: MonoTime,
     ) -> Result<FaultClearResult, String> {
-        let mut changed = false;
-        let cleared = match opt_id {
+        self.fault_clear_with_ops(opt_id, at, &mut NoopLifecycleOps)
+    }
+
+    pub(crate) fn fault_apply_with_ops(
+        &mut self,
+        spec: FaultSpec,
+        duration_ns: Option<u64>,
+        at: MonoTime,
+        ops: &mut dyn LifecycleOps,
+    ) -> Result<FaultApplyResult, String> {
+        validate_fault_spec(&spec, duration_ns)?;
+        if self.active_faults.len() >= MAX_ACTIVE_FAULTS {
+            return Err(format!("too many active faults (max {MAX_ACTIVE_FAULTS})"));
+        }
+        let expires_at = match duration_ns {
+            Some(d) => Some(MonoTime(
+                at.0.checked_add(d).ok_or_else(|| "fault expiry timestamp overflow".to_string())?,
+            )),
+            None => None,
+        };
+
+        let resolved = self.resolve_fault_spec(&spec, ops)?;
+        match resolved {
+            ResolvedFault::Link { kind, link_id, port_ids, flap_down } => {
+                if let Some(down_ns) = flap_down {
+                    let first_toggle = at
+                        .0
+                        .checked_add(down_ns)
+                        .ok_or_else(|| "flap toggle timestamp overflow".to_string())?;
+                    let id = self.alloc_fault_id();
+                    let kind_str = kind.as_str();
+                    self.active_faults.push(ActiveFault { id, kind, created_at: at, expires_at });
+                    if expires_at.map_or(true, |exp| MonoTime(first_toggle) < exp) {
+                        self.push(SimEvent::FlapToggle { fault_id: id, phase_seq: 0 }, MonoTime(first_toggle));
+                    }
+                    if let Some(exp) = expires_at {
+                        self.push(SimEvent::FaultExpire { fault_id: id }, exp);
+                    }
+                    let (data_changed, route_changed) = self.recompute_ports_and_route(&port_ids, at);
+                    return Ok(FaultApplyResult {
+                        id,
+                        kind: kind_str,
+                        link_id: Some(link_id),
+                        port_ids,
+                        machine_id: None,
+                        changed: data_changed,
+                        route_epoch: self.route_epoch,
+                        reconverge_in_ns: route_changed.then_some(self.topo.reconverge_ns),
+                    });
+                }
+                let id = self.alloc_fault_id();
+                let kind_str = kind.as_str();
+                self.active_faults.push(ActiveFault { id, kind, created_at: at, expires_at });
+                if let Some(exp) = expires_at {
+                    self.push(SimEvent::FaultExpire { fault_id: id }, exp);
+                }
+                let (data_changed, route_changed) = self.recompute_ports_and_route(&port_ids, at);
+                Ok(FaultApplyResult {
+                    id,
+                    kind: kind_str,
+                    link_id: Some(link_id),
+                    port_ids,
+                    machine_id: None,
+                    changed: data_changed || !matches!(self.active_faults.last().unwrap().kind, ActiveFaultKind::Down { .. }),
+                    route_epoch: self.route_epoch,
+                    reconverge_in_ns: route_changed.then_some(self.topo.reconverge_ns),
+                })
+            }
+            ResolvedFault::Isolate { mid, link_id, port_ids } => {
+                let id = self.alloc_fault_id();
+                self.active_faults.push(ActiveFault {
+                    id,
+                    kind: ActiveFaultKind::Isolate { mid, link_id },
+                    created_at: at,
+                    expires_at,
+                });
+                if let Some(exp) = expires_at {
+                    self.push(SimEvent::FaultExpire { fault_id: id }, exp);
+                }
+                let (data_changed, route_changed) = self.recompute_ports_and_route(&port_ids, at);
+                debug_assert!(!route_changed);
+                Ok(FaultApplyResult {
+                    id,
+                    kind: "isolate",
+                    link_id: Some(link_id),
+                    port_ids,
+                    machine_id: Some(mid),
+                    changed: data_changed,
+                    route_epoch: self.route_epoch,
+                    reconverge_in_ns: None,
+                })
+            }
+            ResolvedFault::Partition { groups, group_names } => {
+                let id = self.alloc_fault_id();
+                self.active_faults.push(ActiveFault {
+                    id,
+                    kind: ActiveFaultKind::Partition { groups, group_names },
+                    created_at: at,
+                    expires_at,
+                });
+                if let Some(exp) = expires_at {
+                    self.push(SimEvent::FaultExpire { fault_id: id }, exp);
+                }
+                Ok(FaultApplyResult {
+                    id,
+                    kind: "partition",
+                    link_id: None,
+                    port_ids: Vec::new(),
+                    machine_id: None,
+                    changed: true,
+                    route_epoch: self.route_epoch,
+                    reconverge_in_ns: None,
+                })
+            }
+            ResolvedFault::Pause { mid } => self.apply_pause(mid, at, expires_at, ops),
+            ResolvedFault::Crash { mid } => self.apply_crash(mid, at, expires_at, ops),
+        }
+    }
+
+    fn alloc_fault_id(&mut self) -> u64 {
+        let id = self.next_fault_id;
+        self.next_fault_id += 1;
+        id
+    }
+
+    fn resolve_fault_spec(
+        &self,
+        spec: &FaultSpec,
+        ops: &dyn LifecycleOps,
+    ) -> Result<ResolvedFault, String> {
+        match spec {
+            FaultSpec::Down { a, b, index } => {
+                let (link_id, ports) = self.topo.resolve_link_ports(a, b, *index, LinkDir::Both)?;
+                Ok(ResolvedFault::Link {
+                    kind: ActiveFaultKind::Down { link_id },
+                    link_id,
+                    port_ids: ports,
+                    flap_down: None,
+                })
+            }
+            FaultSpec::Flap { a, b, index, up_ns, down_ns } => {
+                let (link_id, ports) = self.topo.resolve_link_ports(a, b, *index, LinkDir::Both)?;
+                Ok(ResolvedFault::Link {
+                    kind: ActiveFaultKind::Flap {
+                        link_id,
+                        up_ns: *up_ns,
+                        down_ns: *down_ns,
+                        currently_down: true,
+                        phase_seq: 0,
+                    },
+                    link_id,
+                    port_ids: ports,
+                    flap_down: Some(*down_ns),
+                })
+            }
+            FaultSpec::Loss { a, b, index, dir, model } => {
+                let (link_id, ports) = self.topo.resolve_link_ports(a, b, *index, *dir)?;
+                let m = match *model {
+                    LossSpec::Bernoulli { p } => LossModel::Bernoulli(p),
+                    LossSpec::GilbertElliott { p_bad, p_good, loss_bad, loss_good } => {
+                        LossModel::GilbertElliott { p_bad, p_good, loss_bad, loss_good }
+                    }
+                };
+                Ok(ResolvedFault::Link {
+                    kind: ActiveFaultKind::Loss { link_id, ports: ports.clone(), model: m },
+                    link_id,
+                    port_ids: ports,
+                    flap_down: None,
+                })
+            }
+            FaultSpec::Corrupt { a, b, index, dir, p } => {
+                let (link_id, ports) = self.topo.resolve_link_ports(a, b, *index, *dir)?;
+                Ok(ResolvedFault::Link {
+                    kind: ActiveFaultKind::Corrupt { link_id, ports: ports.clone(), p: *p },
+                    link_id,
+                    port_ids: ports,
+                    flap_down: None,
+                })
+            }
+            FaultSpec::Duplicate { a, b, index, dir, p } => {
+                let (link_id, ports) = self.topo.resolve_link_ports(a, b, *index, *dir)?;
+                Ok(ResolvedFault::Link {
+                    kind: ActiveFaultKind::Duplicate { link_id, ports: ports.clone(), p: *p },
+                    link_id,
+                    port_ids: ports,
+                    flap_down: None,
+                })
+            }
+            FaultSpec::Reorder { a, b, index, dir, p, delay_ns } => {
+                let (link_id, ports) = self.topo.resolve_link_ports(a, b, *index, *dir)?;
+                Ok(ResolvedFault::Link {
+                    kind: ActiveFaultKind::Reorder {
+                        link_id,
+                        ports: ports.clone(),
+                        p: *p,
+                        delay_ns: *delay_ns,
+                    },
+                    link_id,
+                    port_ids: ports,
+                    flap_down: None,
+                })
+            }
+            FaultSpec::Delay { a, b, index, dir, add_ns } => {
+                let (link_id, ports) = self.topo.resolve_link_ports(a, b, *index, *dir)?;
+                Ok(ResolvedFault::Link {
+                    kind: ActiveFaultKind::Delay { link_id, ports: ports.clone(), add_ns: *add_ns },
+                    link_id,
+                    port_ids: ports,
+                    flap_down: None,
+                })
+            }
+            FaultSpec::Jitter { a, b, index, dir, add_ns, dist, corr } => {
+                let (link_id, ports) = self.topo.resolve_link_ports(a, b, *index, *dir)?;
+                Ok(ResolvedFault::Link {
+                    kind: ActiveFaultKind::Jitter {
+                        link_id,
+                        ports: ports.clone(),
+                        add_ns: *add_ns,
+                        dist: *dist,
+                        corr: *corr,
+                    },
+                    link_id,
+                    port_ids: ports,
+                    flap_down: None,
+                })
+            }
+            FaultSpec::Throttle { a, b, index, dir, bw_bps } => {
+                let (link_id, ports) = self.topo.resolve_link_ports(a, b, *index, *dir)?;
+                Ok(ResolvedFault::Link {
+                    kind: ActiveFaultKind::Throttle {
+                        link_id,
+                        ports: ports.clone(),
+                        bw_bps: *bw_bps,
+                    },
+                    link_id,
+                    port_ids: ports,
+                    flap_down: None,
+                })
+            }
+            FaultSpec::Mtu { a, b, index, dir, mtu } => {
+                let (link_id, ports) = self.topo.resolve_link_ports(a, b, *index, *dir)?;
+                Ok(ResolvedFault::Link {
+                    kind: ActiveFaultKind::Mtu { link_id, ports: ports.clone(), mtu: *mtu },
+                    link_id,
+                    port_ids: ports,
+                    flap_down: None,
+                })
+            }
+            FaultSpec::Blackhole { a, b, index, dir } => {
+                let (link_id, ports) = self.topo.resolve_link_ports(a, b, *index, *dir)?;
+                Ok(ResolvedFault::Link {
+                    kind: ActiveFaultKind::Blackhole { link_id, ports: ports.clone() },
+                    link_id,
+                    port_ids: ports,
+                    flap_down: None,
+                })
+            }
+            FaultSpec::Partition { groups } => {
+                let mut map = vec![None; self.topo.machines.len()];
+                for (gi, g) in groups.iter().enumerate() {
+                    for name in g {
+                        let &mid = self
+                            .topo
+                            .machine_by_name
+                            .get(name)
+                            .ok_or_else(|| format!("unknown machine '{name}'"))?;
+                        map[mid] = Some(gi);
+                    }
+                }
+                Ok(ResolvedFault::Partition { groups: map, group_names: groups.clone() })
+            }
+            FaultSpec::Isolate { machine } => {
+                let &mid = self
+                    .topo
+                    .machine_by_name
+                    .get(machine)
+                    .ok_or_else(|| format!("unknown machine '{machine}'"))?;
+                let link_id = self.topo.machine_link[mid]
+                    .ok_or_else(|| format!("machine '{machine}' has no link to isolate"))?;
+                let l = &self.topo.links[link_id];
+                Ok(ResolvedFault::Isolate { mid, link_id, port_ids: vec![l.port_ab, l.port_ba] })
+            }
+            FaultSpec::Pause { machine } => {
+                if !ops.has_cgroups() {
+                    return Err("cgroups are disabled; pause requires cgroups".into());
+                }
+                let &mid = self
+                    .topo
+                    .machine_by_name
+                    .get(machine)
+                    .ok_or_else(|| format!("unknown machine '{machine}'"))?;
+                Ok(ResolvedFault::Pause { mid })
+            }
+            FaultSpec::Crash { machine } => {
+                if !ops.has_cgroups() {
+                    return Err("cgroups are disabled; crash requires cgroups".into());
+                }
+                let &mid = self
+                    .topo
+                    .machine_by_name
+                    .get(machine)
+                    .ok_or_else(|| format!("unknown machine '{machine}'"))?;
+                Ok(ResolvedFault::Crash { mid })
+            }
+        }
+    }
+
+    fn apply_pause(
+        &mut self,
+        mid: usize,
+        at: MonoTime,
+        expires_at: Option<MonoTime>,
+        ops: &mut dyn LifecycleOps,
+    ) -> Result<FaultApplyResult, String> {
+        let name = &self.topo.machines[mid].name;
+        if matches!(self.machine_state[mid], MachineState::Crashing | MachineState::Crashed) {
+            return Err(format!("machine '{name}' is {}", self.machine_state[mid].as_str()));
+        }
+        let changed = self.machine_state[mid] == MachineState::Running;
+        if changed {
+            let epoch = self.machine_epoch[mid];
+            ops.cgroup_write_freeze(mid, epoch, true)?;
+            if let Err(_wait_err) = ops.cgroup_wait_frozen(mid, epoch, true, 5_000) {
+                let _ = ops.cgroup_write_freeze(mid, epoch, false);
+                let _ = ops.cgroup_wait_frozen(mid, epoch, false, 1_000);
+                match ops.cgroup_read_frozen(mid, epoch) {
+                    Ok(false) => {
+                        return Err("pause timed out (rolled back to running)".into());
+                    }
+                    Ok(true) => {
+                        let id = self.alloc_fault_id();
+                        self.machine_state[mid] = MachineState::Paused;
+                        self.active_faults.push(ActiveFault {
+                            id,
+                            kind: ActiveFaultKind::Pause { mid },
+                            created_at: at,
+                            expires_at,
+                        });
+                        if let Some(exp) = expires_at {
+                            self.push(SimEvent::FaultExpire { fault_id: id }, exp);
+                        }
+                        return Err(
+                            "pause wait timed out; cgroup observed frozen (reconciled as paused)"
+                                .into(),
+                        );
+                    }
+                    Err(e) => {
+                        return Err(format!("pause timed out and frozen check failed: {e}"));
+                    }
+                }
+            }
+            self.machine_state[mid] = MachineState::Paused;
+        }
+        let id = self.alloc_fault_id();
+        self.active_faults.push(ActiveFault {
+            id,
+            kind: ActiveFaultKind::Pause { mid },
+            created_at: at,
+            expires_at,
+        });
+        if let Some(exp) = expires_at {
+            self.push(SimEvent::FaultExpire { fault_id: id }, exp);
+        }
+        Ok(FaultApplyResult {
+            id,
+            kind: "pause",
+            link_id: None,
+            port_ids: Vec::new(),
+            machine_id: Some(mid),
+            changed,
+            route_epoch: self.route_epoch,
+            reconverge_in_ns: None,
+        })
+    }
+
+    fn apply_crash(
+        &mut self,
+        mid: usize,
+        at: MonoTime,
+        expires_at: Option<MonoTime>,
+        ops: &mut dyn LifecycleOps,
+    ) -> Result<FaultApplyResult, String> {
+        if self.machine_state[mid] == MachineState::Crashed {
+            return Err(format!("machine '{}' is already crashed", self.topo.machines[mid].name));
+        }
+        // Step 1: Gate traffic & exec immediately before any teardown.
+        if self.machine_state[mid] != MachineState::Crashing {
+            let old_epoch = self.machine_epoch[mid];
+            self.machine_state[mid] = MachineState::Crashing;
+            self.machine_epoch[mid] += 1;
+            self.teardown_gen[mid] = Some(old_epoch);
+            let _ = ops.detach_tun(mid);
+        }
+        // Step 2: Kill, thaw, retire old cgroup generation.
+        let old_gen = self.teardown_gen[mid].unwrap_or_else(|| self.machine_epoch[mid].saturating_sub(1));
+        ops.cgroup_kill_and_wait(mid, old_gen, 5_000)?;
+        ops.cgroup_retire_gen(mid, old_gen)?;
+        // Step 3: Close old tun & namespaces.
+        ops.close_machine(mid);
+        // Commit ONLY after Steps 1-3 all succeeded.
+        self.teardown_gen[mid] = None;
+        self.remove_machine_faults(mid, true, false);
+        self.machine_state[mid] = MachineState::Crashed;
+        let id = self.alloc_fault_id();
+        self.active_faults.push(ActiveFault {
+            id,
+            kind: ActiveFaultKind::Crash { mid },
+            created_at: at,
+            expires_at,
+        });
+        if let Some(exp) = expires_at {
+            self.push(SimEvent::FaultExpire { fault_id: id }, exp);
+        }
+        Ok(FaultApplyResult {
+            id,
+            kind: "crash",
+            link_id: None,
+            port_ids: Vec::new(),
+            machine_id: Some(mid),
+            changed: true,
+            route_epoch: self.route_epoch,
+            reconverge_in_ns: None,
+        })
+    }
+
+    pub(crate) fn resume_with_ops(
+        &mut self,
+        machine: &str,
+        ops: &mut dyn LifecycleOps,
+    ) -> Result<bool, String> {
+        if !ops.has_cgroups() {
+            return Err("cgroups are disabled; resume requires cgroups".into());
+        }
+        let &mid = self
+            .topo
+            .machine_by_name
+            .get(machine)
+            .ok_or_else(|| format!("unknown machine '{machine}'"))?;
+        self.resume_mid(mid, ops)
+    }
+
+    fn resume_mid(&mut self, mid: usize, ops: &mut dyn LifecycleOps) -> Result<bool, String> {
+        let name = &self.topo.machines[mid].name;
+        match self.machine_state[mid] {
+            MachineState::Crashing | MachineState::Crashed => {
+                Err(format!("machine '{name}' is {}", self.machine_state[mid].as_str()))
+            }
+            MachineState::Running => {
+                self.remove_machine_faults(mid, true, false);
+                Ok(false)
+            }
+            MachineState::Paused => {
+                let epoch = self.machine_epoch[mid];
+                ops.cgroup_write_freeze(mid, epoch, false)?;
+                ops.cgroup_wait_frozen(mid, epoch, false, 5_000)?;
+                self.remove_machine_faults(mid, true, false);
+                self.machine_state[mid] = MachineState::Running;
+                Ok(true)
+            }
+        }
+    }
+
+    pub(crate) fn restart_with_ops(
+        &mut self,
+        machine: &str,
+        ops: &mut dyn LifecycleOps,
+    ) -> Result<bool, String> {
+        let &mid = self
+            .topo
+            .machine_by_name
+            .get(machine)
+            .ok_or_else(|| format!("unknown machine '{machine}'"))?;
+        self.restart_mid(mid, ops)
+    }
+
+    fn restart_mid(&mut self, mid: usize, ops: &mut dyn LifecycleOps) -> Result<bool, String> {
+        let name = &self.topo.machines[mid].name;
+        if self.machine_state[mid] != MachineState::Crashed {
+            return Err(format!(
+                "machine '{name}' is {}, not crashed",
+                self.machine_state[mid].as_str()
+            ));
+        }
+        let epoch = self.machine_epoch[mid];
+        if ops.has_cgroups() {
+            ops.cgroup_create_gen(mid, epoch)?;
+        }
+        let spec = self.topo.machines[mid].clone();
+        if let Err(e) = ops.create_and_attach_machine(mid, &spec) {
+            if ops.has_cgroups() {
+                let _ = ops.cgroup_retire_gen(mid, epoch);
+            }
+            return Err(e);
+        }
+        self.remove_machine_faults(mid, false, true);
+        self.machine_state[mid] = MachineState::Running;
+        Ok(true)
+    }
+
+    fn remove_machine_faults(&mut self, mid: usize, pause: bool, crash: bool) -> Vec<u64> {
+        let mut removed = Vec::new();
+        let mut stale = 0usize;
+        self.active_faults.retain(|f| {
+            let hit = match f.kind {
+                ActiveFaultKind::Pause { mid: m } if pause && m == mid => true,
+                ActiveFaultKind::Crash { mid: m } if crash && m == mid => true,
+                _ => false,
+            };
+            if hit {
+                removed.push(f.id);
+                if f.expires_at.is_some() {
+                    stale += 1;
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if stale > 0 {
+            self.note_stale_timers(stale);
+        }
+        removed
+    }
+
+    pub(crate) fn fault_clear_with_ops(
+        &mut self,
+        opt_id: Option<u64>,
+        at: MonoTime,
+        ops: &mut dyn LifecycleOps,
+    ) -> Result<FaultClearResult, String> {
+        let mut state_changed = false;
+        let mut route_changed = false;
+        let mut cleared = Vec::new();
+        let mut failed = Vec::new();
+
+        match opt_id {
             Some(id) => {
                 let Some(pos) = self.active_faults.iter().position(|f| f.id == id) else {
                     return Err(format!("unknown fault id {id}"));
                 };
-                let removed = self.active_faults.remove(pos);
-                changed = self.recompute_link_down(removed.link_id);
-                vec![id]
+                match self.active_faults[pos].kind.clone() {
+                    ActiveFaultKind::Pause { mid } => {
+                        let count = self
+                            .active_faults
+                            .iter()
+                            .filter(|f| matches!(f.kind, ActiveFaultKind::Pause { mid: m } if m == mid))
+                            .count();
+                        if count == 1 && self.machine_state[mid] == MachineState::Paused {
+                            if !ops.has_cgroups() {
+                                return Err("cgroups are disabled; cannot resume paused machine".into());
+                            }
+                            let epoch = self.machine_epoch[mid];
+                            ops.cgroup_write_freeze(mid, epoch, false)?;
+                            ops.cgroup_wait_frozen(mid, epoch, false, 5_000)?;
+                            self.machine_state[mid] = MachineState::Running;
+                            state_changed = true;
+                        }
+                        let removed = self.active_faults.remove(pos);
+                        if removed.expires_at.is_some() {
+                            self.note_stale_timers(1);
+                        }
+                        cleared.push(id);
+                    }
+                    ActiveFaultKind::Crash { mid } => {
+                        let count = self
+                            .active_faults
+                            .iter()
+                            .filter(|f| matches!(f.kind, ActiveFaultKind::Crash { mid: m } if m == mid))
+                            .count();
+                        if count == 1 && self.machine_state[mid] == MachineState::Crashed {
+                            let epoch = self.machine_epoch[mid];
+                            if ops.has_cgroups() {
+                                ops.cgroup_create_gen(mid, epoch)?;
+                            }
+                            let spec = self.topo.machines[mid].clone();
+                            if let Err(e) = ops.create_and_attach_machine(mid, &spec) {
+                                if ops.has_cgroups() {
+                                    let _ = ops.cgroup_retire_gen(mid, epoch);
+                                }
+                                return Err(e);
+                            }
+                            self.machine_state[mid] = MachineState::Running;
+                            state_changed = true;
+                        }
+                        let removed = self.active_faults.remove(pos);
+                        if removed.expires_at.is_some() {
+                            self.note_stale_timers(1);
+                        }
+                        cleared.push(id);
+                    }
+                    kind => {
+                        let removed = self.active_faults.remove(pos);
+                        let mut stale = 0usize;
+                        if removed.expires_at.is_some() {
+                            stale += 1;
+                        }
+                        if matches!(removed.kind, ActiveFaultKind::Flap { .. }) {
+                            stale += 1;
+                        }
+                        if stale > 0 {
+                            self.note_stale_timers(stale);
+                        }
+                        if matches!(kind, ActiveFaultKind::Partition { .. }) {
+                            state_changed = true;
+                        }
+                        let ports = kind.affected_ports(&self.topo);
+                        let (dc, rc) = self.recompute_ports_and_route(&ports, at);
+                        route_changed = rc;
+                        state_changed |= dc || rc;
+                        cleared.push(id);
+                    }
+                }
             }
             None => {
-                let drained: Vec<ActiveFault> = self.active_faults.drain(..).collect();
-                let mut cleared = Vec::with_capacity(drained.len());
-                let mut affected = HashSet::new();
-                for f in drained {
-                    cleared.push(f.id);
-                    affected.insert(f.link_id);
+                // Step 1: clear all non-lifecycle faults atomically.
+                let mut affected_ports = Vec::new();
+                let mut stale = 0usize;
+                let mut pause_mids = Vec::new();
+                let mut crash_mids = Vec::new();
+                let old = std::mem::take(&mut self.active_faults);
+                let mut kept = Vec::new();
+                for f in old {
+                    match f.kind {
+                        ActiveFaultKind::Pause { mid } => {
+                            if !pause_mids.contains(&mid) {
+                                pause_mids.push(mid);
+                            }
+                            kept.push(f);
+                        }
+                        ActiveFaultKind::Crash { mid } => {
+                            if !crash_mids.contains(&mid) {
+                                crash_mids.push(mid);
+                            }
+                            kept.push(f);
+                        }
+                        ref kind => {
+                            cleared.push(f.id);
+                            if f.expires_at.is_some() {
+                                stale += 1;
+                            }
+                            if matches!(f.kind, ActiveFaultKind::Flap { .. }) {
+                                stale += 1;
+                            }
+                            if matches!(kind, ActiveFaultKind::Partition { .. }) {
+                                state_changed = true;
+                            }
+                            affected_ports.extend(kind.affected_ports(&self.topo));
+                        }
+                    }
                 }
-                for lid in affected {
-                    changed |= self.recompute_link_down(lid);
+                self.active_faults = kept;
+                affected_ports.sort_unstable();
+                affected_ports.dedup();
+                if !affected_ports.is_empty() {
+                    let (dc, rc) = self.recompute_ports_and_route(&affected_ports, at);
+                    route_changed |= rc;
+                    state_changed |= dc || rc;
                 }
-                cleared
+                if stale > 0 {
+                    self.note_stale_timers(stale);
+                }
+
+                // Step 2: recover lifecycle faults, retaining any that fail.
+                for mid in pause_mids {
+                    let ids: Vec<u64> = self
+                        .active_faults
+                        .iter()
+                        .filter_map(|f| match f.kind {
+                            ActiveFaultKind::Pause { mid: m } if m == mid => Some(f.id),
+                            _ => None,
+                        })
+                        .collect();
+                    match self.resume_mid(mid, ops) {
+                        Ok(ch) => {
+                            state_changed |= ch;
+                            cleared.extend(ids);
+                        }
+                        Err(e) => {
+                            for id in ids {
+                                failed.push((id, e.clone()));
+                            }
+                        }
+                    }
+                }
+                for mid in crash_mids {
+                    let ids: Vec<u64> = self
+                        .active_faults
+                        .iter()
+                        .filter_map(|f| match f.kind {
+                            ActiveFaultKind::Crash { mid: m } if m == mid => Some(f.id),
+                            _ => None,
+                        })
+                        .collect();
+                    match self.restart_mid(mid, ops) {
+                        Ok(ch) => {
+                            state_changed |= ch;
+                            cleared.extend(ids);
+                        }
+                        Err(e) => {
+                            for id in ids {
+                                failed.push((id, e.clone()));
+                            }
+                        }
+                    }
+                }
+                cleared.sort_unstable();
             }
-        };
-        let reconverge_in_ns = if changed {
-            self.schedule_reconverge(at);
-            Some(self.topo.reconverge_ns)
-        } else {
-            None
-        };
+        }
+
+        let reconverge_in_ns = if route_changed { Some(self.topo.reconverge_ns) } else { None };
         Ok(FaultClearResult {
             cleared,
-            changed,
+            failed,
+            changed: state_changed,
             route_epoch: self.route_epoch,
             reconverge_in_ns,
         })
     }
 
-    fn recompute_link_down(&mut self, link_id: usize) -> bool {
-        let want_down = self
-            .active_faults
-            .iter()
-            .any(|f| f.link_id == link_id && f.kind == FaultKind::Down);
-        let link = &self.topo.links[link_id];
-        let mut changed = false;
-        for pid in [link.port_ab, link.port_ba] {
-            if self.ports[pid].is_down() != want_down {
-                self.ports[pid].set_down(want_down);
-                changed = true;
+    pub(crate) fn scenario_run_with_ops(
+        &mut self,
+        events: Vec<ScenarioEvent>,
+        at: MonoTime,
+        ops: &dyn LifecycleOps,
+    ) -> Result<(u64, usize, u64), String> {
+        validate_scenario_events(&events)?;
+        if self.scenario_pending + events.len() > MAX_SCENARIO_EVENTS {
+            return Err(format!(
+                "pending scenario events ({} + {}) exceed max {MAX_SCENARIO_EVENTS}",
+                self.scenario_pending,
+                events.len()
+            ));
+        }
+        // Atomic validation of ALL targets, cgroups, and timestamps BEFORE allocating ID or mutating heap.
+        for (idx, ev) in events.iter().enumerate() {
+            let ev_at = at
+                .0
+                .checked_add(ev.at_ns)
+                .ok_or_else(|| format!("event[{idx}]: timestamp overflow"))?;
+            match &ev.action {
+                ScenarioAction::Fault { spec, duration_ns } => {
+                    if let Some(d) = duration_ns {
+                        ev_at
+                            .checked_add(*d)
+                            .ok_or_else(|| format!("event[{idx}]: expiry timestamp overflow"))?;
+                    }
+                    self.resolve_fault_spec(spec, ops)
+                        .map_err(|e| format!("event[{idx}]: {e}"))?;
+                }
+                ScenarioAction::Resume { machine } => {
+                    if !ops.has_cgroups() {
+                        return Err(format!("event[{idx}]: cgroups are disabled; resume requires cgroups"));
+                    }
+                    if !self.topo.machine_by_name.contains_key(machine) {
+                        return Err(format!("event[{idx}]: unknown machine '{machine}'"));
+                    }
+                }
+                ScenarioAction::Restart { machine } => {
+                    if !self.topo.machine_by_name.contains_key(machine) {
+                        return Err(format!("event[{idx}]: unknown machine '{machine}'"));
+                    }
+                }
+                ScenarioAction::Clear {} => {}
             }
         }
-        changed
+
+        let scenario_id = self.next_scenario_id;
+        self.next_scenario_id += 1;
+        let count = events.len();
+        let mut last_at_ns = 0u64;
+        let epoch = self.scenario_epoch;
+        for ev in events {
+            last_at_ns = last_at_ns.max(ev.at_ns);
+            let ev_at = MonoTime(at.0 + ev.at_ns);
+            self.push(
+                SimEvent::ScenarioStep { scenario_epoch: epoch, scenario_id, action: ev.action },
+                ev_at,
+            );
+        }
+        self.scenario_pending += count;
+        Ok((scenario_id, count, last_at_ns))
+    }
+
+    pub fn scenario_clear(&mut self) -> usize {
+        let cancelled = self.scenario_pending;
+        self.scenario_epoch += 1;
+        self.scenario_pending = 0;
+        self.stale_timer_count += cancelled;
+        self.compact_stale_events();
+        cancelled
+    }
+
+    fn note_stale_timers(&mut self, n: usize) {
+        self.stale_timer_count += n;
+        if self.stale_timer_count >= 1024 {
+            self.compact_stale_events();
+        }
+    }
+
+    pub fn compact_stale_events(&mut self) {
+        let active_faults = &self.active_faults;
+        let route_epoch = self.route_epoch;
+        let scenario_epoch = self.scenario_epoch;
+        let mut vec = std::mem::take(&mut self.heap).into_vec();
+        vec.retain(|item| match &item.ev {
+            SimEvent::Ingress { .. }
+            | SimEvent::Arrive { .. }
+            | SimEvent::LocalDeliver { .. }
+            | SimEvent::Control(_) => true,
+            SimEvent::Reconverge { route_epoch: ep } => *ep == route_epoch,
+            SimEvent::ScenarioStep { scenario_epoch: ep, .. } => *ep == scenario_epoch,
+            SimEvent::FaultExpire { fault_id } => active_faults.iter().any(|f| f.id == *fault_id),
+            SimEvent::FlapToggle { fault_id, phase_seq } => active_faults.iter().any(|f| {
+                f.id == *fault_id
+                    && matches!(f.kind, ActiveFaultKind::Flap { phase_seq: s, .. } if s == *phase_seq)
+            }),
+        });
+        self.heap = BinaryHeap::from(vec);
+        self.stale_timer_count = 0;
+    }
+
+    fn apply_flap_toggle(&mut self, fault_id: u64, phase_seq: u64, at: MonoTime) {
+        let Some(pos) = self.active_faults.iter().position(|f| f.id == fault_id) else {
+            return;
+        };
+        let expires_at = self.active_faults[pos].expires_at;
+        if expires_at.is_some_and(|exp| at >= exp) {
+            return;
+        }
+        let (link_id, next_dur, next_seq) = match &mut self.active_faults[pos].kind {
+            ActiveFaultKind::Flap { link_id, up_ns, down_ns, currently_down, phase_seq: cur_seq }
+                if *cur_seq == phase_seq =>
+            {
+                *currently_down = !*currently_down;
+                *cur_seq += 1;
+                let dur = if *currently_down { *down_ns } else { *up_ns };
+                (*link_id, dur, *cur_seq)
+            }
+            _ => return,
+        };
+        if let Some(next_at) = at.0.checked_add(next_dur).map(MonoTime) {
+            if expires_at.map_or(true, |exp| next_at < exp) {
+                self.push(SimEvent::FlapToggle { fault_id, phase_seq: next_seq }, next_at);
+            }
+        }
+        let link = &self.topo.links[link_id];
+        let ports = [link.port_ab, link.port_ba];
+        let _ = self.recompute_ports_and_route(&ports, at);
+    }
+
+    fn recompute_ports_and_route(&mut self, pids: &[usize], at: MonoTime) -> (bool, bool) {
+        let mut data_changed = false;
+        let mut route_changed = false;
+        for &pid in pids {
+            let was_down = self.ports[pid].is_down();
+            let old_cfg = self.ports[pid].cfg().clone();
+            route_changed |= self.recompute_port_effective(pid);
+            data_changed |= self.ports[pid].is_down() != was_down || *self.ports[pid].cfg() != old_cfg;
+        }
+        if route_changed {
+            self.schedule_reconverge(at);
+        }
+        (data_changed, route_changed)
+    }
+
+    fn recompute_port_effective(&mut self, pid: usize) -> bool {
+        let base = self.ports[pid].base_cfg().clone();
+        let mut eff = base.clone();
+        let mut eff_down = false;
+        let mut eff_route_down = false;
+        let mut throttle_min: Option<u64> = None;
+
+        let mut bernoulli_survive = match base.loss {
+            LossModel::Bernoulli(p) => 1.0 - p,
+            _ => 1.0,
+        };
+        let mut ge_model = match base.loss {
+            m @ LossModel::GilbertElliott { .. } => Some(m),
+            _ => None,
+        };
+
+        for f in &self.active_faults {
+            match &f.kind {
+                ActiveFaultKind::Down { link_id } => {
+                    let link = &self.topo.links[*link_id];
+                    if pid == link.port_ab || pid == link.port_ba {
+                        eff_down = true;
+                        eff_route_down = true;
+                    }
+                }
+                ActiveFaultKind::Flap { link_id, currently_down, .. } => {
+                    let link = &self.topo.links[*link_id];
+                    if *currently_down && (pid == link.port_ab || pid == link.port_ba) {
+                        eff_down = true;
+                        eff_route_down = true;
+                    }
+                }
+                ActiveFaultKind::Isolate { link_id, .. } => {
+                    let link = &self.topo.links[*link_id];
+                    if pid == link.port_ab || pid == link.port_ba {
+                        eff_down = true;
+                    }
+                }
+                ActiveFaultKind::Delay { ports, add_ns, .. } => {
+                    if ports.contains(&pid) {
+                        eff.delay_ns = eff.delay_ns.saturating_add(*add_ns);
+                    }
+                }
+                ActiveFaultKind::Jitter { ports, add_ns, dist, corr, .. } => {
+                    if ports.contains(&pid) {
+                        eff.jitter_mean_ns = eff.jitter_mean_ns.saturating_add(*add_ns);
+                        if let Some(d) = dist {
+                            eff.jitter_dist = *d;
+                        }
+                        if let Some(c) = corr {
+                            eff.jitter_corr = *c;
+                        }
+                    }
+                }
+                ActiveFaultKind::Throttle { ports, bw_bps, .. } => {
+                    if ports.contains(&pid) {
+                        throttle_min = Some(throttle_min.map_or(*bw_bps, |m| m.min(*bw_bps)));
+                    }
+                }
+                ActiveFaultKind::Mtu { ports, mtu, .. } => {
+                    if ports.contains(&pid) {
+                        eff.mtu = eff.mtu.min(*mtu);
+                    }
+                }
+                ActiveFaultKind::Blackhole { ports, .. } => {
+                    if ports.contains(&pid) {
+                        eff.blackhole = true;
+                    }
+                }
+                ActiveFaultKind::Loss { ports, model, .. } => {
+                    if ports.contains(&pid) {
+                        match *model {
+                            LossModel::None => {}
+                            LossModel::Bernoulli(p) => bernoulli_survive *= 1.0 - p,
+                            m @ LossModel::GilbertElliott { .. } => ge_model = Some(m),
+                        }
+                    }
+                }
+                ActiveFaultKind::Corrupt { ports, p, .. } => {
+                    if ports.contains(&pid) {
+                        eff.corrupt_p = 1.0 - (1.0 - eff.corrupt_p) * (1.0 - p);
+                    }
+                }
+                ActiveFaultKind::Duplicate { ports, p, .. } => {
+                    if ports.contains(&pid) {
+                        eff.duplicate_p = 1.0 - (1.0 - eff.duplicate_p) * (1.0 - p);
+                    }
+                }
+                ActiveFaultKind::Reorder { ports, p, delay_ns, .. } => {
+                    if ports.contains(&pid) {
+                        eff.reorder_p = 1.0 - (1.0 - eff.reorder_p) * (1.0 - p);
+                        eff.reorder_delay_ns = eff.reorder_delay_ns.max(*delay_ns);
+                    }
+                }
+                ActiveFaultKind::Partition { .. }
+                | ActiveFaultKind::Pause { .. }
+                | ActiveFaultKind::Crash { .. } => {}
+            }
+        }
+
+        if let Some(bw) = throttle_min {
+            eff.bw_bps = Some(bw);
+        }
+
+        eff.loss = if let Some(LossModel::GilbertElliott { p_bad, p_good, loss_bad, loss_good }) =
+            ge_model
+        {
+            LossModel::GilbertElliott {
+                p_bad,
+                p_good,
+                loss_bad: 1.0 - (1.0 - loss_bad) * bernoulli_survive,
+                loss_good: 1.0 - (1.0 - loss_good) * bernoulli_survive,
+            }
+        } else if bernoulli_survive < 1.0 {
+            LossModel::Bernoulli(1.0 - bernoulli_survive)
+        } else {
+            LossModel::None
+        };
+
+        self.ports[pid].apply_effective(eff, eff_down);
+        let route_changed = self.port_route_down[pid] != eff_route_down;
+        self.port_route_down[pid] = eff_route_down;
+        route_changed
     }
 
     fn schedule_reconverge(&mut self, at: MonoTime) {
+        if self.reconverge_pending() {
+            self.note_stale_timers(1);
+        }
         self.route_epoch += 1;
         let reconv_at = MonoTime(at.0.saturating_add(self.topo.reconverge_ns));
         self.push(SimEvent::Reconverge { route_epoch: self.route_epoch }, reconv_at);
@@ -453,14 +1605,75 @@ impl<C> Sim<C> {
             self.reconverge_superseded += 1;
             return;
         }
-        let port_down: Vec<bool> = self.ports.iter().map(|p| p.is_down()).collect();
-        self.routes = route::compute(&self.topo.nodes, &self.topo.ports, &port_down);
+        self.routes = route::compute(&self.topo.nodes, &self.topo.ports, &self.port_route_down);
         self.applied_route_epoch = ev_epoch;
         self.route_version += 1;
         self.reconverge_applied += 1;
     }
 
-    fn ingress(&mut self, mid: usize, mut pkt: Vec<u8>, at: MonoTime) {
+    fn is_partitioned_mids(&self, src_mid: Option<usize>, dst_mid: Option<usize>) -> bool {
+        let (Some(sm), Some(dm)) = (src_mid, dst_mid) else {
+            return false;
+        };
+        if sm == dm {
+            return false;
+        }
+        self.active_faults.iter().any(|f| {
+            if let ActiveFaultKind::Partition { groups, .. } = &f.kind {
+                matches!((groups[sm], groups[dm]), (Some(g1), Some(g2)) if g1 != g2)
+            } else {
+                false
+            }
+        })
+    }
+
+    fn dst_check_for(&self, dst_ip: [u8; 4]) -> Option<(usize, u64)> {
+        self.topo
+            .ip_to_machine
+            .get(&u32::from_be_bytes(dst_ip))
+            .map(|&dmid| (dmid, self.machine_epoch[dmid]))
+    }
+
+    fn push_arrive_with_dup(
+        &mut self,
+        node: usize,
+        pid: usize,
+        arrive: MonoTime,
+        epoch: u64,
+        pkt: Vec<u8>,
+        dup: Option<(MonoTime, Vec<u8>)>,
+        dst_check: Option<(usize, u64)>,
+    ) {
+        self.push(
+            SimEvent::Arrive { node, pkt, port_check: Some((pid, epoch)), dst_check },
+            arrive,
+        );
+        if let Some((a2, dup_pkt)) = dup {
+            if self.inflight_bytes + dup_pkt.len() as u64 <= self.max_inflight_bytes
+                && self.inflight_pkts < MAX_INFLIGHT_PKTS
+            {
+                self.push(
+                    SimEvent::Arrive {
+                        node,
+                        pkt: dup_pkt,
+                        port_check: Some((pid, epoch)),
+                        dst_check,
+                    },
+                    a2,
+                );
+            } else {
+                self.ports[pid].stats.drop_overload += 1;
+            }
+        }
+    }
+
+    fn ingress(&mut self, mid: usize, machine_epoch: u64, mut pkt: Vec<u8>, at: MonoTime) {
+        if matches!(self.machine_state[mid], MachineState::Crashing | MachineState::Crashed)
+            || self.machine_epoch[mid] != machine_epoch
+        {
+            self.machine_stats[mid].drop_crashed += 1;
+            return;
+        }
         let out_pid = self.topo.machine_out_port[mid];
         let meta = match parse_ipv4(&pkt) {
             Ok(m) => {
@@ -489,6 +1702,11 @@ impl<C> Sim<C> {
             }
             return;
         }
+        let dst_mid = self.topo.ip_to_machine.get(&u32::from_be_bytes(meta.dst)).copied();
+        if self.is_partitioned_mids(Some(mid), dst_mid) {
+            self.machine_stats[mid].drop_partition += 1;
+            return;
+        }
         let Some(pid) = out_pid else {
             self.machine_stats[mid].drop_no_route += 1;
             return;
@@ -515,6 +1733,7 @@ impl<C> Sim<C> {
                 self.topo.legacy_router_ip
             }
         };
+        let dst_check = dst_mid.map(|dmid| (dmid, self.machine_epoch[dmid]));
 
         match self.ports[pid].enqueue(
             &mut pkt,
@@ -523,18 +1742,21 @@ impl<C> Sim<C> {
             router_ip,
             &mut self.icmp_id,
         ) {
-            EnqueueOutcome::Deliver { arrive, epoch } => {
-                self.push(
-                    SimEvent::Arrive { node: peer_nid, pkt, port_check: Some((pid, epoch)) },
-                    arrive,
-                );
+            EnqueueOutcome::Deliver { arrive, epoch, dup } => {
+                self.push_arrive_with_dup(peer_nid, pid, arrive, epoch, pkt, dup, dst_check);
             }
             EnqueueOutcome::IcmpError(icmp) => {
                 if self.inflight_bytes + icmp.len() as u64 <= self.max_inflight_bytes
                     && self.inflight_pkts < MAX_INFLIGHT_PKTS
                 {
                     self.push(
-                        SimEvent::LocalDeliver { src_port: pid, dst_mid: mid, at, pkt: icmp },
+                        SimEvent::LocalDeliver {
+                            src_port: pid,
+                            dst_mid: mid,
+                            machine_epoch: self.machine_epoch[mid],
+                            at,
+                            pkt: icmp,
+                        },
                         at,
                     );
                 } else {
@@ -552,6 +1774,7 @@ impl<C> Sim<C> {
         mut pkt: Vec<u8>,
         at: MonoTime,
         port_check: Option<(usize, u64)>,
+        dst_check: Option<(usize, u64)>,
     ) -> StepOutcome<C> {
         if let Some((pid, epoch)) = port_check {
             if self.ports[pid].epoch() != epoch {
@@ -561,12 +1784,23 @@ impl<C> Sim<C> {
         }
         match self.topo.nodes[node].kind {
             NodeKind::Machine(mid) => {
+                if matches!(self.machine_state[mid], MachineState::Crashing | MachineState::Crashed)
+                    || matches!(dst_check, Some((dmid, depoch)) if dmid == mid && self.machine_epoch[mid] != depoch)
+                {
+                    self.machine_stats[mid].drop_crashed += 1;
+                    return StepOutcome::None;
+                }
                 let Ok(meta) = parse_ipv4(&pkt) else {
                     self.machine_stats[mid].drop_malformed += 1;
                     return StepOutcome::None;
                 };
                 if !self.topo.machines[mid].has_ip(meta.dst) {
                     self.machine_stats[mid].drop_no_route += 1;
+                    return StepOutcome::None;
+                }
+                let src_mid = self.topo.ip_to_machine.get(&u32::from_be_bytes(meta.src)).copied();
+                if self.is_partitioned_mids(src_mid, Some(mid)) {
+                    self.machine_stats[mid].drop_partition += 1;
                     return StepOutcome::None;
                 }
                 StepOutcome::DeliverTun {
@@ -631,6 +1865,14 @@ impl<C> Sim<C> {
                     return StepOutcome::None;
                 }
 
+                // Partition check before transit forwarding (silent drop, zero ICMP).
+                let src_mid = self.topo.ip_to_machine.get(&u32::from_be_bytes(meta.src)).copied();
+                let dst_mid = self.topo.ip_to_machine.get(&u32::from_be_bytes(meta.dst)).copied();
+                if self.is_partitioned_mids(src_mid, dst_mid) {
+                    self.switch_stats[sid].drop_partition += 1;
+                    return StepOutcome::None;
+                }
+
                 // Transit forwarding.
                 if is_multicast(meta.dst)
                     || meta.dst == [255, 255, 255, 255]
@@ -682,16 +1924,9 @@ impl<C> Sim<C> {
                     infra_ip,
                     &mut self.icmp_id,
                 ) {
-                    EnqueueOutcome::Deliver { arrive, epoch } => {
+                    EnqueueOutcome::Deliver { arrive, epoch, dup } => {
                         self.switch_stats[sid].fwd_pkts += 1;
-                        self.push(
-                            SimEvent::Arrive {
-                                node: next_node,
-                                pkt,
-                                port_check: Some((pid, epoch)),
-                            },
-                            arrive,
-                        );
+                        self.push_arrive_with_dup(next_node, pid, arrive, epoch, pkt, dup, dst_check);
                     }
                     EnqueueOutcome::IcmpError(icmp) => {
                         self.route_and_enqueue_local(node, sid, icmp, at);
@@ -728,15 +1963,37 @@ impl<C> Sim<C> {
         let pid = select_ecmp_hop(self.switch_salts[sid], key, hops);
         let next_node = self.ports[pid].dst_node;
         let infra_ip = self.topo.switches[sid].infra_ip;
-        if let EnqueueOutcome::Deliver { arrive, epoch } =
+        let dst_check = self.dst_check_for(meta.dst);
+        if let EnqueueOutcome::Deliver { arrive, epoch, dup } =
             self.ports[pid].enqueue(&mut pkt, at, &self.topo.broadcast_ips, infra_ip, &mut self.icmp_id)
         {
-            self.push(
-                SimEvent::Arrive { node: next_node, pkt, port_check: Some((pid, epoch)) },
-                arrive,
-            );
+            self.push_arrive_with_dup(next_node, pid, arrive, epoch, pkt, dup, dst_check);
         }
     }
+}
+
+enum ResolvedFault {
+    Link {
+        kind: ActiveFaultKind,
+        link_id: usize,
+        port_ids: Vec<usize>,
+        flap_down: Option<u64>,
+    },
+    Isolate {
+        mid: usize,
+        link_id: usize,
+        port_ids: Vec<usize>,
+    },
+    Partition {
+        groups: Vec<Option<usize>>,
+        group_names: Vec<Vec<String>>,
+    },
+    Pause {
+        mid: usize,
+    },
+    Crash {
+        mid: usize,
+    },
 }
 
 #[cfg(test)]
@@ -1253,6 +2510,10 @@ bandwidth = "0"
                     ecn_k_bytes: None,
                     framing: crate::port::Framing::Ethernet,
                     loss: crate::port::LossModel::None,
+                    corrupt_p: 0.0,
+                    duplicate_p: 0.0,
+                    reorder_p: 0.0,
+                    reorder_delay_ns: 0,
                 },
                 crate::port::PortConfig {
                     mtu: 1500,
@@ -1267,6 +2528,10 @@ bandwidth = "0"
                     ecn_k_bytes: None,
                     framing: crate::port::Framing::Ethernet,
                     loss: crate::port::LossModel::None,
+                    corrupt_p: 0.0,
+                    duplicate_p: 0.0,
+                    reorder_p: 0.0,
+                    reorder_delay_ns: 0,
                 },
             ],
         );
@@ -1454,6 +2719,7 @@ subnet = "10.0.0.0/16"
                 node: zsim.topo.node_by_name["dc.leaf-1"],
                 pkt: make_udp_ports([10, 0, 0, 10], [10, 0, 1, 10], sp1, 9000, b"seq1"),
                 port_check: None,
+                dst_check: None,
             },
             MonoTime(1000),
         );
@@ -1468,5 +2734,740 @@ subnet = "10.0.0.0/16"
         let _ = zsim.process_item(ev2);
         assert!(!zsim.reconverge_pending());
         assert_eq!(zsim.reconverge_applied, 1);
+    }
+
+    struct MockLifecycleOps {
+        cgroups: bool,
+        frozen: Vec<bool>,
+        fail_wait_freeze: Option<bool>, // Some(observed_frozen_after_rollback)
+        fail_thaw: bool,
+        fail_kill: bool,
+        fail_retire: bool,
+        fail_setup: bool,
+        detached: Vec<usize>,
+        closed: Vec<usize>,
+        created_gens: Vec<(usize, u64)>,
+        retired_gens: Vec<(usize, u64)>,
+    }
+
+    impl MockLifecycleOps {
+        fn new(n: usize) -> Self {
+            MockLifecycleOps {
+                cgroups: true,
+                frozen: vec![false; n],
+                fail_wait_freeze: None,
+                fail_thaw: false,
+                fail_kill: false,
+                fail_retire: false,
+                fail_setup: false,
+                detached: Vec::new(),
+                closed: Vec::new(),
+                created_gens: Vec::new(),
+                retired_gens: Vec::new(),
+            }
+        }
+    }
+
+    impl LifecycleOps for MockLifecycleOps {
+        fn has_cgroups(&self) -> bool {
+            self.cgroups
+        }
+        fn cgroup_write_freeze(&mut self, mid: usize, _epoch: u64, freeze: bool) -> Result<(), String> {
+            if self.fail_wait_freeze.is_none() || freeze {
+                self.frozen[mid] = freeze;
+            }
+            Ok(())
+        }
+        fn cgroup_wait_frozen(&mut self, mid: usize, _epoch: u64, want: bool, _timeout_ms: u64) -> Result<(), String> {
+            if want {
+                if let Some(obs) = self.fail_wait_freeze {
+                    self.frozen[mid] = obs;
+                    return Err("freeze wait timed out".into());
+                }
+            } else if self.fail_thaw {
+                return Err("thaw failed".into());
+            }
+            Ok(())
+        }
+        fn cgroup_read_frozen(&mut self, mid: usize, _epoch: u64) -> Result<bool, String> {
+            Ok(self.frozen[mid])
+        }
+        fn cgroup_kill_and_wait(&mut self, _mid: usize, _epoch: u64, _timeout_ms: u64) -> Result<(), String> {
+            if self.fail_kill {
+                return Err("kill timed out".into());
+            }
+            Ok(())
+        }
+        fn cgroup_retire_gen(&mut self, mid: usize, epoch: u64) -> Result<(), String> {
+            if self.fail_retire {
+                return Err("retire failed".into());
+            }
+            self.frozen[mid] = false;
+            self.retired_gens.push((mid, epoch));
+            Ok(())
+        }
+        fn cgroup_create_gen(&mut self, mid: usize, epoch: u64) -> Result<(), String> {
+            self.created_gens.push((mid, epoch));
+            Ok(())
+        }
+        fn detach_tun(&mut self, mid: usize) -> Result<(), String> {
+            self.detached.push(mid);
+            Ok(())
+        }
+        fn close_machine(&mut self, mid: usize) {
+            self.closed.push(mid);
+        }
+        fn create_and_attach_machine(&mut self, _mid: usize, _spec: &MachineSpec) -> Result<(), String> {
+            if self.fail_setup {
+                return Err("setup_machine failed".into());
+            }
+            Ok(())
+        }
+    }
+
+    fn drain_with_ops(sim: &mut Sim<()>, ops: &mut dyn LifecycleOps) -> Vec<(usize, MonoTime, Vec<u8>)> {
+        let mut out = Vec::new();
+        while let Some(item) = sim.pop_event() {
+            match sim.process_item_with_ops(item, ops) {
+                StepOutcome::None => {}
+                StepOutcome::DeliverTun { mid, at, pkt, kind } => {
+                    let len = pkt.len();
+                    sim.record_tun_write(mid, kind, WriteOutcome::Ok(len));
+                    out.push((mid, at, pkt));
+                }
+                StepOutcome::Control { .. } => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn multihop_dst_machine_epoch_blocks_pre_crash_packet_after_restart() {
+        let topo = Topology::parse_str(
+            "mhop.toml",
+            r#"
+[[node]]
+name = "A"
+kind = "machine"
+ip = "10.0.1.1/24"
+[[node]]
+name = "s1"
+kind = "switch"
+ip = "100.64.0.1"
+[[node]]
+name = "s2"
+kind = "switch"
+ip = "100.64.0.2"
+[[node]]
+name = "B"
+kind = "machine"
+ip = "10.0.2.1/24"
+[[link]]
+between = ["A", "s1"]
+bandwidth = "0"
+latency = "1ms"
+[[link]]
+between = ["s1", "s2"]
+bandwidth = "0"
+latency = "1ms"
+[[link]]
+between = ["s2", "B"]
+bandwidth = "0"
+latency = "1ms"
+"#,
+        )
+        .unwrap();
+
+        let mut sim: Sim<()> = Sim::new(topo, 64 * 1024 * 1024);
+        let b_mid = sim.topo.machine_by_name["B"];
+        let mut ops = MockLifecycleOps::new(2);
+
+        // Packet enters at t=0; Ingress runs at t=0 and stamps dst_check=(B, 0) on Arrive at s1 (due at 1ms).
+        sim.enqueue_ingress(0, make_udp([10, 0, 1, 1], [10, 0, 2, 1], 64, b"precrash"), MonoTime(0));
+        let ing = sim.pop_event().unwrap();
+        let _ = sim.process_item_with_ops(ing, &mut ops);
+        // Crash B AND restart B at t=100us BEFORE the packet even reaches s1 (at 1ms)!
+        sim.fault_apply_with_ops(FaultSpec::Crash { machine: "B".into() }, None, MonoTime(100_000), &mut ops)
+            .unwrap();
+        assert_eq!(sim.machine_epoch[b_mid], 1);
+        sim.restart_with_ops("B", &mut ops).unwrap();
+        assert_eq!(sim.machine_state[b_mid], MachineState::Running);
+
+        // Packet arrives at restarted B with stale dst_check=(B, 0) -> dropped as drop_crashed!
+        let delivered = drain_with_ops(&mut sim, &mut ops);
+        assert!(delivered.is_empty());
+        assert_eq!(sim.machine_stats[b_mid].drop_crashed, 1);
+
+        // Switch-generated ICMP reply stamped at creation follows the same rule
+        sim.reset_stats();
+        let a_mid = sim.topo.machine_by_name["A"];
+        sim.enqueue_ingress(0, make_echo([10, 0, 1, 1], [100, 64, 0, 2], 64, 1, 1), MonoTime(10_000_000));
+        // Step until s2 receives the echo and enqueues Echo Reply toward A (at 12ms)
+        while let Some(top) = sim.heap.peek() {
+            if top.at > MonoTime(12_005_000) {
+                break;
+            }
+            let item = sim.pop_event().unwrap();
+            let _ = sim.process_item_with_ops(item, &mut ops);
+        }
+        // Now crash & restart A before the ICMP Echo Reply arrives back at A
+        sim.fault_apply_with_ops(FaultSpec::Crash { machine: "A".into() }, None, MonoTime(12_500_000), &mut ops)
+            .unwrap();
+        sim.restart_with_ops("A", &mut ops).unwrap();
+        let delivered2 = drain_with_ops(&mut sim, &mut ops);
+        assert!(delivered2.is_empty());
+        assert_eq!(sim.machine_stats[a_mid].drop_crashed, 1);
+    }
+
+    #[test]
+    fn duplicate_heap_overload_charges_once_and_preserves_serialization() {
+        let mut topo = Topology::two_machine(
+            "dup_ov".into(),
+            1,
+            None,
+            0,
+            1500,
+            [
+                crate::port::PortConfig {
+                    mtu: 1500,
+                    blackhole: false,
+                    bw_bps: Some(8_000_000_000), // 1 B/ns
+                    delay_ns: 0,
+                    fwd_delay_ns: 0,
+                    jitter_mean_ns: 0,
+                    jitter_dist: crate::port::JitterDist::Exp,
+                    jitter_corr: 0.0,
+                    buffer_bytes: 512_000,
+                    ecn_k_bytes: None,
+                    framing: crate::port::Framing::None,
+                    loss: crate::port::LossModel::None,
+                    corrupt_p: 0.0,
+                    duplicate_p: 0.0,
+                    reorder_p: 0.0,
+                    reorder_delay_ns: 0,
+                },
+                crate::port::PortConfig {
+                    mtu: 1500,
+                    blackhole: false,
+                    bw_bps: None,
+                    delay_ns: 0,
+                    fwd_delay_ns: 0,
+                    jitter_mean_ns: 0,
+                    jitter_dist: crate::port::JitterDist::Exp,
+                    jitter_corr: 0.0,
+                    buffer_bytes: 512_000,
+                    ecn_k_bytes: None,
+                    framing: crate::port::Framing::None,
+                    loss: crate::port::LossModel::None,
+                    corrupt_p: 0.0,
+                    duplicate_p: 0.0,
+                    reorder_p: 0.0,
+                    reorder_delay_ns: 0,
+                },
+            ],
+        );
+        topo.reconverge_ns = 0;
+        let pkt = make_udp([10, 0, 0, 1], [10, 0, 0, 2], 64, b"123456789012"); // 40 bytes
+        let mut sim: Sim<()> = Sim::new(topo, pkt.len() as u64); // 1 packet slot in heap!
+        sim.fault_apply_with_ops(
+            FaultSpec::Duplicate { a: "a".into(), b: "b".into(), index: None, dir: LinkDir::A2b, p: 1.0 },
+            None,
+            MonoTime(0),
+            &mut NoopLifecycleOps,
+        )
+        .unwrap();
+        sim.enqueue_ingress(0, pkt, MonoTime(0));
+        let delivered = drain_all(&mut sim);
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(sim.ports[0].stats.serialized_pkts, 2);
+        assert_eq!(sim.ports[0].stats.duplicated, 1);
+        assert_eq!(sim.ports[0].stats.drop_overload, 1);
+        assert_eq!(sim.ports[0].backlog_bytes_at(MonoTime(10)), 80);
+    }
+
+    #[test]
+    fn isolate_vs_down_and_single_reconverge_per_op() {
+        let topo = Topology::parse_str(
+            "iso.toml",
+            r#"
+reconverge = "10ms"
+[[spine_leaf]]
+name = "dc"
+spines = 2
+leaves = 2
+hosts_per_leaf = 1
+subnet = "10.0.0.0/16"
+"#,
+        )
+        .unwrap();
+        let mut sim: Sim<()> = Sim::new(topo, 64 * 1024 * 1024);
+        let h1_mid = sim.topo.machine_by_name["dc.leaf-1.host-1"];
+        let h1_link = sim.topo.machine_link[h1_mid].unwrap();
+        let p_ab = sim.topo.links[h1_link].port_ab;
+        let p_ba = sim.topo.links[h1_link].port_ba;
+
+        // Isolate bumps 0 route_epochs
+        let r_iso = sim
+            .fault_apply_with_ops(
+                FaultSpec::Isolate { machine: "dc.leaf-1.host-1".into() },
+                None,
+                MonoTime(0),
+                &mut NoopLifecycleOps,
+            )
+            .unwrap();
+        assert!(r_iso.changed);
+        assert_eq!(r_iso.route_epoch, 0);
+        assert_eq!(r_iso.reconverge_in_ns, None);
+        assert!(sim.ports[p_ab].is_down());
+        assert!(sim.ports[p_ba].is_down());
+        assert!(!sim.port_route_down[p_ab]);
+
+        // Even if another link reconverges, routes to isolated host stay present in RoutingTable
+        let r_up = sim.fault_down("dc.leaf-1", "dc.spine-1", None, MonoTime(1_000)).unwrap();
+        assert_eq!(r_up.route_epoch, 1);
+        drain_all(&mut sim);
+        let l1_nid = sim.topo.node_by_name["dc.leaf-1"];
+        assert!(!sim.routes.next_hops(l1_nid, sim.topo.machines[h1_mid].primary_ip()).is_empty());
+
+        // Down + Isolate on host-1 link -> clearing Down schedules 1 Reconverge while keeping data plane down
+        let r_down = sim
+            .fault_down("dc.leaf-1.host-1", "dc.leaf-1", None, MonoTime(20_000_000))
+            .unwrap();
+        assert!(!r_down.changed); // ports already down due to isolate
+        assert_eq!(r_down.route_epoch, 2); // port_route_down changed false->true
+        let r_clr = sim.fault_clear(Some(r_down.id), MonoTime(21_000_000)).unwrap();
+        assert!(r_clr.changed);
+        assert_eq!(r_clr.route_epoch, 3);
+        assert!(sim.ports[p_ab].is_down()); // Isolate still keeps data plane down
+        assert!(!sim.port_route_down[p_ab]);
+
+        // Clear all remaining faults schedules at most 1 Reconverge
+        let r_all = sim.fault_clear(None, MonoTime(30_000_000)).unwrap();
+        assert_eq!(r_all.route_epoch, 4);
+        assert!(!sim.ports[p_ab].is_down());
+    }
+
+    #[test]
+    fn flap_first_toggle_expiry_guard_and_timer_compaction() {
+        let topo = Topology::two_machine(
+            "flap".into(),
+            1,
+            None,
+            0,
+            1500,
+            [
+                crate::port::PortConfig {
+                    mtu: 1500,
+                    blackhole: false,
+                    bw_bps: None,
+                    delay_ns: 0,
+                    fwd_delay_ns: 0,
+                    jitter_mean_ns: 0,
+                    jitter_dist: crate::port::JitterDist::Exp,
+                    jitter_corr: 0.0,
+                    buffer_bytes: 512_000,
+                    ecn_k_bytes: None,
+                    framing: crate::port::Framing::None,
+                    loss: crate::port::LossModel::None,
+                    corrupt_p: 0.0,
+                    duplicate_p: 0.0,
+                    reorder_p: 0.0,
+                    reorder_delay_ns: 0,
+                },
+                crate::port::PortConfig {
+                    mtu: 1500,
+                    blackhole: false,
+                    bw_bps: None,
+                    delay_ns: 0,
+                    fwd_delay_ns: 0,
+                    jitter_mean_ns: 0,
+                    jitter_dist: crate::port::JitterDist::Exp,
+                    jitter_corr: 0.0,
+                    buffer_bytes: 512_000,
+                    ecn_k_bytes: None,
+                    framing: crate::port::Framing::None,
+                    loss: crate::port::LossModel::None,
+                    corrupt_p: 0.0,
+                    duplicate_p: 0.0,
+                    reorder_p: 0.0,
+                    reorder_delay_ns: 0,
+                },
+            ],
+        );
+        let mut sim: Sim<()> = Sim::new(topo, 64 * 1024 * 1024);
+
+        // down_ns >= duration pushes 0 FlapToggles (only FaultExpire + Reconverge)
+        sim.fault_apply_with_ops(
+            FaultSpec::Flap { a: "a".into(), b: "b".into(), index: None, up_ns: 100_000, down_ns: 500_000 },
+            Some(500_000),
+            MonoTime(0),
+            &mut NoopLifecycleOps,
+        )
+        .unwrap();
+        assert!(!sim.heap.iter().any(|h| matches!(h.ev, SimEvent::FlapToggle { .. })));
+        drain_all(&mut sim);
+        assert!(sim.active_faults.is_empty());
+        assert!(!sim.ports[0].is_down());
+
+        // Normal flap toggles up/down and expires cleanly
+        sim.fault_apply_with_ops(
+            FaultSpec::Flap { a: "a".into(), b: "b".into(), index: None, up_ns: 200_000, down_ns: 200_000 },
+            Some(500_000),
+            MonoTime(1_000_000),
+            &mut NoopLifecycleOps,
+        )
+        .unwrap();
+        assert!(sim.ports[0].is_down());
+        while let Some(top) = sim.heap.peek() {
+            if top.at > MonoTime(1_250_000) {
+                break;
+            }
+            let item = sim.pop_event().unwrap();
+            let _ = sim.process_item(item);
+        }
+        assert!(!sim.ports[0].is_down()); // toggled up at 1_200_000
+        drain_all(&mut sim);
+        assert!(sim.active_faults.is_empty());
+
+        // Equal-time (at, seq) ordering between FaultExpire and ScenarioStep
+        sim.fault_apply_with_ops(
+            FaultSpec::Delay { a: "a".into(), b: "b".into(), index: None, dir: LinkDir::Both, add_ns: 5_000 },
+            Some(1_000_000),
+            MonoTime(2_000_000),
+            &mut NoopLifecycleOps,
+        )
+        .unwrap();
+        sim.scenario_run_with_ops(
+            vec![ScenarioEvent {
+                at_ns: 1_000_000,
+                action: ScenarioAction::Fault {
+                    spec: FaultSpec::Delay { a: "a".into(), b: "b".into(), index: None, dir: LinkDir::Both, add_ns: 7_000 },
+                    duration_ns: None,
+                },
+            }],
+            MonoTime(2_000_000),
+            &NoopLifecycleOps,
+        )
+        .unwrap();
+        let e1 = sim.pop_event().unwrap();
+        let e2 = sim.pop_event().unwrap();
+        assert_eq!(e1.at, e2.at);
+        assert!(matches!(e1.ev, SimEvent::FaultExpire { .. }));
+        assert!(matches!(e2.ev, SimEvent::ScenarioStep { .. }));
+        let _ = sim.process_item(e1);
+        let _ = sim.process_item(e2);
+        assert_eq!(sim.ports[0].cfg().delay_ns, 7_000);
+        sim.fault_clear(None, MonoTime(4_000_000)).unwrap();
+
+        // Repeated 4096-event scenario run + scenario clear compacts stale heap entries cleanly
+        let big_events: Vec<ScenarioEvent> = (0..MAX_SCENARIO_EVENTS)
+            .map(|i| ScenarioEvent { at_ns: i as u64 * 1000, action: ScenarioAction::Clear {} })
+            .collect();
+        for _ in 0..5 {
+            sim.scenario_run_with_ops(big_events.clone(), MonoTime(5_000_000), &NoopLifecycleOps)
+                .unwrap();
+            assert_eq!(sim.heap.len(), MAX_SCENARIO_EVENTS);
+            assert_eq!(sim.scenario_clear(), MAX_SCENARIO_EVENTS);
+            assert_eq!(sim.heap.len(), 0);
+            assert_eq!(sim.stale_timer_count, 0);
+        }
+    }
+
+    #[test]
+    fn partition_drops_new_and_inflight_and_heals_on_expiry() {
+        let topo = Topology::parse_str(
+            "part.toml",
+            r#"
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.1.1/24"
+[[node]]
+name = "s1"
+kind = "switch"
+ip = "100.64.0.1"
+[[node]]
+name = "b"
+kind = "machine"
+ip = "10.0.2.1/24"
+[[link]]
+between = ["a", "s1"]
+bandwidth = "0"
+latency = "1ms"
+[[link]]
+between = ["s1", "b"]
+bandwidth = "0"
+latency = "1ms"
+"#,
+        )
+        .unwrap();
+        let mut sim: Sim<()> = Sim::new(topo, 64 * 1024 * 1024);
+
+        // Enqueue packet at t=0 (passes Ingress at 0, sits in heap for s1 at 1ms)
+        sim.enqueue_ingress(0, make_udp([10, 0, 1, 1], [10, 0, 2, 1], 64, b"inflight"), MonoTime(0));
+        let ing = sim.pop_event().unwrap();
+        let _ = sim.process_item(ing);
+
+        // Apply partition at t=500us for 1ms (expires at 1.5ms)
+        sim.fault_apply_with_ops(
+            FaultSpec::Partition { groups: vec![vec!["a".into()], vec!["b".into()]] },
+            Some(1_000_000),
+            MonoTime(500_000),
+            &mut NoopLifecycleOps,
+        )
+        .unwrap();
+
+        // Send a new packet from a at t=600us -> dropped at ingress
+        sim.enqueue_ingress(0, make_udp([10, 0, 1, 1], [10, 0, 2, 1], 64, b"new"), MonoTime(600_000));
+        while let Some(top) = sim.heap.peek() {
+            if top.at > MonoTime(1_200_000) {
+                break;
+            }
+            let item = sim.pop_event().unwrap();
+            let _ = sim.process_item(item);
+        }
+        assert_eq!(sim.machine_stats[0].drop_partition, 1);
+        assert_eq!(sim.switch_stats[0].drop_partition, 1);
+
+        // Ping switch infra_ip during partition is NOT dropped by partition
+        sim.enqueue_ingress(0, make_echo([10, 0, 1, 1], [100, 64, 0, 1], 64, 1, 1), MonoTime(1_300_000));
+        while let Some(top) = sim.heap.peek() {
+            if top.at >= MonoTime(1_500_000) {
+                break;
+            }
+            let item = sim.pop_event().unwrap();
+            let _ = sim.process_item(item);
+        }
+        // Step FaultExpire at 1.5ms -> partition heals!
+        let delivered = drain_all(&mut sim);
+        assert_eq!(delivered.len(), 1); // echo reply delivered
+        assert!(sim.active_faults.is_empty());
+
+        sim.enqueue_ingress(0, make_udp([10, 0, 1, 1], [10, 0, 2, 1], 64, b"healed"), MonoTime(5_000_000));
+        let healed = drain_all(&mut sim);
+        assert_eq!(healed.len(), 1);
+    }
+
+    #[test]
+    fn lifecycle_failure_reconciliation_via_mock_ops() {
+        let topo = Topology::two_machine(
+            "life".into(),
+            1,
+            None,
+            0,
+            1500,
+            [
+                crate::port::PortConfig {
+                    mtu: 1500,
+                    blackhole: false,
+                    bw_bps: None,
+                    delay_ns: 0,
+                    fwd_delay_ns: 0,
+                    jitter_mean_ns: 0,
+                    jitter_dist: crate::port::JitterDist::Exp,
+                    jitter_corr: 0.0,
+                    buffer_bytes: 512_000,
+                    ecn_k_bytes: None,
+                    framing: crate::port::Framing::None,
+                    loss: crate::port::LossModel::None,
+                    corrupt_p: 0.0,
+                    duplicate_p: 0.0,
+                    reorder_p: 0.0,
+                    reorder_delay_ns: 0,
+                },
+                crate::port::PortConfig {
+                    mtu: 1500,
+                    blackhole: false,
+                    bw_bps: None,
+                    delay_ns: 0,
+                    fwd_delay_ns: 0,
+                    jitter_mean_ns: 0,
+                    jitter_dist: crate::port::JitterDist::Exp,
+                    jitter_corr: 0.0,
+                    buffer_bytes: 512_000,
+                    ecn_k_bytes: None,
+                    framing: crate::port::Framing::None,
+                    loss: crate::port::LossModel::None,
+                    corrupt_p: 0.0,
+                    duplicate_p: 0.0,
+                    reorder_p: 0.0,
+                    reorder_delay_ns: 0,
+                },
+            ],
+        );
+        let mut sim: Sim<()> = Sim::new(topo, 64 * 1024 * 1024);
+        let mut ops = MockLifecycleOps::new(2);
+
+        // (a) Pause wait-timeout: observed unfrozen -> rolled back to Running
+        ops.fail_wait_freeze = Some(false);
+        let err = sim
+            .fault_apply_with_ops(FaultSpec::Pause { machine: "a".into() }, None, MonoTime(0), &mut ops)
+            .unwrap_err();
+        assert!(err.contains("rolled back"), "{err}");
+        assert_eq!(sim.machine_state[0], MachineState::Running);
+        assert!(sim.active_faults.is_empty());
+
+        // (a2) Pause wait-timeout: observed STILL frozen -> reconciled as Paused + Pause fault recorded
+        ops.fail_wait_freeze = Some(true);
+        let err = sim
+            .fault_apply_with_ops(FaultSpec::Pause { machine: "a".into() }, None, MonoTime(10), &mut ops)
+            .unwrap_err();
+        assert!(err.contains("reconciled as paused"), "{err}");
+        assert_eq!(sim.machine_state[0], MachineState::Paused);
+        assert_eq!(sim.active_faults.len(), 1);
+        ops.fail_wait_freeze = None;
+        assert!(sim.resume_with_ops("a", &mut ops).unwrap());
+        assert_eq!(sim.machine_state[0], MachineState::Running);
+        assert!(sim.active_faults.is_empty());
+
+        // (b) cgroup.kill failure leaves machine in Crashing, blocks restart, permits retry crash
+        ops.fail_kill = true;
+        assert!(sim.fault_apply_with_ops(FaultSpec::Crash { machine: "b".into() }, None, MonoTime(20), &mut ops).is_err());
+        assert_eq!(sim.machine_state[1], MachineState::Crashing);
+        assert_eq!(sim.machine_epoch[1], 1);
+        assert!(sim.restart_with_ops("b", &mut ops).is_err());
+        assert!(sim.active_faults.is_empty());
+        // Retry crash succeeds
+        ops.fail_kill = false;
+        sim.fault_apply_with_ops(FaultSpec::Crash { machine: "b".into() }, None, MonoTime(30), &mut ops).unwrap();
+        assert_eq!(sim.machine_state[1], MachineState::Crashed);
+        assert_eq!(ops.retired_gens, vec![(1, 0)]);
+        assert_eq!(sim.active_faults.len(), 1);
+
+        // (c) setup_machine failure retains Crash fault and stays Crashed
+        ops.fail_setup = true;
+        assert!(sim.restart_with_ops("b", &mut ops).is_err());
+        assert_eq!(sim.machine_state[1], MachineState::Crashed);
+        assert_eq!(sim.active_faults.len(), 1);
+
+        // (d) clear-all partial failure clears pure faults + succeeded pause while retaining failed crash
+        let f_delay = sim
+            .fault_apply_with_ops(
+                FaultSpec::Delay { a: "a".into(), b: "b".into(), index: None, dir: LinkDir::Both, add_ns: 1_000 },
+                None,
+                MonoTime(40),
+                &mut ops,
+            )
+            .unwrap();
+        let f_pause = sim
+            .fault_apply_with_ops(FaultSpec::Pause { machine: "a".into() }, None, MonoTime(50), &mut ops)
+            .unwrap();
+        let clr = sim.fault_clear_with_ops(None, MonoTime(60), &mut ops).unwrap();
+        assert!(clr.cleared.contains(&f_delay.id));
+        assert!(clr.cleared.contains(&f_pause.id));
+        assert_eq!(clr.failed.len(), 1);
+        assert_eq!(sim.machine_state[0], MachineState::Running);
+        assert_eq!(sim.machine_state[1], MachineState::Crashed);
+        assert_eq!(sim.active_faults.len(), 1);
+        // Retry clear-all after setup recovers
+        ops.fail_setup = false;
+        let clr2 = sim.fault_clear_with_ops(None, MonoTime(70), &mut ops).unwrap();
+        assert!(clr2.failed.is_empty());
+        assert_eq!(sim.machine_state[1], MachineState::Running);
+        assert!(sim.active_faults.is_empty());
+    }
+
+    #[test]
+    fn effective_config_composition_bernoulli_ge_throttle_and_restore() {
+        let mut topo = Topology::two_machine(
+            "comp".into(),
+            1,
+            None,
+            0,
+            1500,
+            [
+                crate::port::PortConfig {
+                    mtu: 1500,
+                    blackhole: false,
+                    bw_bps: Some(100_000_000),
+                    delay_ns: 1_000,
+                    fwd_delay_ns: 0,
+                    jitter_mean_ns: 0,
+                    jitter_dist: crate::port::JitterDist::Exp,
+                    jitter_corr: 0.0,
+                    buffer_bytes: 512_000,
+                    ecn_k_bytes: None,
+                    framing: crate::port::Framing::None,
+                    loss: LossModel::Bernoulli(1.0), // 100% base Bernoulli!
+                    corrupt_p: 0.0,
+                    duplicate_p: 0.0,
+                    reorder_p: 0.0,
+                    reorder_delay_ns: 0,
+                },
+                crate::port::PortConfig {
+                    mtu: 1500,
+                    blackhole: false,
+                    bw_bps: Some(100_000_000),
+                    delay_ns: 1_000,
+                    fwd_delay_ns: 0,
+                    jitter_mean_ns: 0,
+                    jitter_dist: crate::port::JitterDist::Exp,
+                    jitter_corr: 0.0,
+                    buffer_bytes: 512_000,
+                    ecn_k_bytes: None,
+                    framing: crate::port::Framing::None,
+                    loss: LossModel::None,
+                    corrupt_p: 0.0,
+                    duplicate_p: 0.0,
+                    reorder_p: 0.0,
+                    reorder_delay_ns: 0,
+                },
+            ],
+        );
+        topo.reconverge_ns = 0;
+        let mut sim: Sim<()> = Sim::new(topo, 64 * 1024 * 1024);
+
+        // 0% GE fault added on top of 100% base Bernoulli MUST still drop everything!
+        let f_ge = sim
+            .fault_apply_with_ops(
+                FaultSpec::Loss {
+                    a: "a".into(),
+                    b: "b".into(),
+                    index: None,
+                    dir: LinkDir::A2b,
+                    model: LossSpec::GilbertElliott {
+                        p_bad: 0.1,
+                        p_good: 0.5,
+                        loss_bad: 0.0,
+                        loss_good: 0.0,
+                    },
+                },
+                None,
+                MonoTime(0),
+                &mut NoopLifecycleOps,
+            )
+            .unwrap();
+        assert_eq!(
+            sim.ports[0].cfg().loss,
+            LossModel::GilbertElliott { p_bad: 0.1, p_good: 0.5, loss_bad: 1.0, loss_good: 1.0 }
+        );
+
+        // Throttle above base rate (200Mbps > 100Mbps) overrides base rate; lower throttle wins
+        let f_t1 = sim
+            .fault_apply_with_ops(
+                FaultSpec::Throttle { a: "a".into(), b: "b".into(), index: None, dir: LinkDir::Both, bw_bps: 200_000_000 },
+                None,
+                MonoTime(0),
+                &mut NoopLifecycleOps,
+            )
+            .unwrap();
+        assert_eq!(sim.ports[0].cfg().bw_bps, Some(200_000_000));
+        let f_t2 = sim
+            .fault_apply_with_ops(
+                FaultSpec::Throttle { a: "a".into(), b: "b".into(), index: None, dir: LinkDir::Both, bw_bps: 20_000_000 },
+                None,
+                MonoTime(0),
+                &mut NoopLifecycleOps,
+            )
+            .unwrap();
+        assert_eq!(sim.ports[0].cfg().bw_bps, Some(20_000_000));
+
+        // Removing lower throttle restores 200Mbps; removing all restores exact base_cfg
+        assert!(sim.fault_clear(Some(f_t2.id), MonoTime(10)).unwrap().changed);
+        assert_eq!(sim.ports[0].cfg().bw_bps, Some(200_000_000));
+        assert!(sim.fault_clear(Some(f_t1.id), MonoTime(20)).unwrap().changed);
+        assert!(sim.fault_clear(Some(f_ge.id), MonoTime(30)).unwrap().changed);
+        assert_eq!(sim.ports[0].cfg(), sim.ports[0].base_cfg());
+        assert!(!sim.fault_clear(None, MonoTime(40)).unwrap().changed);
     }
 }

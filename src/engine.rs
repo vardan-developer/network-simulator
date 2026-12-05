@@ -1,20 +1,26 @@
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 use serde_json::json;
 
 use crate::Res;
-use crate::control::{CtrlReq, CtrlRsp};
+use crate::control::{CtrlMsg, CtrlReq, CtrlRsp};
 use crate::io_err;
+use crate::ns::{
+    Machine, cgroup_create_gen, cgroup_kill_and_wait, cgroup_move_pid, cgroup_read_frozen,
+    cgroup_retire_gen, cgroup_wait_frozen, cgroup_write_freeze, pid_in_cgroup, setup_machine,
+};
 use crate::port::MonoTime;
-use crate::sim::{DeliverKind, Sim, SimEvent, StepOutcome, WriteOutcome};
-use crate::topo::{NodeKind, Topology, fmt_ip};
+use crate::scenario::FaultSpec;
+use crate::sim::{
+    ActiveFaultKind, DeliverKind, LifecycleOps, MachineState, Sim, SimEvent, StepOutcome,
+    WriteOutcome,
+};
+use crate::topo::{MachineSpec, NodeKind, Topology, fmt_ip};
 
 pub(crate) struct Args {
-    pub tun: Vec<i32>,
-    pub net: Vec<i32>,
-    pub uts: Vec<i32>,
+    pub machines: Vec<Option<Machine>>,
     pub user: i32,
     pub sig_fd: i32,
     pub ctrl_efd: i32,
@@ -108,75 +114,148 @@ const MAX_PACKET: usize = 65_536;
 
 struct Engine {
     args: Args,
-    sim: Sim<CtrlReq>,
+    sim: Sim<CtrlMsg>,
+    machine_names: Vec<String>,
     late: LatenessHist,
     start: u64,
     accepting_exec: bool,
-    epfd: i32,
-    timerfd: i32,
+    epfd: Option<OwnedFd>,
+    timerfd: Option<OwnedFd>,
     buf: [u8; MAX_PACKET],
-    req_rx: Receiver<CtrlReq>,
-    rsp_tx: Sender<CtrlRsp>,
+    req_rx: Receiver<CtrlMsg>,
 }
 
-pub(crate) fn run(mut args: Args, req_rx: Receiver<CtrlReq>, rsp_tx: Sender<CtrlRsp>) -> Res<()> {
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
+struct LinuxLifecycleOps<'a> {
+    epfd: &'a Option<OwnedFd>,
+    machines: &'a mut Vec<Option<Machine>>,
+    cgroup_dir: &'a Option<PathBuf>,
+    machine_names: &'a [String],
+    sig_fd: i32,
+}
+
+impl<'a> LinuxLifecycleOps<'a> {
+    fn gen_dir(&self, mid: usize, epoch: u64) -> Res<PathBuf> {
+        self.cgroup_dir
+            .as_ref()
+            .map(|d| d.join(&self.machine_names[mid]).join(format!("gen-{epoch}")))
+            .ok_or_else(|| "cgroups are disabled".into())
+    }
+}
+
+impl<'a> LifecycleOps for LinuxLifecycleOps<'a> {
+    fn has_cgroups(&self) -> bool {
+        self.cgroup_dir.is_some()
+    }
+
+    fn cgroup_write_freeze(&mut self, mid: usize, epoch: u64, freeze: bool) -> Res<()> {
+        let dir = self.gen_dir(mid, epoch)?;
+        cgroup_write_freeze(&dir, freeze)
+    }
+
+    fn cgroup_wait_frozen(&mut self, mid: usize, epoch: u64, want: bool, timeout_ms: u64) -> Res<()> {
+        let dir = self.gen_dir(mid, epoch)?;
+        cgroup_wait_frozen(&dir, want, timeout_ms)
+    }
+
+    fn cgroup_read_frozen(&mut self, mid: usize, epoch: u64) -> Res<bool> {
+        let dir = self.gen_dir(mid, epoch)?;
+        cgroup_read_frozen(&dir)
+    }
+
+    fn cgroup_kill_and_wait(&mut self, mid: usize, epoch: u64, timeout_ms: u64) -> Res<()> {
+        let dir = self.gen_dir(mid, epoch)?;
+        cgroup_kill_and_wait(&dir, timeout_ms)
+    }
+
+    fn cgroup_retire_gen(&mut self, mid: usize, epoch: u64) -> Res<()> {
+        let dir = self.gen_dir(mid, epoch)?;
+        cgroup_retire_gen(&dir)
+    }
+
+    fn cgroup_create_gen(&mut self, mid: usize, epoch: u64) -> Res<()> {
+        let dir = self.gen_dir(mid, epoch)?;
+        cgroup_create_gen(&dir)
+    }
+
+    fn detach_tun(&mut self, mid: usize) -> Res<()> {
+        if let (Some(epfd), Some(m)) = (self.epfd.as_ref(), self.machines[mid].as_ref()) {
+            unsafe {
+                libc::epoll_ctl(
+                    epfd.as_raw_fd(),
+                    libc::EPOLL_CTL_DEL,
+                    m.tun.as_raw_fd(),
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn close_machine(&mut self, mid: usize) {
+        self.machines[mid] = None;
+    }
+
+    fn create_and_attach_machine(&mut self, mid: usize, spec: &MachineSpec) -> Res<()> {
+        let name = spec.name.clone();
+        let ips = spec.ips.clone();
+        let mtu = spec.mtu;
+        let sig_fd = self.sig_fd;
+        let m = std::thread::spawn(move || setup_machine(&name, &ips, mtu, sig_fd))
+            .join()
+            .map_err(|_| format!("machine {} setup panicked", spec.name))??;
+        if let Some(epfd) = self.epfd.as_ref() {
+            add(epfd.as_raw_fd(), m.tun.as_raw_fd(), TOKEN_TUN_BASE + mid as u64)?;
+        }
+        self.machines[mid] = Some(m);
+        Ok(())
+    }
+}
+
+pub(crate) fn run(mut args: Args, req_rx: Receiver<CtrlMsg>) -> Res<()> {
+    let dummy_cfg = crate::port::PortConfig {
+        mtu: 1500,
+        blackhole: false,
+        bw_bps: None,
+        delay_ns: 0,
+        fwd_delay_ns: 0,
+        jitter_mean_ns: 0,
+        jitter_dist: crate::port::JitterDist::Exp,
+        jitter_corr: 0.0,
+        buffer_bytes: 1,
+        ecn_k_bytes: None,
+        framing: crate::port::Framing::None,
+        loss: crate::port::LossModel::None,
+        corrupt_p: 0.0,
+        duplicate_p: 0.0,
+        reorder_p: 0.0,
+        reorder_delay_ns: 0,
+    };
     let topo = std::mem::replace(
         &mut args.topo,
-        Topology::two_machine(
-            String::new(),
-            0,
-            None,
-            0,
-            1500,
-            [
-                crate::port::PortConfig {
-                    mtu: 1500,
-                    blackhole: false,
-                    bw_bps: None,
-                    delay_ns: 0,
-                    fwd_delay_ns: 0,
-                    jitter_mean_ns: 0,
-                    jitter_dist: crate::port::JitterDist::Exp,
-                    jitter_corr: 0.0,
-                    buffer_bytes: 1,
-                    ecn_k_bytes: None,
-                    framing: crate::port::Framing::None,
-                    loss: crate::port::LossModel::None,
-                },
-                crate::port::PortConfig {
-                    mtu: 1500,
-                    blackhole: false,
-                    bw_bps: None,
-                    delay_ns: 0,
-                    fwd_delay_ns: 0,
-                    jitter_mean_ns: 0,
-                    jitter_dist: crate::port::JitterDist::Exp,
-                    jitter_corr: 0.0,
-                    buffer_bytes: 1,
-                    ecn_k_bytes: None,
-                    framing: crate::port::Framing::None,
-                    loss: crate::port::LossModel::None,
-                },
-            ],
-        ),
+        Topology::two_machine(String::new(), 0, None, 0, 1500, [dummy_cfg.clone(), dummy_cfg]),
     );
     let max_inflight = args.max_inflight_bytes;
+    let machine_names: Vec<String> = topo.machines.iter().map(|m| m.name.clone()).collect();
     let mut e = Engine {
         args,
         sim: Sim::new(topo, max_inflight),
+        machine_names,
         late: LatenessHist::new(),
         start: clock_ns(),
         accepting_exec: true,
-        epfd: -1,
-        timerfd: -1,
+        epfd: None,
+        timerfd: None,
         buf: [0; MAX_PACKET],
         req_rx,
-        rsp_tx,
     };
     e.setup()?;
-    let r = e.loop_();
-    e.teardown();
-    r
+    e.loop_()
 }
 
 impl Engine {
@@ -196,14 +275,18 @@ impl Engine {
         // SAFETY: PR_SET_TIMERSLACK takes one unsigned long argument; 1ns removes default 50us slack.
         unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1, 0, 0, 0) };
 
-        self.epfd = epoll_create();
-        self.timerfd = timerfd_create();
-        for (mid, &fd) in self.args.tun.iter().enumerate() {
-            add(self.epfd, fd, TOKEN_TUN_BASE + mid as u64)?;
+        let epfd = epoll_create()?;
+        let timerfd = timerfd_create()?;
+        for (mid, m_opt) in self.args.machines.iter().enumerate() {
+            if let Some(m) = m_opt {
+                add(epfd.as_raw_fd(), m.tun.as_raw_fd(), TOKEN_TUN_BASE + mid as u64)?;
+            }
         }
-        add(self.epfd, self.timerfd, TOKEN_TIMER)?;
-        add(self.epfd, self.args.ctrl_efd, TOKEN_CTRL)?;
-        add(self.epfd, self.args.sig_fd, TOKEN_SIG)?;
+        add(epfd.as_raw_fd(), timerfd.as_raw_fd(), TOKEN_TIMER)?;
+        add(epfd.as_raw_fd(), self.args.ctrl_efd, TOKEN_CTRL)?;
+        add(epfd.as_raw_fd(), self.args.sig_fd, TOKEN_SIG)?;
+        self.epfd = Some(epfd);
+        self.timerfd = Some(timerfd);
         Ok(())
     }
 
@@ -212,19 +295,17 @@ impl Engine {
         self.sim.heap.clear();
         self.sim.inflight_bytes = 0;
         self.sim.inflight_pkts = 0;
-        unsafe {
-            libc::close(self.epfd);
-            libc::close(self.timerfd);
-        }
-        self.epfd = -1;
-        self.timerfd = -1;
+        self.timerfd = None;
+        self.epfd = None;
+        self.args.machines.clear();
     }
 
     fn loop_(&mut self) -> Res<()> {
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
         let mut etimeout: libc::c_int = -1;
         loop {
-            let n = unsafe { libc::epoll_wait(self.epfd, events.as_mut_ptr(), events.len() as _, etimeout) };
+            let epfd = self.epfd.as_ref().map_or(-1, |f| f.as_raw_fd());
+            let n = unsafe { libc::epoll_wait(epfd, events.as_mut_ptr(), events.len() as _, etimeout) };
             if n < 0 {
                 if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                     continue;
@@ -237,13 +318,15 @@ impl Engine {
                 match tok {
                     TOKEN_SIG => return Ok(()),
                     TOKEN_TIMER => {
-                        let mut b = [0u8; 8];
-                        unsafe { libc::read(self.timerfd, b.as_mut_ptr().cast(), 8) };
+                        if let Some(ref tfd) = self.timerfd {
+                            let mut b = [0u8; 8];
+                            unsafe { libc::read(tfd.as_raw_fd(), b.as_mut_ptr().cast(), 8) };
+                        }
                     }
                     TOKEN_CTRL => more_work |= self.drain_ctrl(),
                     t if t >= TOKEN_TUN_BASE => {
                         let mid = (t - TOKEN_TUN_BASE) as usize;
-                        if mid < self.args.tun.len() {
+                        if mid < self.args.machines.len() {
                             self.read_tun(mid);
                         }
                     }
@@ -277,7 +360,10 @@ impl Engine {
     }
 
     fn read_tun(&mut self, mid: usize) {
-        let fd = self.args.tun[mid];
+        let Some(ref m) = self.args.machines[mid] else {
+            return;
+        };
+        let fd = m.tun.as_raw_fd();
         for _ in 0..64 {
             let n = unsafe { libc::read(fd, self.buf.as_mut_ptr().cast(), self.buf.len()) };
             if n <= 0 {
@@ -303,7 +389,17 @@ impl Engine {
                 }
             }
             let item = self.sim.pop_event().unwrap();
-            match self.sim.process_item(item) {
+            let outcome = {
+                let mut ops = LinuxLifecycleOps {
+                    epfd: &self.epfd,
+                    machines: &mut self.args.machines,
+                    cgroup_dir: &self.args.cgroup_dir,
+                    machine_names: &self.machine_names,
+                    sig_fd: self.args.sig_fd,
+                };
+                self.sim.process_item_with_ops(item, &mut ops)
+            };
+            match outcome {
                 StepOutcome::None => {}
                 StepOutcome::DeliverTun { mid, at, pkt, kind } => {
                     self.write_tun(mid, at, pkt, kind);
@@ -315,24 +411,69 @@ impl Engine {
 
     fn write_tun(&mut self, mid: usize, at: MonoTime, pkt: Vec<u8>, kind: DeliverKind) {
         self.late.record(mono_now().0.saturating_sub(at.0));
-        let fd = self.args.tun[mid];
-        let outcome = loop {
-            let w = unsafe { libc::write(fd, pkt.as_ptr().cast::<std::ffi::c_void>(), pkt.len()) };
-            if w < 0 {
-                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                    continue;
+        let outcome = if let Some(ref m) = self.args.machines[mid] {
+            let fd = m.tun.as_raw_fd();
+            loop {
+                let w = unsafe { libc::write(fd, pkt.as_ptr().cast::<std::ffi::c_void>(), pkt.len()) };
+                if w < 0 {
+                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    break WriteOutcome::HostErr;
                 }
-                break WriteOutcome::HostErr;
+                if w as usize == pkt.len() {
+                    break WriteOutcome::Ok(w as usize);
+                }
+                break WriteOutcome::ShortWrite;
             }
-            if w as usize == pkt.len() {
-                break WriteOutcome::Ok(w as usize);
-            }
-            break WriteOutcome::ShortWrite;
+        } else {
+            WriteOutcome::HostErr
         };
         self.sim.record_tun_write(mid, kind, outcome);
     }
 
-    fn control(&mut self, req: CtrlReq, at: MonoTime) {
+    fn fault_apply_rsp(&mut self, spec: FaultSpec, duration_ns: Option<u64>, at: MonoTime) -> CtrlRsp {
+        let res = {
+            let mut ops = LinuxLifecycleOps {
+                epfd: &self.epfd,
+                machines: &mut self.args.machines,
+                cgroup_dir: &self.args.cgroup_dir,
+                machine_names: &self.machine_names,
+                sig_fd: self.args.sig_fd,
+            };
+            self.sim.fault_apply_with_ops(spec, duration_ns, at, &mut ops)
+        };
+        match res {
+            Ok(r) => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("ok".into(), json!(true));
+                obj.insert("id".into(), json!(r.id));
+                obj.insert("kind".into(), json!(r.kind));
+                if let Some(lid) = r.link_id {
+                    let link = &self.sim.topo.links[lid];
+                    obj.insert("link_id".into(), json!(lid));
+                    obj.insert("a".into(), json!(self.sim.topo.nodes[link.a_node].name));
+                    obj.insert("b".into(), json!(self.sim.topo.nodes[link.b_node].name));
+                    obj.insert("index".into(), json!(link.parallel_idx));
+                    let pnames: Vec<&str> = r.port_ids.iter().map(|&p| self.sim.ports[p].name.as_str()).collect();
+                    obj.insert("ports".into(), json!(pnames));
+                }
+                if let Some(mid) = r.machine_id {
+                    obj.insert("machine".into(), json!(self.sim.topo.machines[mid].name));
+                    obj.insert("state".into(), json!(self.sim.machine_state[mid].as_str()));
+                    obj.insert("machine_epoch".into(), json!(self.sim.machine_epoch[mid]));
+                }
+                obj.insert("changed".into(), json!(r.changed));
+                obj.insert("route_epoch".into(), json!(r.route_epoch));
+                obj.insert("reconverge_in_ns".into(), json!(r.reconverge_in_ns));
+                CtrlRsp::json(&serde_json::Value::Object(obj))
+            }
+            Err(e) => CtrlRsp::err(e),
+        }
+    }
+
+    fn control(&mut self, msg: CtrlMsg, at: MonoTime) {
+        let CtrlMsg { req, rsp_tx } = msg;
         let rsp = match req {
             CtrlReq::Info => CtrlRsp::json(&json!({
                 "ok": true,
@@ -352,82 +493,224 @@ impl Engine {
             CtrlReq::ExecBegin { machine } => {
                 if !self.accepting_exec {
                     CtrlRsp::err("shutdown in progress")
-                } else if self.sim.topo.machine_by_name.contains_key(&machine) {
-                    CtrlRsp::json(&json!({
-                        "ok": true,
-                        "run_id": self.args.run_id,
-                        "cgroup_dir": self.machine_cgroup(&machine).map(|p| p.display().to_string()),
-                    }))
+                } else if let Some(&mid) = self.sim.topo.machine_by_name.get(&machine) {
+                    if self.sim.machine_state[mid] != MachineState::Running || self.args.machines[mid].is_none() {
+                        CtrlRsp::err(format!("machine '{machine}' is {}", self.sim.machine_state[mid].as_str()))
+                    } else {
+                        CtrlRsp::json(&json!({
+                            "ok": true,
+                            "run_id": self.args.run_id,
+                            "machine_epoch": self.sim.machine_epoch[mid],
+                            "cgroup_dir": self.staging_cgroup().map(|p| p.display().to_string()),
+                        }))
+                    }
                 } else {
                     CtrlRsp::err(format!("unknown machine '{machine}'"))
                 }
             }
-            CtrlReq::ExecAttach { machine, run_id, pid } => self.attach(&machine, &run_id, pid),
-            CtrlReq::FaultDown { a, b, index } => match self.sim.fault_down(&a, &b, index, at) {
-                Ok(res) => {
-                    let link = &self.sim.topo.links[res.link_id];
-                    CtrlRsp::json(&json!({
-                        "ok": true,
-                        "id": res.id,
-                        "kind": "down",
-                        "link_id": res.link_id,
-                        "a": self.sim.topo.nodes[link.a_node].name,
-                        "b": self.sim.topo.nodes[link.b_node].name,
-                        "index": link.parallel_idx,
-                        "ports": [
-                            self.sim.ports[link.port_ab].name,
-                            self.sim.ports[link.port_ba].name,
-                        ],
-                        "changed": res.changed,
-                        "route_epoch": res.route_epoch,
-                        "reconverge_in_ns": res.reconverge_in_ns,
-                    }))
+            CtrlReq::ExecAttach { machine, run_id, machine_epoch, pid } => {
+                self.attach(&machine, &run_id, machine_epoch, pid)
+            }
+            CtrlReq::FaultDown { a, b, index, duration_ns } => {
+                self.fault_apply_rsp(FaultSpec::Down { a, b, index }, duration_ns, at)
+            }
+            CtrlReq::FaultApply { spec, duration_ns } => self.fault_apply_rsp(spec, duration_ns, at),
+            CtrlReq::FaultResume { machine } => {
+                let res = {
+                    let mut ops = LinuxLifecycleOps {
+                        epfd: &self.epfd,
+                        machines: &mut self.args.machines,
+                        cgroup_dir: &self.args.cgroup_dir,
+                        machine_names: &self.machine_names,
+                        sig_fd: self.args.sig_fd,
+                    };
+                    self.sim.resume_with_ops(&machine, &mut ops)
+                };
+                match res {
+                    Ok(changed) => {
+                        let mid = self.sim.topo.machine_by_name[&machine];
+                        CtrlRsp::json(&json!({
+                            "ok": true,
+                            "machine": machine,
+                            "state": self.sim.machine_state[mid].as_str(),
+                            "machine_epoch": self.sim.machine_epoch[mid],
+                            "changed": changed,
+                        }))
+                    }
+                    Err(e) => CtrlRsp::err(e),
                 }
-                Err(e) => CtrlRsp::err(e),
-            },
+            }
+            CtrlReq::FaultRestart { machine } => {
+                let res = {
+                    let mut ops = LinuxLifecycleOps {
+                        epfd: &self.epfd,
+                        machines: &mut self.args.machines,
+                        cgroup_dir: &self.args.cgroup_dir,
+                        machine_names: &self.machine_names,
+                        sig_fd: self.args.sig_fd,
+                    };
+                    self.sim.restart_with_ops(&machine, &mut ops)
+                };
+                match res {
+                    Ok(changed) => {
+                        let mid = self.sim.topo.machine_by_name[&machine];
+                        CtrlRsp::json(&json!({
+                            "ok": true,
+                            "machine": machine,
+                            "state": self.sim.machine_state[mid].as_str(),
+                            "machine_epoch": self.sim.machine_epoch[mid],
+                            "changed": changed,
+                        }))
+                    }
+                    Err(e) => CtrlRsp::err(e),
+                }
+            }
             CtrlReq::FaultLs => {
                 let faults: Vec<serde_json::Value> = self
                     .sim
                     .active_faults
                     .iter()
                     .map(|f| {
-                        let link = &self.sim.topo.links[f.link_id];
-                        json!({
-                            "id": f.id,
-                            "kind": f.kind.as_str(),
-                            "link_id": f.link_id,
-                            "a": self.sim.topo.nodes[link.a_node].name,
-                            "b": self.sim.topo.nodes[link.b_node].name,
-                            "index": link.parallel_idx,
-                            "ports": [
-                                self.sim.ports[link.port_ab].name,
-                                self.sim.ports[link.port_ba].name,
-                            ],
-                            "age_ns": at.0.saturating_sub(f.created_at.0),
-                        })
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("id".into(), json!(f.id));
+                        obj.insert("kind".into(), json!(f.kind.as_str()));
+                        obj.insert("age_ns".into(), json!(at.0.saturating_sub(f.created_at.0)));
+                        obj.insert(
+                            "remaining_ns".into(),
+                            json!(f.expires_at.map(|e| e.0.saturating_sub(at.0))),
+                        );
+                        match &f.kind {
+                            ActiveFaultKind::Down { link_id }
+                            | ActiveFaultKind::Flap { link_id, .. } => {
+                                let link = &self.sim.topo.links[*link_id];
+                                obj.insert("link_id".into(), json!(link_id));
+                                obj.insert("a".into(), json!(self.sim.topo.nodes[link.a_node].name));
+                                obj.insert("b".into(), json!(self.sim.topo.nodes[link.b_node].name));
+                                obj.insert("index".into(), json!(link.parallel_idx));
+                                obj.insert(
+                                    "ports".into(),
+                                    json!([
+                                        self.sim.ports[link.port_ab].name,
+                                        self.sim.ports[link.port_ba].name,
+                                    ]),
+                                );
+                            }
+                            ActiveFaultKind::Isolate { mid, link_id } => {
+                                let link = &self.sim.topo.links[*link_id];
+                                obj.insert("machine".into(), json!(self.sim.topo.machines[*mid].name));
+                                obj.insert("link_id".into(), json!(link_id));
+                                obj.insert(
+                                    "ports".into(),
+                                    json!([
+                                        self.sim.ports[link.port_ab].name,
+                                        self.sim.ports[link.port_ba].name,
+                                    ]),
+                                );
+                            }
+                            ActiveFaultKind::Delay { link_id, ports, .. }
+                            | ActiveFaultKind::Jitter { link_id, ports, .. }
+                            | ActiveFaultKind::Throttle { link_id, ports, .. }
+                            | ActiveFaultKind::Mtu { link_id, ports, .. }
+                            | ActiveFaultKind::Blackhole { link_id, ports }
+                            | ActiveFaultKind::Loss { link_id, ports, .. }
+                            | ActiveFaultKind::Corrupt { link_id, ports, .. }
+                            | ActiveFaultKind::Duplicate { link_id, ports, .. }
+                            | ActiveFaultKind::Reorder { link_id, ports, .. } => {
+                                let link = &self.sim.topo.links[*link_id];
+                                obj.insert("link_id".into(), json!(link_id));
+                                obj.insert("a".into(), json!(self.sim.topo.nodes[link.a_node].name));
+                                obj.insert("b".into(), json!(self.sim.topo.nodes[link.b_node].name));
+                                obj.insert("index".into(), json!(link.parallel_idx));
+                                let pnames: Vec<&str> = ports.iter().map(|&p| self.sim.ports[p].name.as_str()).collect();
+                                obj.insert("ports".into(), json!(pnames));
+                            }
+                            ActiveFaultKind::Partition { group_names, .. } => {
+                                obj.insert("groups".into(), json!(group_names));
+                            }
+                            ActiveFaultKind::Pause { mid } | ActiveFaultKind::Crash { mid } => {
+                                obj.insert("machine".into(), json!(self.sim.topo.machines[*mid].name));
+                            }
+                        }
+                        serde_json::Value::Object(obj)
                     })
                     .collect();
                 CtrlRsp::json(&json!({ "ok": true, "faults": faults }))
             }
-            CtrlReq::FaultClear { id } => match self.sim.fault_clear(id, at) {
-                Ok(res) => CtrlRsp::json(&json!({
+            CtrlReq::FaultClear { id } => {
+                let res = {
+                    let mut ops = LinuxLifecycleOps {
+                        epfd: &self.epfd,
+                        machines: &mut self.args.machines,
+                        cgroup_dir: &self.args.cgroup_dir,
+                        machine_names: &self.machine_names,
+                        sig_fd: self.args.sig_fd,
+                    };
+                    self.sim.fault_clear_with_ops(id, at, &mut ops)
+                };
+                match res {
+                    Ok(r) if r.failed.is_empty() => CtrlRsp::json(&json!({
+                        "ok": true,
+                        "cleared": r.cleared,
+                        "changed": r.changed,
+                        "route_epoch": r.route_epoch,
+                        "reconverge_in_ns": r.reconverge_in_ns,
+                    })),
+                    Ok(r) => {
+                        let msg = r.failed.iter().map(|(fid, e)| format!("fault {fid}: {e}")).collect::<Vec<_>>().join("; ");
+                        CtrlRsp::json(&json!({
+                            "ok": false,
+                            "error": msg,
+                            "cleared": r.cleared,
+                            "failed": r.failed,
+                            "changed": r.changed,
+                            "route_epoch": r.route_epoch,
+                            "reconverge_in_ns": r.reconverge_in_ns,
+                        }))
+                    }
+                    Err(e) => CtrlRsp::err(e),
+                }
+            }
+            CtrlReq::ScenarioRun { events } => {
+                let res = {
+                    let ops = LinuxLifecycleOps {
+                        epfd: &self.epfd,
+                        machines: &mut self.args.machines,
+                        cgroup_dir: &self.args.cgroup_dir,
+                        machine_names: &self.machine_names,
+                        sig_fd: self.args.sig_fd,
+                    };
+                    self.sim.scenario_run_with_ops(events, at, &ops)
+                };
+                match res {
+                    Ok((scenario_id, scheduled, last_at_ns)) => CtrlRsp::json(&json!({
+                        "ok": true,
+                        "scenario_id": scenario_id,
+                        "scheduled": scheduled,
+                        "last_at_ns": last_at_ns,
+                    })),
+                    Err(e) => CtrlRsp::err(e),
+                }
+            }
+            CtrlReq::ScenarioClear => {
+                let cancelled = self.sim.scenario_clear();
+                CtrlRsp::json(&json!({
                     "ok": true,
-                    "cleared": res.cleared,
-                    "changed": res.changed,
-                    "route_epoch": res.route_epoch,
-                    "reconverge_in_ns": res.reconverge_in_ns,
-                })),
-                Err(e) => CtrlRsp::err(e),
-            },
+                    "cancelled": cancelled,
+                }))
+            }
         };
-        let _ = self.rsp_tx.send(rsp);
+        let _ = rsp_tx.send(rsp);
     }
 
-    fn machine_cgroup(&self, machine: &str) -> Option<PathBuf> {
-        self.args.cgroup_dir.as_ref().map(|d| d.join(machine))
+    fn staging_cgroup(&self) -> Option<PathBuf> {
+        self.args.cgroup_dir.as_ref().map(|d| d.join(".staging"))
     }
 
-    fn attach(&mut self, machine: &str, run_id: &str, pid: i32) -> CtrlRsp {
+    fn gen_cgroup(&self, machine: &str, epoch: u64) -> Option<PathBuf> {
+        self.args.cgroup_dir.as_ref().map(|d| d.join(machine).join(format!("gen-{epoch}")))
+    }
+
+    fn attach(&mut self, machine: &str, run_id: &str, machine_epoch: u64, pid: i32) -> CtrlRsp {
         if !self.accepting_exec {
             return CtrlRsp::err("shutdown in progress");
         }
@@ -437,23 +720,35 @@ impl Engine {
         let Some(&mid) = self.sim.topo.machine_by_name.get(machine) else {
             return CtrlRsp::err(format!("unknown machine '{machine}'"));
         };
-        if let Some(dir) = self.machine_cgroup(machine) {
-            let want = dir.display().to_string();
-            match std::fs::read_to_string(format!("/proc/{pid}/cgroup")) {
-                Ok(s) => {
-                    let ok = s
-                        .lines()
-                        .filter_map(|l| l.strip_prefix("0::"))
-                        .any(|p| format!("/sys/fs/cgroup/{}", p.trim_start_matches('/')) == want);
-                    if !ok {
-                        return CtrlRsp::err(format!("pid {pid} is not in {want}"));
-                    }
+        if self.sim.machine_state[mid] != MachineState::Running {
+            return CtrlRsp::err(format!(
+                "machine '{machine}' is {}",
+                self.sim.machine_state[mid].as_str()
+            ));
+        }
+        if machine_epoch != self.sim.machine_epoch[mid] {
+            return CtrlRsp::err(format!(
+                "stale machine_epoch {machine_epoch} for '{machine}' (current {})",
+                self.sim.machine_epoch[mid]
+            ));
+        }
+        let Some(ref m) = self.args.machines[mid] else {
+            return CtrlRsp::err(format!("machine '{machine}' has no active namespaces"));
+        };
+        if let (Some(staging), Some(gen_dir)) = (self.staging_cgroup(), self.gen_cgroup(machine, machine_epoch)) {
+            match pid_in_cgroup(pid, &staging) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return CtrlRsp::err(format!("pid {pid} is not in {}", staging.display()));
                 }
-                Err(e) => return CtrlRsp::err(format!("/proc/{pid}/cgroup: {e}")),
+                Err(e) => return CtrlRsp::err(e),
+            }
+            if let Err(e) = cgroup_move_pid(&gen_dir, pid) {
+                return CtrlRsp::err(e);
             }
         }
         let mut fds: Vec<OwnedFd> = Vec::with_capacity(3);
-        for fd in [self.args.user, self.args.net[mid], self.args.uts[mid]] {
+        for fd in [self.args.user, m.net.as_raw_fd(), m.uts.as_raw_fd()] {
             let n = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
             if n < 0 {
                 return CtrlRsp::err(format!("dup fd: {}", io_err(&std::io::Error::last_os_error())));
@@ -488,52 +783,65 @@ impl Engine {
                     NodeKind::Machine(mid) => self.sim.topo.machines[mid].mtu,
                     NodeKind::Switch(_) => cfg.mtu,
                 };
-                (
-                    p.name.clone(),
-                    json!({
-                        "port_id": p.port_id,
-                        "rx_pkts": p.stats.rx_pkts,
-                        "rx_bytes": p.stats.rx_bytes,
-                        "tx_pkts": p.stats.tx_pkts,
-                        "tx_bytes": p.stats.tx_bytes,
-                        "delivered_pkts": p.stats.delivered_pkts,
-                        "delivered_bytes": p.stats.delivered_bytes,
-                        "drop_non_ipv4": p.stats.drop_non_ipv4,
-                        "drop_malformed": p.stats.drop_malformed,
-                        "drop_no_route": p.stats.drop_no_route,
-                        "drop_host": p.stats.drop_host,
-                        "drop_short_write": p.stats.drop_short_write,
-                        "drop_overload": p.stats.drop_overload,
-                        "mtu": src_mtu,
-                        "link_mtu": cfg.mtu,
-                        "bw_bps": cfg.bw_bps,
-                        "delay_ns": cfg.delay_ns,
-                        "fwd_delay_ns": cfg.fwd_delay_ns,
-                        "cost": p.cost,
-                        "framing": cfg.framing.as_str(),
-                        "buffer_bytes": cfg.buffer_bytes,
-                        "ecn_k_bytes": cfg.ecn_k_bytes,
-                        "backlog_bytes": p.backlog_bytes_at(at),
-                        "serialized_pkts": p.stats.serialized_pkts,
-                        "serialized_wire_bytes": p.stats.serialized_wire_bytes,
-                        "drop_queue": p.stats.drop_queue,
-                        "drop_loss": p.stats.drop_loss,
-                        "drop_mtu": p.stats.drop_mtu,
-                        "drop_frag": p.stats.drop_frag,
-                        "drop_down": p.stats.drop_down,
-                        "ecn_marked": p.stats.ecn_marked,
-                        "icmp_generated": p.stats.icmp_generated,
-                        "icmp_delivered": p.stats.icmp_delivered,
-                        "icmp_drop_host": p.stats.icmp_drop_host,
-                        "icmp_drop_short_write": p.stats.icmp_drop_short_write,
-                        "icmp_drop_overload": p.stats.icmp_drop_overload,
-                        "jitter_clamped": p.stats.jitter_clamped,
-                        "down": p.is_down(),
-                        "epoch": p.epoch(),
-                        "src": self.sim.topo.nodes[p.src_node].name,
-                        "dst": self.sim.topo.nodes[p.dst_node].name,
-                    }),
-                )
+                let mut obj = match json!({
+                    "port_id": p.port_id,
+                    "rx_pkts": p.stats.rx_pkts,
+                    "rx_bytes": p.stats.rx_bytes,
+                    "tx_pkts": p.stats.tx_pkts,
+                    "tx_bytes": p.stats.tx_bytes,
+                    "delivered_pkts": p.stats.delivered_pkts,
+                    "delivered_bytes": p.stats.delivered_bytes,
+                    "drop_non_ipv4": p.stats.drop_non_ipv4,
+                    "drop_malformed": p.stats.drop_malformed,
+                    "drop_no_route": p.stats.drop_no_route,
+                    "drop_host": p.stats.drop_host,
+                    "drop_short_write": p.stats.drop_short_write,
+                    "drop_overload": p.stats.drop_overload,
+                    "mtu": src_mtu,
+                    "link_mtu": cfg.mtu,
+                    "blackhole": cfg.blackhole,
+                    "bw_bps": cfg.bw_bps,
+                    "delay_ns": cfg.delay_ns,
+                    "fwd_delay_ns": cfg.fwd_delay_ns,
+                    "corrupt_p": cfg.corrupt_p,
+                    "duplicate_p": cfg.duplicate_p,
+                    "reorder_p": cfg.reorder_p,
+                    "reorder_delay_ns": cfg.reorder_delay_ns,
+                    "cost": p.cost,
+                    "framing": cfg.framing.as_str(),
+                }) {
+                    serde_json::Value::Object(m) => m,
+                    _ => unreachable!(),
+                };
+                if let serde_json::Value::Object(rest) = json!({
+                    "buffer_bytes": cfg.buffer_bytes,
+                    "ecn_k_bytes": cfg.ecn_k_bytes,
+                    "backlog_bytes": p.backlog_bytes_at(at),
+                    "serialized_pkts": p.stats.serialized_pkts,
+                    "serialized_wire_bytes": p.stats.serialized_wire_bytes,
+                    "drop_queue": p.stats.drop_queue,
+                    "drop_loss": p.stats.drop_loss,
+                    "drop_mtu": p.stats.drop_mtu,
+                    "drop_frag": p.stats.drop_frag,
+                    "drop_down": p.stats.drop_down,
+                    "ecn_marked": p.stats.ecn_marked,
+                    "corrupted": p.stats.corrupted,
+                    "duplicated": p.stats.duplicated,
+                    "reordered": p.stats.reordered,
+                    "icmp_generated": p.stats.icmp_generated,
+                    "icmp_delivered": p.stats.icmp_delivered,
+                    "icmp_drop_host": p.stats.icmp_drop_host,
+                    "icmp_drop_short_write": p.stats.icmp_drop_short_write,
+                    "icmp_drop_overload": p.stats.icmp_drop_overload,
+                    "jitter_clamped": p.stats.jitter_clamped,
+                    "down": p.is_down(),
+                    "epoch": p.epoch(),
+                    "src": self.sim.topo.nodes[p.src_node].name,
+                    "dst": self.sim.topo.nodes[p.dst_node].name,
+                }) {
+                    obj.extend(rest);
+                }
+                (p.name.clone(), serde_json::Value::Object(obj))
             })
             .collect();
 
@@ -549,6 +857,8 @@ impl Engine {
                 (
                     m.name.clone(),
                     json!({
+                        "state": self.sim.machine_state[mid].as_str(),
+                        "machine_epoch": self.sim.machine_epoch[mid],
                         "ips": ips,
                         "mtu": m.mtu,
                         "rx_pkts": st.rx_pkts,
@@ -561,6 +871,8 @@ impl Engine {
                         "drop_host": st.drop_host,
                         "drop_short_write": st.drop_short_write,
                         "drop_overload": st.drop_overload,
+                        "drop_partition": st.drop_partition,
+                        "drop_crashed": st.drop_crashed,
                         "icmp_delivered": st.icmp_delivered,
                         "icmp_drop_host": st.icmp_drop_host,
                         "icmp_drop_short_write": st.icmp_drop_short_write,
@@ -588,6 +900,7 @@ impl Engine {
                         "drop_bad_checksum": st.drop_bad_checksum,
                         "drop_ttl": st.drop_ttl,
                         "drop_no_route": st.drop_no_route,
+                        "drop_partition": st.drop_partition,
                         "icmp_echo_reply": st.icmp_echo_reply,
                         "icmp_port_unreachable": st.icmp_port_unreachable,
                         "icmp_proto_unreachable": st.icmp_proto_unreachable,
@@ -608,6 +921,15 @@ impl Engine {
             "max_heap_len": self.sim.max_heap_len,
             "inflight_bytes": self.sim.inflight_bytes,
             "inflight_pkts": self.sim.inflight_pkts,
+            "faults": {
+                "active": self.sim.active_faults.len(),
+                "expiry_errors": self.sim.fault_expiry_errors,
+            },
+            "scenarios": {
+                "pending": self.sim.scenario_pending,
+                "executed": self.sim.scenario_executed,
+                "step_errors": self.sim.scenario_step_errors,
+            },
             "routing": {
                 "route_epoch": self.sim.route_epoch,
                 "route_version": self.sim.route_version,
@@ -640,13 +962,14 @@ impl Engine {
         let spin_ns = self.sim.topo.spin_ns;
         if spin_ns > 0 && t.0.saturating_sub(now.0) <= spin_ns {
             self.disarm();
+            let epfd = self.epfd.as_ref().map_or(-1, |f| f.as_raw_fd());
             let mut one = [libc::epoll_event { events: 0, u64: 0 }; 1];
             loop {
                 let cur = mono_now().0;
                 if cur >= t.0 {
                     break;
                 }
-                if unsafe { libc::epoll_wait(self.epfd, one.as_mut_ptr(), 1, 0) } > 0 {
+                if unsafe { libc::epoll_wait(epfd, one.as_mut_ptr(), 1, 0) } > 0 {
                     break;
                 }
                 let chunk_end = t.0.min(cur.saturating_add(5_000));
@@ -661,6 +984,7 @@ impl Engine {
     }
 
     fn arm(&mut self, at_ns: u64) {
+        let Some(ref tfd) = self.timerfd else { return };
         let its = libc::itimerspec {
             it_value: libc::timespec {
                 tv_sec: (at_ns / 1_000_000_000) as _,
@@ -668,32 +992,35 @@ impl Engine {
             },
             it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
         };
-        unsafe { libc::timerfd_settime(self.timerfd, libc::TFD_TIMER_ABSTIME, &its, std::ptr::null_mut()) };
+        unsafe { libc::timerfd_settime(tfd.as_raw_fd(), libc::TFD_TIMER_ABSTIME, &its, std::ptr::null_mut()) };
     }
 
     fn disarm(&mut self) {
+        let Some(ref tfd) = self.timerfd else { return };
         let z = libc::itimerspec {
             it_value: libc::timespec { tv_sec: 0, tv_nsec: 0 },
             it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
         };
-        unsafe { libc::timerfd_settime(self.timerfd, 0, &z, std::ptr::null_mut()) };
+        unsafe { libc::timerfd_settime(tfd.as_raw_fd(), 0, &z, std::ptr::null_mut()) };
     }
 }
 
-fn epoll_create() -> i32 {
+fn epoll_create() -> Res<OwnedFd> {
     let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
     if fd < 0 {
-        panic!("epoll_create1: {}", io_err(&std::io::Error::last_os_error()));
+        Err(format!("epoll_create1: {}", io_err(&std::io::Error::last_os_error())))
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
-    fd
 }
 
-fn timerfd_create() -> i32 {
+fn timerfd_create() -> Res<OwnedFd> {
     let fd = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC) };
     if fd < 0 {
-        panic!("timerfd_create: {}", io_err(&std::io::Error::last_os_error()));
+        Err(format!("timerfd_create: {}", io_err(&std::io::Error::last_os_error())))
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
-    fd
 }
 
 fn add(epfd: i32, fd: i32, token: u64) -> Res<()> {
@@ -711,8 +1038,8 @@ mod tests {
     use super::*;
     use crate::sim::HeapItem;
 
-    fn item(at: u64, seq: u64) -> HeapItem<CtrlReq> {
-        HeapItem { at: MonoTime(at), seq, ev: SimEvent::Control(CtrlReq::Stats { reset: false }) }
+    fn item(at: u64, seq: u64) -> HeapItem<()> {
+        HeapItem { at: MonoTime(at), seq, ev: SimEvent::Control(()) }
     }
 
     #[test]
