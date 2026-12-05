@@ -104,8 +104,34 @@ enum Cmd {
         #[arg(long)]
         reset: bool,
     },
+    /// Manage live faults.
+    Fault {
+        #[arg(long, global = true, value_name = "name")]
+        sim: Option<String>,
+        #[command(subcommand)]
+        action: FaultCmd,
+    },
     /// List running simulations.
     Ls,
+}
+
+#[derive(Subcommand)]
+enum FaultCmd {
+    /// Take a link down (both directions drop; routes reconverge after `reconverge`).
+    Down {
+        a: String,
+        b: String,
+        /// Parallel link index (required when multiple links connect a and b).
+        #[arg(long, value_name = "n")]
+        index: Option<usize>,
+    },
+    /// List active faults.
+    Ls,
+    /// Clear one fault by ID, or all active faults if omitted.
+    Clear {
+        /// Fault ID to clear (omit to clear all).
+        id: Option<u64>,
+    },
 }
 
 fn main() {
@@ -322,6 +348,23 @@ fn run(cmd: Cmd) -> Res<()> {
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = (sim, reset);
+                Err("netsim runtime is only supported on Linux".into())
+            }
+        }
+        Cmd::Fault { sim, action } => {
+            #[cfg(target_os = "linux")]
+            {
+                match action {
+                    FaultCmd::Down { a, b, index } => {
+                        control::fault_down_client(sim.as_deref(), &a, &b, index)
+                    }
+                    FaultCmd::Ls => control::fault_ls_client(sim.as_deref()),
+                    FaultCmd::Clear { id } => control::fault_clear_client(sim.as_deref(), id),
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (sim, action);
                 Err("netsim runtime is only supported on Linux".into())
             }
         }

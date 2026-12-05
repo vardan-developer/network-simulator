@@ -363,6 +363,62 @@ impl Engine {
                 }
             }
             CtrlReq::ExecAttach { machine, run_id, pid } => self.attach(&machine, &run_id, pid),
+            CtrlReq::FaultDown { a, b, index } => match self.sim.fault_down(&a, &b, index, at) {
+                Ok(res) => {
+                    let link = &self.sim.topo.links[res.link_id];
+                    CtrlRsp::json(&json!({
+                        "ok": true,
+                        "id": res.id,
+                        "kind": "down",
+                        "link_id": res.link_id,
+                        "a": self.sim.topo.nodes[link.a_node].name,
+                        "b": self.sim.topo.nodes[link.b_node].name,
+                        "index": link.parallel_idx,
+                        "ports": [
+                            self.sim.ports[link.port_ab].name,
+                            self.sim.ports[link.port_ba].name,
+                        ],
+                        "changed": res.changed,
+                        "route_epoch": res.route_epoch,
+                        "reconverge_in_ns": res.reconverge_in_ns,
+                    }))
+                }
+                Err(e) => CtrlRsp::err(e),
+            },
+            CtrlReq::FaultLs => {
+                let faults: Vec<serde_json::Value> = self
+                    .sim
+                    .active_faults
+                    .iter()
+                    .map(|f| {
+                        let link = &self.sim.topo.links[f.link_id];
+                        json!({
+                            "id": f.id,
+                            "kind": f.kind.as_str(),
+                            "link_id": f.link_id,
+                            "a": self.sim.topo.nodes[link.a_node].name,
+                            "b": self.sim.topo.nodes[link.b_node].name,
+                            "index": link.parallel_idx,
+                            "ports": [
+                                self.sim.ports[link.port_ab].name,
+                                self.sim.ports[link.port_ba].name,
+                            ],
+                            "age_ns": at.0.saturating_sub(f.created_at.0),
+                        })
+                    })
+                    .collect();
+                CtrlRsp::json(&json!({ "ok": true, "faults": faults }))
+            }
+            CtrlReq::FaultClear { id } => match self.sim.fault_clear(id, at) {
+                Ok(res) => CtrlRsp::json(&json!({
+                    "ok": true,
+                    "cleared": res.cleared,
+                    "changed": res.changed,
+                    "route_epoch": res.route_epoch,
+                    "reconverge_in_ns": res.reconverge_in_ns,
+                })),
+                Err(e) => CtrlRsp::err(e),
+            },
         };
         let _ = self.rsp_tx.send(rsp);
     }
@@ -472,6 +528,8 @@ impl Engine {
                         "icmp_drop_short_write": p.stats.icmp_drop_short_write,
                         "icmp_drop_overload": p.stats.icmp_drop_overload,
                         "jitter_clamped": p.stats.jitter_clamped,
+                        "down": p.is_down(),
+                        "epoch": p.epoch(),
                         "src": self.sim.topo.nodes[p.src_node].name,
                         "dst": self.sim.topo.nodes[p.dst_node].name,
                     }),
@@ -550,6 +608,14 @@ impl Engine {
             "max_heap_len": self.sim.max_heap_len,
             "inflight_bytes": self.sim.inflight_bytes,
             "inflight_pkts": self.sim.inflight_pkts,
+            "routing": {
+                "route_epoch": self.sim.route_epoch,
+                "route_version": self.sim.route_version,
+                "reconverge_ns": self.sim.topo.reconverge_ns,
+                "reconverge_pending": self.sim.reconverge_pending(),
+                "reconverge_applied": self.sim.reconverge_applied,
+                "reconverge_superseded": self.sim.reconverge_superseded,
+            },
             "lateness": {
                 "samples": self.late.samples,
                 "p50_ns": self.late.pct(50),

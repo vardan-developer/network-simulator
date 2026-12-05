@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::ns::reexec;
@@ -17,6 +18,32 @@ pub(crate) enum CtrlReq {
     Stats { reset: bool },
     ExecBegin { machine: String },
     ExecAttach { machine: String, run_id: String, pid: i32 },
+    FaultDown { a: String, b: String, index: Option<usize> },
+    FaultLs,
+    FaultClear { id: Option<u64> },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case", deny_unknown_fields)]
+enum RawCtrlReq {
+    Info,
+    Stats {
+        #[serde(default)]
+        reset: bool,
+    },
+    ExecBegin { machine: String },
+    ExecAttach { machine: String, run_id: String },
+    FaultDown {
+        a: String,
+        b: String,
+        #[serde(default)]
+        index: Option<usize>,
+    },
+    FaultLs,
+    FaultClear {
+        #[serde(default)]
+        id: Option<u64>,
+    },
 }
 
 pub(crate) struct CtrlRsp {
@@ -41,6 +68,7 @@ impl CtrlRsp {
 const DEADLINE: Duration = Duration::from_secs(2);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 const MAX_LINE: usize = 4096;
+const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
 
 #[repr(C, align(8))]
 struct CmsgBuf([u8; 64]);
@@ -100,63 +128,51 @@ fn handle_client(
     let mut pending_machine: Option<String> = None;
     loop {
         let Some(line) = read_line(fd, shutdown_efd, deadline) else { return };
-        let v: Value = match serde_json::from_slice(&line) {
+        let raw: RawCtrlReq = match serde_json::from_slice(&line) {
             Ok(v) => v,
             Err(e) => {
                 bad(fd, shutdown_efd, deadline, &format!("bad request: {e}"));
                 return;
             }
         };
-        let req = match v.get("cmd").and_then(|c| c.as_str()).unwrap_or("") {
-            "info" => CtrlReq::Info,
-            "stats" => CtrlReq::Stats {
-                reset: v.get("reset").and_then(|r| r.as_bool()).unwrap_or(false),
-            },
-            "exec_begin" => {
-                let Some(m) = v.get("machine").and_then(|m| m.as_str()) else {
-                    bad(fd, shutdown_efd, deadline, "exec_begin needs machine");
-                    return;
-                };
-                CtrlReq::ExecBegin { machine: m.to_string() }
-            }
-            "exec_attach" => {
+        let req = match raw {
+            RawCtrlReq::Info => CtrlReq::Info,
+            RawCtrlReq::Stats { reset } => CtrlReq::Stats { reset },
+            RawCtrlReq::ExecBegin { machine } => CtrlReq::ExecBegin { machine },
+            RawCtrlReq::ExecAttach { machine, run_id } => {
                 let Some(expected) = pending_machine.take() else {
                     bad(fd, shutdown_efd, deadline, "exec_attach requires prior exec_begin");
                     return;
                 };
-                let (Some(m), Some(run_id)) = (
-                    v.get("machine").and_then(|m| m.as_str()),
-                    v.get("run_id").and_then(|r| r.as_str()),
-                ) else {
-                    bad(fd, shutdown_efd, deadline, "exec_attach needs machine and run_id");
-                    return;
-                };
-                if m != expected {
+                if machine != expected {
                     bad(fd, shutdown_efd, deadline, "exec_attach machine does not match exec_begin");
                     return;
                 }
                 match peer_pid(fd) {
-                    Some(pid) => CtrlReq::ExecAttach {
-                        machine: m.to_string(),
-                        run_id: run_id.to_string(),
-                        pid,
-                    },
+                    Some(pid) => CtrlReq::ExecAttach { machine, run_id, pid },
                     None => {
                         bad(fd, shutdown_efd, deadline, "SO_PEERCRED failed");
                         return;
                     }
                 }
             }
-            _ => {
-                bad(fd, shutdown_efd, deadline, "unknown cmd");
-                return;
-            }
+            RawCtrlReq::FaultDown { a, b, index } => CtrlReq::FaultDown { a, b, index },
+            RawCtrlReq::FaultLs => CtrlReq::FaultLs,
+            RawCtrlReq::FaultClear { id } => CtrlReq::FaultClear { id },
         };
         let begin_machine = match &req {
             CtrlReq::ExecBegin { machine } => Some(machine.clone()),
             _ => None,
         };
-        let last = matches!(req, CtrlReq::ExecAttach { .. } | CtrlReq::Stats { .. } | CtrlReq::Info);
+        let last = matches!(
+            req,
+            CtrlReq::ExecAttach { .. }
+                | CtrlReq::Stats { .. }
+                | CtrlReq::Info
+                | CtrlReq::FaultDown { .. }
+                | CtrlReq::FaultLs
+                | CtrlReq::FaultClear { .. }
+        );
         if req_tx.send(req).is_err() {
             bad(fd, shutdown_efd, deadline, "sim is shutting down");
             return;
@@ -596,7 +612,7 @@ fn read_frame(fd: i32) -> Res<(Value, Vec<OwnedFd>)> {
     let mut fds: Vec<OwnedFd> = Vec::new();
     let mut buf = Vec::new();
     loop {
-        let mut tmp = [0u8; 1024];
+        let mut tmp = [0u8; 8192];
         let mut cbuf = CmsgBuf([0u8; 64]);
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         let mut iov = libc::iovec {
@@ -648,7 +664,7 @@ fn read_frame(fd: i32) -> Res<(Value, Vec<OwnedFd>)> {
         if buf.contains(&b'\n') {
             break;
         }
-        if buf.len() > MAX_LINE * 16 {
+        if buf.len() > MAX_REPLY_BYTES {
             return Err("reply too large".into());
         }
     }
@@ -660,15 +676,43 @@ fn read_frame(fd: i32) -> Res<(Value, Vec<OwnedFd>)> {
     Ok((v, fds))
 }
 
-pub(crate) fn stats_client(sim: Option<&str>, reset: bool) -> Res<()> {
+fn run_simple_cmd(sim: Option<&str>, req: &Value) -> Res<Value> {
     let sim = resolve_sim(sim)?;
     let sock = connect(&sim)?;
-    send_cmd(sock.as_raw_fd(), &json!({ "cmd": "stats", "reset": reset }))?;
+    send_cmd(sock.as_raw_fd(), req)?;
     let (v, fds) = read_frame(sock.as_raw_fd())?;
     if !fds.is_empty() {
-        return Err(format!("unexpected {} fds in stats reply", fds.len()));
+        return Err(format!("unexpected {} fds in reply", fds.len()));
     }
+    Ok(v)
+}
+
+pub(crate) fn stats_client(sim: Option<&str>, reset: bool) -> Res<()> {
+    let v = run_simple_cmd(sim, &json!({ "cmd": "stats", "reset": reset }))?;
     println!("{}", serde_json::to_string_pretty(v.get("stats").unwrap_or(&v)).unwrap());
+    Ok(())
+}
+
+pub(crate) fn fault_down_client(
+    sim: Option<&str>,
+    a: &str,
+    b: &str,
+    index: Option<usize>,
+) -> Res<()> {
+    let v = run_simple_cmd(sim, &json!({ "cmd": "fault_down", "a": a, "b": b, "index": index }))?;
+    println!("{}", serde_json::to_string(&v).unwrap());
+    Ok(())
+}
+
+pub(crate) fn fault_ls_client(sim: Option<&str>) -> Res<()> {
+    let v = run_simple_cmd(sim, &json!({ "cmd": "fault_ls" }))?;
+    println!("{}", serde_json::to_string(&v).unwrap());
+    Ok(())
+}
+
+pub(crate) fn fault_clear_client(sim: Option<&str>, id: Option<u64>) -> Res<()> {
+    let v = run_simple_cmd(sim, &json!({ "cmd": "fault_clear", "id": id }))?;
+    println!("{}", serde_json::to_string(&v).unwrap());
     Ok(())
 }
 
@@ -779,5 +823,42 @@ fn mount_path(source: Option<&str>, target: &str, flags: libc::c_ulong) -> Res<(
             source.unwrap_or("none"),
             io_err(&Error::last_os_error())
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_frame_handles_over_64kib_reply() {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }, 0);
+        let rfd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wfd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let payload = "x".repeat(128 * 1024);
+        let line = format!("{{\"ok\":true,\"data\":\"{payload}\"}}\n");
+        let writer = std::thread::spawn(move || {
+            write_all(wfd.as_raw_fd(), line.as_bytes()).unwrap();
+        });
+        let (v, rec_fds) = read_frame(rfd.as_raw_fd()).unwrap();
+        writer.join().unwrap();
+        assert!(rec_fds.is_empty());
+        assert_eq!(v["data"].as_str().unwrap().len(), 128 * 1024);
+    }
+
+    #[test]
+    fn raw_ctrl_req_rejects_unknown_fields() {
+        assert!(serde_json::from_slice::<RawCtrlReq>(br#"{"cmd":"fault_clear","idd":7}"#).is_err());
+        assert!(
+            serde_json::from_slice::<RawCtrlReq>(
+                br#"{"cmd":"fault_down","a":"x","b":"y","index":"bad"}"#
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            serde_json::from_slice::<RawCtrlReq>(br#"{"cmd":"fault_clear","id":7}"#).unwrap(),
+            RawCtrlReq::FaultClear { id: Some(7) }
+        ));
     }
 }

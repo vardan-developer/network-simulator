@@ -12,12 +12,29 @@ pub enum PktErr {
 pub struct Ipv4Meta {
     pub ihl: usize,
     pub total_len: usize,
+    pub ip_id: u16,
     pub df: bool,
     pub mf: bool,
     pub frag_offset: u16,
     pub proto: u8,
     pub src: [u8; 4],
     pub dst: [u8; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowKind {
+    Ports(u16, u16),
+    Fragment(u16),
+    IcmpEcho(u16),
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlowKey {
+    pub src: [u8; 4],
+    pub dst: [u8; 4],
+    pub proto: u8,
+    pub kind: FlowKind,
 }
 
 /// Validate an IPv4 header and extract its metadata without touching packet bytes.
@@ -34,6 +51,7 @@ pub fn parse_ipv4(pkt: &[u8]) -> Result<Ipv4Meta, PktErr> {
     Ok(Ipv4Meta {
         ihl,
         total_len,
+        ip_id: u16::from_be_bytes([pkt[4], pkt[5]]),
         df: (flags_frag & 0x4000) != 0,
         mf: (flags_frag & 0x2000) != 0,
         frag_offset: flags_frag & 0x1fff,
@@ -41,6 +59,103 @@ pub fn parse_ipv4(pkt: &[u8]) -> Result<Ipv4Meta, PktErr> {
         src: [pkt[12], pkt[13], pkt[14], pkt[15]],
         dst: [pkt[16], pkt[17], pkt[18], pkt[19]],
     })
+}
+
+/// Extract an ECMP flow key from an IPv4 packet bounded by `meta.total_len`.
+pub fn extract_flow_key(pkt: &[u8], meta: &Ipv4Meta) -> FlowKey {
+    let pkt = &pkt[..meta.total_len];
+    let kind = if meta.mf || meta.frag_offset != 0 {
+        FlowKind::Fragment(meta.ip_id)
+    } else {
+        match meta.proto {
+            6 | 17 | 33 | 132 | 136 => {
+                if pkt.len() >= meta.ihl + 4 {
+                    FlowKind::Ports(
+                        u16::from_be_bytes([pkt[meta.ihl], pkt[meta.ihl + 1]]),
+                        u16::from_be_bytes([pkt[meta.ihl + 2], pkt[meta.ihl + 3]]),
+                    )
+                } else {
+                    FlowKind::Other
+                }
+            }
+            1 => {
+                if pkt.len() >= meta.ihl + 8 && matches!(pkt[meta.ihl], 0 | 8) && pkt[meta.ihl + 1] == 0 {
+                    FlowKind::IcmpEcho(u16::from_be_bytes([pkt[meta.ihl + 4], pkt[meta.ihl + 5]]))
+                } else {
+                    FlowKind::Other
+                }
+            }
+            _ => FlowKind::Other,
+        }
+    };
+    FlowKey { src: meta.src, dst: meta.dst, proto: meta.proto, kind }
+}
+
+#[inline]
+fn sipround(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
+    *v0 = v0.wrapping_add(*v1);
+    *v1 = v1.rotate_left(13);
+    *v1 ^= *v0;
+    *v0 = v0.rotate_left(32);
+
+    *v2 = v2.wrapping_add(*v3);
+    *v3 = v3.rotate_left(16);
+    *v3 ^= *v2;
+
+    *v0 = v0.wrapping_add(*v3);
+    *v3 = v3.rotate_left(21);
+    *v3 ^= *v0;
+
+    *v2 = v2.wrapping_add(*v1);
+    *v1 = v1.rotate_left(17);
+    *v1 ^= *v2;
+    *v2 = v2.rotate_left(32);
+}
+
+/// Standard Aumasson-Bernstein SipHash-2-4 over a 16-byte message `[m0, m1]`.
+pub fn siphash24_16(k0: u64, k1: u64, m0: u64, m1: u64) -> u64 {
+    let mut v0 = k0 ^ 0x736f6d6570736575;
+    let mut v1 = k1 ^ 0x646f72616e646f6d;
+    let mut v2 = k0 ^ 0x6c7967656e657261;
+    let mut v3 = k1 ^ 0x7465646279746573;
+
+    for m in [m0, m1, 16u64 << 56] {
+        v3 ^= m;
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        v0 ^= m;
+    }
+
+    v2 ^= 0xff;
+    for _ in 0..4 {
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    }
+    v0 ^ v1 ^ v2 ^ v3
+}
+
+pub fn siphash24_flow(salt: [u64; 2], key: FlowKey) -> u64 {
+    let m0 = ((u32::from_be_bytes(key.src) as u64) << 32) | (u32::from_be_bytes(key.dst) as u64);
+    let (tag, a, b) = match key.kind {
+        FlowKind::Other => (0u8, 0u16, 0u16),
+        FlowKind::Ports(sp, dp) => (1u8, sp, dp),
+        FlowKind::Fragment(id) => (2u8, id, 0u16),
+        FlowKind::IcmpEcho(id) => (3u8, id, 0u16),
+    };
+    let m1 = ((key.proto as u64) << 40)
+        | ((tag as u64) << 32)
+        | ((a as u64) << 16)
+        | (b as u64);
+    siphash24_16(salt[0], salt[1], m0, m1)
+}
+
+pub fn select_ecmp_hop(salt: [u64; 2], key: FlowKey, hops: &[usize]) -> usize {
+    debug_assert!(!hops.is_empty());
+    if hops.len() == 1 {
+        return hops[0];
+    }
+    let h = siphash24_flow(salt, key);
+    let idx = (((h as u128) * (hops.len() as u128)) >> 64) as usize;
+    hops[idx]
 }
 
 /// Decrement IPv4 TTL and incrementally fix header checksum; returns `false` if TTL <= 1.
@@ -491,5 +606,77 @@ mod tests {
         let bc = checksum(&bad_code);
         bad_code[2..4].copy_from_slice(&bc.to_be_bytes());
         assert!(build_icmp_echo_reply(&make_ipv4(5, 0, 0, 1, [10, 0, 0, 1], ROUTER, &bad_code), ROUTER, &mut id).is_none());
+    }
+
+    #[test]
+    fn siphash24_reference_and_flow_vectors() {
+        let key: [u8; 16] = core::array::from_fn(|i| i as u8);
+        let msg: [u8; 16] = core::array::from_fn(|i| i as u8);
+        let k0 = u64::from_le_bytes(key[0..8].try_into().unwrap());
+        let k1 = u64::from_le_bytes(key[8..16].try_into().unwrap());
+        let m0 = u64::from_le_bytes(msg[0..8].try_into().unwrap());
+        let m1 = u64::from_le_bytes(msg[8..16].try_into().unwrap());
+        assert_eq!(siphash24_16(k0, k1, m0, m1), 0x3f2acc7f57c29bdb);
+
+        let fk = FlowKey {
+            src: [1, 2, 3, 4],
+            dst: [5, 6, 7, 8],
+            proto: 17,
+            kind: FlowKind::Ports(0x1122, 0x3344),
+        };
+        assert_eq!(siphash24_flow([k0, k1], fk), 0xcf69fe0592ac3911);
+    }
+
+    #[test]
+    fn ecmp_flow_key_variants_and_fragments() {
+        for proto in [6u8, 17, 33, 132, 136] {
+            let mut l4 = vec![0x12, 0x34, 0xab, 0xcd, 0, 0, 0, 0];
+            let p = make_ipv4(7, 0, 0x4000, proto, [10, 0, 0, 1], [10, 0, 0, 2], &l4);
+            let m = parse_ipv4(&p).unwrap();
+            assert_eq!(
+                extract_flow_key(&p, &m),
+                FlowKey { src: [10, 0, 0, 1], dst: [10, 0, 0, 2], proto, kind: FlowKind::Ports(0x1234, 0xabcd) }
+            );
+            // Truncated L4 (< 4 bytes) -> Other
+            l4.truncate(3);
+            let pt = make_ipv4(5, 0, 0x4000, proto, [10, 0, 0, 1], [10, 0, 0, 2], &l4);
+            let mt = parse_ipv4(&pt).unwrap();
+            assert_eq!(extract_flow_key(&pt, &mt).kind, FlowKind::Other);
+        }
+
+        // Trailing buffer padding past meta.total_len must be ignored even if total_len < ihl + 4
+        let mut short_padded = make_ipv4(5, 0, 0x4000, 17, [10, 0, 0, 1], [10, 0, 0, 2], &[0x11, 0x22]);
+        let ms = parse_ipv4(&short_padded).unwrap();
+        short_padded.extend_from_slice(&[0x33, 0x44, 0x55, 0x66]);
+        assert_eq!(extract_flow_key(&short_padded, &ms).kind, FlowKind::Other);
+
+        // Fragments: first (mf=1, offset=0) and later (offset>0) all hash ip_id
+        let mut f0 = make_ipv4(5, 0, 0x2000, 17, [10, 0, 0, 1], [10, 0, 0, 2], &[0x12, 0x34, 0x56, 0x78]);
+        f0[4..6].copy_from_slice(&0x9988u16.to_be_bytes());
+        let mf0 = parse_ipv4(&f0).unwrap();
+        let mut f1 = make_ipv4(5, 0, 0x2010, 17, [10, 0, 0, 1], [10, 0, 0, 2], &[0xaa, 0xbb, 0xcc, 0xdd]);
+        f1[4..6].copy_from_slice(&0x9988u16.to_be_bytes());
+        let mf1 = parse_ipv4(&f1).unwrap();
+        let mut f2 = make_ipv4(5, 0, 0x0020, 17, [10, 0, 0, 1], [10, 0, 0, 2], &[0xee, 0xff]);
+        f2[4..6].copy_from_slice(&0x9988u16.to_be_bytes());
+        let mf2 = parse_ipv4(&f2).unwrap();
+        let expected = FlowKind::Fragment(0x9988);
+        assert_eq!(extract_flow_key(&f0, &mf0).kind, expected);
+        assert_eq!(extract_flow_key(&f1, &mf1).kind, expected);
+        assert_eq!(extract_flow_key(&f2, &mf2).kind, expected);
+
+        // ICMP Echo Request/Reply hashes Echo ID (ignores seq); ICMP error hashes Other
+        for icmp_type in [8u8, 0u8] {
+            let e1 = make_ipv4(5, 0, 0x4000, 1, [10, 0, 0, 1], [10, 0, 0, 2], &[icmp_type, 0, 0, 0, 0x42, 0x43, 0, 1]);
+            let e2 = make_ipv4(5, 0, 0x4000, 1, [10, 0, 0, 1], [10, 0, 0, 2], &[icmp_type, 0, 0, 0, 0x42, 0x43, 0, 99]);
+            assert_eq!(extract_flow_key(&e1, &parse_ipv4(&e1).unwrap()).kind, FlowKind::IcmpEcho(0x4243));
+            assert_eq!(extract_flow_key(&e2, &parse_ipv4(&e2).unwrap()).kind, FlowKind::IcmpEcho(0x4243));
+        }
+        let icmp_err = make_ipv4(5, 0, 0x4000, 1, [10, 0, 0, 1], [10, 0, 0, 2], &[3, 0, 0, 0, 0x42, 0x43, 0, 1]);
+        assert_eq!(extract_flow_key(&icmp_err, &parse_ipv4(&icmp_err).unwrap()).kind, FlowKind::Other);
+
+        // Other protocol (GRE 47) -> Other
+        let gre = make_ipv4(5, 0, 0x4000, 47, [10, 0, 0, 1], [10, 0, 0, 2], &[1, 2, 3, 4]);
+        assert_eq!(extract_flow_key(&gre, &parse_ipv4(&gre).unwrap()).kind, FlowKind::Other);
     }
 }

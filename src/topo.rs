@@ -15,6 +15,10 @@ use crate::port::{Framing, JitterDist, LossModel, PortConfig};
 
 pub(crate) const MAX_BW_BPS: u64 = 1_000_000_000_000;
 pub(crate) const LEGACY_ROUTER_IP: [u8; 4] = [100, 64, 0, 1];
+pub(crate) const MAX_NODES: usize = 4_096;
+pub(crate) const MAX_SWITCHES: usize = 512;
+pub(crate) const MAX_LINKS: usize = 16_384;
+pub(crate) const MAX_ROUTE_ENTRIES: usize = 262_144;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeKind {
@@ -27,6 +31,8 @@ pub struct NodeSpec {
     pub name: String,
     pub kind: NodeKind,
     pub ips: Vec<[u8; 4]>,
+    #[allow(dead_code)]
+    pub tier: Option<u8>,
 }
 
 impl NodeSpec {
@@ -70,12 +76,21 @@ pub struct PortSpec {
 }
 
 #[derive(Debug, Clone)]
+pub struct LinkSpec {
+    pub id: usize,
+    pub a_node: usize,
+    pub b_node: usize,
+    pub port_ab: usize,
+    pub port_ba: usize,
+    pub parallel_idx: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
 pub struct Topology {
     pub sim: String,
     pub seed: u64,
     pub core: Option<u32>,
     pub spin_ns: u64,
-    #[allow(dead_code)]
     pub reconverge_ns: u64,
     #[allow(dead_code)]
     pub gui_port: Option<u16>,
@@ -86,7 +101,9 @@ pub struct Topology {
     pub machines: Vec<MachineSpec>,
     pub switches: Vec<SwitchSpec>,
     pub ports: Vec<PortSpec>,
+    pub links: Vec<LinkSpec>,
     pub link_count: usize,
+    pub node_by_name: HashMap<String, usize>,
     pub machine_by_name: HashMap<String, usize>,
     pub machine_out_port: Vec<Option<usize>>,
     pub broadcast_ips: HashSet<[u8; 4]>,
@@ -127,16 +144,57 @@ impl Topology {
             legacy_banner: true,
             legacy_router_ip: LEGACY_ROUTER_IP,
             nodes: vec![
-                NodeSpec { name: "a".into(), kind: NodeKind::Machine(0), ips: vec![[10, 0, 0, 1]] },
-                NodeSpec { name: "b".into(), kind: NodeKind::Machine(1), ips: vec![[10, 0, 0, 2]] },
+                NodeSpec { name: "a".into(), kind: NodeKind::Machine(0), ips: vec![[10, 0, 0, 1]], tier: None },
+                NodeSpec { name: "b".into(), kind: NodeKind::Machine(1), ips: vec![[10, 0, 0, 2]], tier: None },
             ],
             machines: vec![m0, m1],
             switches: Vec::new(),
             ports,
+            links: vec![LinkSpec {
+                id: 0,
+                a_node: 0,
+                b_node: 1,
+                port_ab: 0,
+                port_ba: 1,
+                parallel_idx: None,
+            }],
             link_count: 1,
+            node_by_name: HashMap::from([("a".into(), 0), ("b".into(), 1)]),
             machine_by_name: HashMap::from([("a".into(), 0), ("b".into(), 1)]),
             machine_out_port: vec![Some(0), Some(1)],
             broadcast_ips: HashSet::from([[10, 0, 0, 255]]),
+        }
+    }
+
+    pub fn resolve_link(&self, a: &str, b: &str, index: Option<usize>) -> Result<usize, String> {
+        let Some(&a_nid) = self.node_by_name.get(a) else {
+            return Err(format!("unknown node '{a}'"));
+        };
+        let Some(&b_nid) = self.node_by_name.get(b) else {
+            return Err(format!("unknown node '{b}'"));
+        };
+        let matches: Vec<&LinkSpec> = self
+            .links
+            .iter()
+            .filter(|l| (l.a_node == a_nid && l.b_node == b_nid) || (l.a_node == b_nid && l.b_node == a_nid))
+            .collect();
+        match matches.len() {
+            0 => Err(format!("no link between '{a}' and '{b}'")),
+            1 => match index {
+                None | Some(0) => Ok(matches[0].id),
+                Some(i) => Err(format!("link index {i} out of range (only 1 link between '{a}' and '{b}')")),
+            },
+            k => match index {
+                None => Err(format!(
+                    "multiple parallel links ({k}) between '{a}' and '{b}'; specify --index 0..{}",
+                    k - 1
+                )),
+                Some(i) if i < k => Ok(matches[i].id),
+                Some(i) => Err(format!(
+                    "link index {i} out of range (0..{} between '{a}' and '{b}')",
+                    k - 1
+                )),
+            },
         }
     }
 
@@ -225,9 +283,25 @@ struct TopoRaw {
     #[serde(default)]
     profile: BTreeMap<String, Spanned<ProfileRaw>>,
     #[serde(default)]
+    spine_leaf: Vec<Spanned<SpineLeafRaw>>,
+    #[serde(default)]
     node: Vec<Spanned<NodeRaw>>,
     #[serde(default)]
     link: Vec<Spanned<LinkRaw>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpineLeafRaw {
+    name: Option<Spanned<String>>,
+    spines: Option<Spanned<i64>>,
+    leaves: Option<Spanned<i64>>,
+    hosts_per_leaf: Option<Spanned<i64>>,
+    subnet: Option<Spanned<String>>,
+    ips: Option<Spanned<String>>,
+    uplink: Option<Spanned<String>>,
+    downlink: Option<Spanned<String>>,
+    fwd_delay: Option<Spanned<Scalar>>,
 }
 
 #[derive(Deserialize)]
@@ -587,12 +661,13 @@ enum IpMode {
 
 enum PendingMachineIps {
     Explicit(Vec<([u8; 4], u8)>),
-    FromSubnet(Ipv4Net),
+    FromSubnet { net: Ipv4Net, mode: IpMode, min_host: u32 },
 }
 
 struct PendingNode {
     line_start: usize,
     name: String,
+    tier: Option<u8>,
     kind: PendingNodeKind,
 }
 
@@ -605,6 +680,166 @@ enum PendingNodeKind {
         explicit_ip: Option<[u8; 4]>,
         fwd_delay_ns: u64,
     },
+}
+
+struct ValidatedSpineLeaf {
+    line_start: usize,
+    name_start: usize,
+    name: String,
+    spines: usize,
+    leaves: usize,
+    hosts_per_leaf: usize,
+    leaf_nets: Vec<Ipv4Net>,
+    ip_mode: IpMode,
+    uplink: Option<(String, usize)>,
+    downlink: Option<(String, usize)>,
+    fwd_delay_ns: u64,
+}
+
+struct PendingGenLink {
+    a_name: String,
+    b_name: String,
+    profile: Option<(String, usize)>,
+    line_start: usize,
+}
+
+struct ResolvedLink {
+    a_node: usize,
+    b_node: usize,
+    eff_ab: EffectivePort,
+    eff_ba: EffectivePort,
+    line_start: usize,
+}
+
+fn parse_ip_mode(file: &str, src: &str, sp: Spanned<String>) -> Result<IpMode, String> {
+    match sp.get_ref().as_str() {
+        "sequential" => Ok(IpMode::Sequential),
+        "random" => Ok(IpMode::Random),
+        other => Err(at_err(
+            file,
+            src,
+            sp.span().start,
+            &format!("ips must be 'sequential' or 'random', got '{other}'"),
+        )),
+    }
+}
+
+fn push_unique_name(
+    seen_names: &mut HashMap<String, usize>,
+    file: &str,
+    src: &str,
+    name: &str,
+    name_start: usize,
+) -> Result<(), String> {
+    if !valid_node_name(name) {
+        return Err(at_err(
+            file,
+            src,
+            name_start,
+            &format!("invalid node name '{name}' (1..=63 [A-Za-z0-9._-], no leading/trailing '.' or '-', not 'localhost')"),
+        ));
+    }
+    let lower = name.to_ascii_lowercase();
+    if let Some(&prev_start) = seen_names.get(&lower) {
+        return Err(at_err(
+            file,
+            src,
+            name_start,
+            &format!("duplicate node name '{name}' (case-insensitive match with line {})", line_at(src, prev_start)),
+        ));
+    }
+    seen_names.insert(lower, name_start);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_link_ports(
+    file: &str,
+    src: &str,
+    a_node: usize,
+    b_node: usize,
+    a_span: usize,
+    b_span: usize,
+    between_span: usize,
+    link_start: usize,
+    prof_spec: Option<&(String, usize)>,
+    link_layer: Option<&PortLayer>,
+    ab_layer: Option<&PortLayer>,
+    ba_layer: Option<&PortLayer>,
+    nodes: &[NodeSpec],
+    switches: &[SwitchSpec],
+    profiles: &HashMap<String, PortLayer>,
+    used_profiles: &mut HashSet<String>,
+    machine_link_count: &mut [usize],
+    pair_totals: &mut HashMap<(usize, usize), usize>,
+) -> Result<ResolvedLink, String> {
+    if a_node == b_node {
+        return Err(at_err(
+            file,
+            src,
+            between_span,
+            &format!("self-link on '{}' is not allowed", nodes[a_node].name),
+        ));
+    }
+    for (nid, sp_end) in [(a_node, a_span), (b_node, b_span)] {
+        if let NodeKind::Machine(mid) = nodes[nid].kind {
+            machine_link_count[mid] += 1;
+            if machine_link_count[mid] > 1 {
+                return Err(at_err(
+                    file,
+                    src,
+                    sp_end,
+                    &format!("machine '{}' cannot have more than 1 link", nodes[nid].name),
+                ));
+            }
+        }
+    }
+
+    let prof_layer = match prof_spec {
+        Some((pname, pspan)) => {
+            let pl = profiles.get(pname).ok_or_else(|| {
+                at_err(file, src, *pspan, &format!("unknown profile '{pname}'"))
+            })?;
+            used_profiles.insert(pname.clone());
+            Some(pl)
+        }
+        None => None,
+    };
+
+    let mut base = PortLayer::defaults();
+    if let Some(pl) = prof_layer {
+        pl.apply_to(&mut base);
+    }
+    if let Some(ll) = link_layer {
+        ll.apply_to(&mut base);
+    }
+
+    let mut eff_ab = EffectivePort {
+        cfg: base.cfg.clone(),
+        cost: base.cost,
+        ecn_k_span: base.ecn_k_span,
+        buffer_span: base.buffer_span,
+    };
+    if let Some(ab) = ab_layer {
+        ab.apply_to(&mut eff_ab);
+    }
+    if let NodeKind::Switch(sid) = nodes[b_node].kind {
+        eff_ab.cfg.fwd_delay_ns = switches[sid].fwd_delay_ns;
+    }
+    validate_effective(file, src, &eff_ab)?;
+
+    let mut eff_ba = base;
+    if let Some(ba) = ba_layer {
+        ba.apply_to(&mut eff_ba);
+    }
+    if let NodeKind::Switch(sid) = nodes[a_node].kind {
+        eff_ba.cfg.fwd_delay_ns = switches[sid].fwd_delay_ns;
+    }
+    validate_effective(file, src, &eff_ba)?;
+
+    let pair = (a_node.min(b_node), a_node.max(b_node));
+    *pair_totals.entry(pair).or_insert(0) += 1;
+    Ok(ResolvedLink { a_node, b_node, eff_ab, eff_ba, line_start: link_start })
 }
 
 fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, String> {
@@ -640,18 +875,7 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
     };
     let gui_port = raw.gui_port.map(|s| s.into_inner());
     let ip_mode = match raw.ips {
-        Some(sp) => match sp.get_ref().as_str() {
-            "sequential" => IpMode::Sequential,
-            "random" => IpMode::Random,
-            other => {
-                return Err(at_err(
-                    file,
-                    src,
-                    sp.span().start,
-                    &format!("ips must be 'sequential' or 'random', got '{other}'"),
-                ));
-            }
-        },
+        Some(sp) => parse_ip_mode(file, src, sp)?,
         None => IpMode::Sequential,
     };
 
@@ -668,16 +892,18 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         profiles.insert(pname.clone(), layer);
     }
 
-    // Pass 1: parse nodes, validate names, reserve explicit IPs, collect broadcast_ips.
-    let mut seen_names: HashMap<String, usize> = HashMap::new();
-    let mut reserved_ips: HashMap<[u8; 4], usize> = HashMap::new();
+    // Pre-expansion validation & cumulative bounds across all [[spine_leaf]] + manual nodes/links.
+    let mut total_switches: usize = 0;
+    let mut total_nodes: usize = 0;
+    let mut total_links: usize = 0;
     let mut broadcast_ips: HashSet<[u8; 4]> = HashSet::new();
-    let mut pending_nodes: Vec<PendingNode> = Vec::with_capacity(raw.node.len());
+    let mut used_profiles: HashSet<String> = HashSet::new();
+    let mut validated_sl: Vec<ValidatedSpineLeaf> = Vec::with_capacity(raw.spine_leaf.len());
 
-    for sp_node in raw.node {
-        let node_start = sp_node.span().start;
-        let nr = sp_node.into_inner();
-        let name_sp = nr.name.ok_or_else(|| at_err(file, src, node_start, "node is missing 'name'"))?;
+    for sp_sl in raw.spine_leaf {
+        let sl_start = sp_sl.span().start;
+        let sl = sp_sl.into_inner();
+        let name_sp = sl.name.ok_or_else(|| at_err(file, src, sl_start, "spine_leaf is missing 'name'"))?;
         let name_start = name_sp.span().start;
         let name = name_sp.into_inner();
         if !valid_node_name(&name) {
@@ -685,19 +911,238 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                 file,
                 src,
                 name_start,
-                &format!("invalid node name '{name}' (1..=63 [A-Za-z0-9._-], no leading/trailing '.' or '-', not 'localhost')"),
+                &format!("invalid spine_leaf name '{name}' (1..=63 [A-Za-z0-9._-], no leading/trailing '.' or '-', not 'localhost')"),
             ));
         }
-        let lower = name.to_ascii_lowercase();
-        if let Some(&prev_start) = seen_names.get(&lower) {
+
+        let spines_sp = sl.spines.ok_or_else(|| at_err(file, src, sl_start, &format!("spine_leaf '{name}' is missing 'spines'")))?;
+        let spines_val = *spines_sp.get_ref();
+        if spines_val < 1 {
+            return Err(at_err(file, src, spines_sp.span().start, &format!("spines must be >= 1, got {spines_val}")));
+        }
+        let leaves_sp = sl.leaves.ok_or_else(|| at_err(file, src, sl_start, &format!("spine_leaf '{name}' is missing 'leaves'")))?;
+        let leaves_val = *leaves_sp.get_ref();
+        if leaves_val < 1 {
+            return Err(at_err(file, src, leaves_sp.span().start, &format!("leaves must be >= 1, got {leaves_val}")));
+        }
+        let hpl_sp = sl.hosts_per_leaf.ok_or_else(|| at_err(file, src, sl_start, &format!("spine_leaf '{name}' is missing 'hosts_per_leaf'")))?;
+        let hpl_val = *hpl_sp.get_ref();
+        if !(1..=245).contains(&hpl_val) {
+            return Err(at_err(file, src, hpl_sp.span().start, &format!("hosts_per_leaf must be in 1..=245, got {hpl_val}")));
+        }
+        let sub_sp = sl.subnet.ok_or_else(|| at_err(file, src, sl_start, &format!("spine_leaf '{name}' is missing 'subnet'")))?;
+
+        let spines = spines_val as usize;
+        let leaves = leaves_val as usize;
+        let hosts_per_leaf = hpl_val as usize;
+
+        let block_switches = spines.checked_add(leaves)
+            .ok_or_else(|| at_err(file, src, sl_start, "spine_leaf switch count overflow"))?;
+        let block_hosts = leaves.checked_mul(hosts_per_leaf)
+            .ok_or_else(|| at_err(file, src, sl_start, "spine_leaf host count overflow"))?;
+        let block_nodes = block_switches.checked_add(block_hosts)
+            .ok_or_else(|| at_err(file, src, sl_start, "spine_leaf node count overflow"))?;
+        let block_links = spines.checked_mul(leaves).and_then(|u| u.checked_add(block_hosts))
+            .ok_or_else(|| at_err(file, src, sl_start, "spine_leaf link count overflow"))?;
+
+        total_switches = total_switches.checked_add(block_switches)
+            .ok_or_else(|| at_err(file, src, sl_start, "total switch count overflow"))?;
+        if total_switches > MAX_SWITCHES {
+            return Err(at_err(file, src, sl_start, &format!("total switches {total_switches} exceeds max {MAX_SWITCHES}")));
+        }
+        total_nodes = total_nodes.checked_add(block_nodes)
+            .ok_or_else(|| at_err(file, src, sl_start, "total node count overflow"))?;
+        if total_nodes > MAX_NODES {
+            return Err(at_err(file, src, sl_start, &format!("total nodes {total_nodes} exceeds max {MAX_NODES}")));
+        }
+        total_links = total_links.checked_add(block_links)
+            .ok_or_else(|| at_err(file, src, sl_start, "total link count overflow"))?;
+        if total_links > MAX_LINKS {
+            return Err(at_err(file, src, sl_start, &format!("total links {total_links} exceeds max {MAX_LINKS}")));
+        }
+
+        let sub = Ipv4Net::from_str(sub_sp.get_ref()).map_err(|e| {
+            at_err(file, src, sub_sp.span().start, &format!("invalid subnet '{}': {e}", sub_sp.get_ref()))
+        })?;
+        if sub.prefix_len() == 0 || sub.prefix_len() > 24 {
+            return Err(at_err(file, src, sub_sp.span().start, "spine_leaf subnet prefix must be 1..=24"));
+        }
+        if sub.addr() != sub.network() {
             return Err(at_err(
                 file,
                 src,
-                name_start,
-                &format!("duplicate node name '{name}' (case-insensitive match with line {})", line_at(src, prev_start)),
+                sub_sp.span().start,
+                &format!("spine_leaf subnet '{sub}' must use canonical network address '{}'", sub.network()),
             ));
         }
-        seen_names.insert(lower, name_start);
+        let cap = 1u64 << (24 - sub.prefix_len());
+        if (leaves as u64) > cap {
+            return Err(at_err(
+                file,
+                src,
+                sub_sp.span().start,
+                &format!("spine_leaf subnet '{sub}' holds at most {cap} /24 leaves, got {leaves}"),
+            ));
+        }
+        let mut leaf_nets = Vec::with_capacity(leaves);
+        for idx in 0..leaves {
+            let leaf_net = Ipv4Net::new(Ipv4Addr::from(u32::from(sub.network()) + (idx as u32) * 256), 24).unwrap();
+            if is_all_martian_net(leaf_net) {
+                return Err(at_err(
+                    file,
+                    src,
+                    sub_sp.span().start,
+                    &format!("martian subnet '{leaf_net}' in spine_leaf '{name}' is not allowed"),
+                ));
+            }
+            broadcast_ips.insert(leaf_net.broadcast().octets());
+            leaf_nets.push(leaf_net);
+        }
+
+        let sl_ip_mode = match sl.ips {
+            Some(sp) => parse_ip_mode(file, src, sp)?,
+            None => ip_mode,
+        };
+        let uplink = match sl.uplink {
+            Some(sp) => {
+                let sp_start = sp.span().start;
+                let pname = sp.into_inner();
+                if !profiles.contains_key(&pname) {
+                    return Err(at_err(file, src, sp_start, &format!("unknown profile '{pname}'")));
+                }
+                used_profiles.insert(pname.clone());
+                Some((pname, sp_start))
+            }
+            None => None,
+        };
+        let downlink = match sl.downlink {
+            Some(sp) => {
+                let sp_start = sp.span().start;
+                let pname = sp.into_inner();
+                if !profiles.contains_key(&pname) {
+                    return Err(at_err(file, src, sp_start, &format!("unknown profile '{pname}'")));
+                }
+                used_profiles.insert(pname.clone());
+                Some((pname, sp_start))
+            }
+            None => None,
+        };
+        let fwd_delay_ns = match sl.fwd_delay {
+            Some(sp) => parse_duration(&sp.get_ref().as_str()).map_err(|e| at_err(file, src, sp.span().start, &e))?,
+            None => 1_000,
+        };
+
+        validated_sl.push(ValidatedSpineLeaf {
+            line_start: sl_start,
+            name_start,
+            name,
+            spines,
+            leaves,
+            hosts_per_leaf,
+            leaf_nets,
+            ip_mode: sl_ip_mode,
+            uplink,
+            downlink,
+            fwd_delay_ns,
+        });
+    }
+
+    for sp_node in &raw.node {
+        total_nodes = total_nodes.checked_add(1)
+            .ok_or_else(|| at_err(file, src, sp_node.span().start, "total node count overflow"))?;
+        if total_nodes > MAX_NODES {
+            return Err(at_err(file, src, sp_node.span().start, &format!("total nodes {total_nodes} exceeds max {MAX_NODES}")));
+        }
+        if sp_node.get_ref().kind.as_ref().map(|k| k.get_ref().as_str()) == Some("switch") {
+            total_switches = total_switches.checked_add(1)
+                .ok_or_else(|| at_err(file, src, sp_node.span().start, "total switch count overflow"))?;
+            if total_switches > MAX_SWITCHES {
+                return Err(at_err(file, src, sp_node.span().start, &format!("total switches {total_switches} exceeds max {MAX_SWITCHES}")));
+            }
+        }
+    }
+    for sp_link in &raw.link {
+        total_links = total_links.checked_add(1)
+            .ok_or_else(|| at_err(file, src, sp_link.span().start, "total link count overflow"))?;
+        if total_links > MAX_LINKS {
+            return Err(at_err(file, src, sp_link.span().start, &format!("total links {total_links} exceeds max {MAX_LINKS}")));
+        }
+    }
+
+    // Pass 1: expand [[spine_leaf]] blocks, then manual [[node]] entries.
+    let mut seen_names: HashMap<String, usize> = HashMap::with_capacity(total_nodes);
+    let mut reserved_ips: HashMap<[u8; 4], usize> = HashMap::new();
+    let mut pending_nodes: Vec<PendingNode> = Vec::with_capacity(total_nodes);
+    let mut pending_gen_links: Vec<PendingGenLink> = Vec::with_capacity(total_links.saturating_sub(raw.link.len()));
+
+    for sl in validated_sl {
+        for s in 1..=sl.spines {
+            let node_name = format!("{}.spine-{s}", sl.name);
+            push_unique_name(&mut seen_names, file, src, &node_name, sl.name_start)?;
+            pending_nodes.push(PendingNode {
+                line_start: sl.line_start,
+                name: node_name,
+                tier: Some(0),
+                kind: PendingNodeKind::Switch { explicit_ip: None, fwd_delay_ns: sl.fwd_delay_ns },
+            });
+        }
+        for l in 1..=sl.leaves {
+            let node_name = format!("{}.leaf-{l}", sl.name);
+            push_unique_name(&mut seen_names, file, src, &node_name, sl.name_start)?;
+            pending_nodes.push(PendingNode {
+                line_start: sl.line_start,
+                name: node_name,
+                tier: Some(1),
+                kind: PendingNodeKind::Switch { explicit_ip: None, fwd_delay_ns: sl.fwd_delay_ns },
+            });
+        }
+        for l in 1..=sl.leaves {
+            let leaf_net = sl.leaf_nets[l - 1];
+            for h in 1..=sl.hosts_per_leaf {
+                let node_name = format!("{}.leaf-{l}.host-{h}", sl.name);
+                push_unique_name(&mut seen_names, file, src, &node_name, sl.name_start)?;
+                pending_nodes.push(PendingNode {
+                    line_start: sl.line_start,
+                    name: node_name,
+                    tier: Some(2),
+                    kind: PendingNodeKind::Machine {
+                        ips: PendingMachineIps::FromSubnet { net: leaf_net, mode: sl.ip_mode, min_host: 10 },
+                        mtu: None,
+                    },
+                });
+            }
+        }
+        for l in 1..=sl.leaves {
+            let leaf_name = format!("{}.leaf-{l}", sl.name);
+            for s in 1..=sl.spines {
+                pending_gen_links.push(PendingGenLink {
+                    a_name: leaf_name.clone(),
+                    b_name: format!("{}.spine-{s}", sl.name),
+                    profile: sl.uplink.clone(),
+                    line_start: sl.line_start,
+                });
+            }
+        }
+        for l in 1..=sl.leaves {
+            let leaf_name = format!("{}.leaf-{l}", sl.name);
+            for h in 1..=sl.hosts_per_leaf {
+                pending_gen_links.push(PendingGenLink {
+                    a_name: format!("{leaf_name}.host-{h}"),
+                    b_name: leaf_name.clone(),
+                    profile: sl.downlink.clone(),
+                    line_start: sl.line_start,
+                });
+            }
+        }
+    }
+
+    for sp_node in raw.node {
+        let node_start = sp_node.span().start;
+        let nr = sp_node.into_inner();
+        let name_sp = nr.name.ok_or_else(|| at_err(file, src, node_start, "node is missing 'name'"))?;
+        let name_start = name_sp.span().start;
+        let name = name_sp.into_inner();
+        push_unique_name(&mut seen_names, file, src, &name, name_start)?;
 
         let kind_sp = nr.kind.ok_or_else(|| at_err(file, src, node_start, &format!("node '{name}' is missing 'kind'")))?;
         let kind_start = kind_sp.span().start;
@@ -809,7 +1254,7 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                     }
                     PendingMachineIps::Explicit(parsed)
                 } else if let Some((sub, _)) = subnet {
-                    PendingMachineIps::FromSubnet(sub)
+                    PendingMachineIps::FromSubnet { net: sub, mode: ip_mode, min_host: 1 }
                 } else {
                     return Err(at_err(
                         file,
@@ -822,6 +1267,7 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                 pending_nodes.push(PendingNode {
                     line_start: node_start,
                     name,
+                    tier: None,
                     kind: PendingNodeKind::Machine { ips, mtu },
                 });
             }
@@ -863,6 +1309,7 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                 pending_nodes.push(PendingNode {
                     line_start: node_start,
                     name,
+                    tier: None,
                     kind: PendingNodeKind::Switch { explicit_ip, fwd_delay_ns },
                 });
             }
@@ -890,8 +1337,8 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
     }
 
     // Pass 2: auto-allocate switch infra IPs and machine subnet IPs in stable declaration order.
-    let mut infra_alloc = SubnetCursor::new(infra);
-    let mut subnet_cursors: HashMap<(u32, u8), SubnetCursor> = HashMap::new();
+    let mut infra_alloc = SubnetCursor::new_from_offset(infra, 1);
+    let mut subnet_cursors: HashMap<(u32, u8, u32), SubnetCursor> = HashMap::new();
 
     let mut nodes = Vec::with_capacity(pending_nodes.len());
     let mut machines = Vec::new();
@@ -924,31 +1371,31 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                     infra_ip,
                     fwd_delay_ns,
                 });
-                nodes.push(NodeSpec { name: pn.name, kind: NodeKind::Switch(sid), ips: vec![infra_ip] });
+                nodes.push(NodeSpec { name: pn.name, kind: NodeKind::Switch(sid), ips: vec![infra_ip], tier: pn.tier });
             }
             PendingNodeKind::Machine { ips, mtu } => {
                 let mid = machines.len();
                 let resolved_ips = match ips {
                     PendingMachineIps::Explicit(v) => v,
-                    PendingMachineIps::FromSubnet(sub) => {
-                        let ip = match ip_mode {
+                    PendingMachineIps::FromSubnet { net, mode, min_host } => {
+                        let ip = match mode {
                             IpMode::Sequential => {
-                                let key = (u32::from(sub.network()), sub.prefix_len());
-                                let cur = subnet_cursors.entry(key).or_insert_with(|| SubnetCursor::new(sub));
+                                let key = (u32::from(net.network()), net.prefix_len(), min_host);
+                                let cur = subnet_cursors.entry(key).or_insert_with(|| SubnetCursor::new_from_offset(net, min_host));
                                 cur.next_sequential(&reserved_ips, &broadcast_ips)
                             }
-                            IpMode::Random => alloc_random_host(sub, seed, nid, &reserved_ips, &broadcast_ips),
+                            IpMode::Random => alloc_random_host(net, min_host, seed, nid, &reserved_ips, &broadcast_ips),
                         }
                         .ok_or_else(|| {
                             at_err(
                                 file,
                                 src,
                                 pn.line_start,
-                                &format!("subnet {sub} exhausted while allocating IP for machine '{}'", pn.name),
+                                &format!("subnet {net} exhausted while allocating IP for machine '{}'", pn.name),
                             )
                         })?;
                         reserved_ips.insert(ip, pn.line_start);
-                        vec![(ip, sub.prefix_len())]
+                        vec![(ip, net.prefix_len())]
                     }
                 };
                 machine_by_name.insert(pn.name.clone(), mid);
@@ -959,9 +1406,18 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                     ips: resolved_ips,
                     mtu: mtu.unwrap_or(1500),
                 });
-                nodes.push(NodeSpec { name: pn.name, kind: NodeKind::Machine(mid), ips: plain_ips });
+                nodes.push(NodeSpec { name: pn.name, kind: NodeKind::Machine(mid), ips: plain_ips, tier: pn.tier });
             }
         }
+    }
+
+    let total_dest_ips: usize = nodes.iter().map(|n| n.ips.len()).sum();
+    let route_entries = switches.len().saturating_mul(total_dest_ips);
+    if route_entries > MAX_ROUTE_ENTRIES {
+        return Err(format!(
+            "{file}: route table budget exceeded: {} switches * {total_dest_ips} dest_ips = {route_entries} > max {MAX_ROUTE_ENTRIES}",
+            switches.len(),
+        ));
     }
 
     // Validate `dns` target if set.
@@ -989,16 +1445,33 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
 
     // Parse links, compute effective configs, enforce <=1 link per machine, parallel link naming.
     let mut pair_totals: HashMap<(usize, usize), usize> = HashMap::new();
-    struct ResolvedLink {
-        a_node: usize,
-        b_node: usize,
-        eff_ab: EffectivePort,
-        eff_ba: EffectivePort,
-        line_start: usize,
-    }
-    let mut resolved_links: Vec<ResolvedLink> = Vec::with_capacity(raw.link.len());
+    let mut resolved_links: Vec<ResolvedLink> = Vec::with_capacity(total_links);
     let mut machine_link_count = vec![0usize; machines.len()];
-    let mut used_profiles: HashSet<String> = HashSet::new();
+
+    for gl in pending_gen_links {
+        let a_node = node_by_name[&gl.a_name];
+        let b_node = node_by_name[&gl.b_name];
+        resolved_links.push(resolve_link_ports(
+            file,
+            src,
+            a_node,
+            b_node,
+            gl.line_start,
+            gl.line_start,
+            gl.line_start,
+            gl.line_start,
+            gl.profile.as_ref(),
+            None,
+            None,
+            None,
+            &nodes,
+            &switches,
+            &profiles,
+            &mut used_profiles,
+            &mut machine_link_count,
+            &mut pair_totals,
+        )?);
+    }
 
     for sp_link in raw.link {
         let link_start = sp_link.span().start;
@@ -1011,40 +1484,16 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         }
         let a_name = ends[0].get_ref();
         let b_name = ends[1].get_ref();
+        let a_span = ends[0].span().start;
+        let b_span = ends[1].span().start;
         let a_node = *node_by_name.get(a_name).ok_or_else(|| {
-            at_err(file, src, ends[0].span().start, &format!("unknown node '{a_name}' in link"))
+            at_err(file, src, a_span, &format!("unknown node '{a_name}' in link"))
         })?;
         let b_node = *node_by_name.get(b_name).ok_or_else(|| {
-            at_err(file, src, ends[1].span().start, &format!("unknown node '{b_name}' in link"))
+            at_err(file, src, b_span, &format!("unknown node '{b_name}' in link"))
         })?;
-        if a_node == b_node {
-            return Err(at_err(file, src, between_start, &format!("self-link on '{a_name}' is not allowed")));
-        }
-        for (nid, sp_end) in [(a_node, &ends[0]), (b_node, &ends[1])] {
-            if let NodeKind::Machine(mid) = nodes[nid].kind {
-                machine_link_count[mid] += 1;
-                if machine_link_count[mid] > 1 {
-                    return Err(at_err(
-                        file,
-                        src,
-                        sp_end.span().start,
-                        &format!("machine '{}' cannot have more than 1 link", nodes[nid].name),
-                    ));
-                }
-            }
-        }
 
-        let prof_layer = match lr.profile {
-            Some(ref sp_p) => {
-                let pname = sp_p.get_ref();
-                let pl = profiles.get(pname).ok_or_else(|| {
-                    at_err(file, src, sp_p.span().start, &format!("unknown profile '{pname}'"))
-                })?;
-                used_profiles.insert(pname.clone());
-                Some(pl)
-            }
-            None => None,
-        };
+        let prof_spec = lr.profile.as_ref().map(|sp| (sp.get_ref().clone(), sp.span().start));
         let link_layer = parse_port_layer(file, src, as_port_fields!(lr))?;
         let ab_layer = match lr.a_to_b {
             Some(ref sp) => Some(parse_port_layer(file, src, as_port_fields!(sp.get_ref()))?),
@@ -1054,39 +1503,26 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
             Some(ref sp) => Some(parse_port_layer(file, src, as_port_fields!(sp.get_ref()))?),
             None => None,
         };
-
-        let mut base = PortLayer::defaults();
-        if let Some(pl) = prof_layer {
-            pl.apply_to(&mut base);
-        }
-        link_layer.apply_to(&mut base);
-
-        let mut eff_ab = EffectivePort {
-            cfg: base.cfg.clone(),
-            cost: base.cost,
-            ecn_k_span: base.ecn_k_span,
-            buffer_span: base.buffer_span,
-        };
-        if let Some(ref ab) = ab_layer {
-            ab.apply_to(&mut eff_ab);
-        }
-        if let NodeKind::Switch(sid) = nodes[b_node].kind {
-            eff_ab.cfg.fwd_delay_ns = switches[sid].fwd_delay_ns;
-        }
-        validate_effective(file, src, &eff_ab)?;
-
-        let mut eff_ba = base;
-        if let Some(ref ba) = ba_layer {
-            ba.apply_to(&mut eff_ba);
-        }
-        if let NodeKind::Switch(sid) = nodes[a_node].kind {
-            eff_ba.cfg.fwd_delay_ns = switches[sid].fwd_delay_ns;
-        }
-        validate_effective(file, src, &eff_ba)?;
-
-        let pair = (a_node.min(b_node), a_node.max(b_node));
-        *pair_totals.entry(pair).or_insert(0) += 1;
-        resolved_links.push(ResolvedLink { a_node, b_node, eff_ab, eff_ba, line_start: link_start });
+        resolved_links.push(resolve_link_ports(
+            file,
+            src,
+            a_node,
+            b_node,
+            a_span,
+            b_span,
+            between_start,
+            link_start,
+            prof_spec.as_ref(),
+            Some(&link_layer),
+            ab_layer.as_ref(),
+            ba_layer.as_ref(),
+            &nodes,
+            &switches,
+            &profiles,
+            &mut used_profiles,
+            &mut machine_link_count,
+            &mut pair_totals,
+        )?);
     }
 
     // Validate unused profiles against defaults too.
@@ -1098,9 +1534,10 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         }
     }
 
-    // Build ports, machine_out_port, and apply machine default MTU from outgoing port.
+    // Build ports, links, machine_out_port, and apply machine default MTU from outgoing port.
     let mut pair_seen: HashMap<(usize, usize), usize> = HashMap::new();
     let mut ports = Vec::with_capacity(resolved_links.len() * 2);
+    let mut links = Vec::with_capacity(resolved_links.len());
     let link_count = resolved_links.len();
     let mut machine_out_port = vec![None; machines.len()];
 
@@ -1110,6 +1547,7 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         let total = pair_totals[&pair];
         let idx = *pair_seen.get(&pair).unwrap_or(&0);
         pair_seen.insert(pair, idx + 1);
+        let parallel_idx = (total > 1).then_some(idx);
         let suffix = if total > 1 { format!("#{idx}") } else { String::new() };
         let name_ab = format!("{}->{}{suffix}", nodes[rl.a_node].name, nodes[rl.b_node].name);
         let name_ba = format!("{}->{}{suffix}", nodes[rl.b_node].name, nodes[rl.a_node].name);
@@ -1131,6 +1569,16 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
             dst_node: rl.a_node,
             cost: rl.eff_ba.cost,
             cfg: rl.eff_ba.cfg,
+        });
+
+        let link_id = links.len();
+        links.push(LinkSpec {
+            id: link_id,
+            a_node: rl.a_node,
+            b_node: rl.b_node,
+            port_ab: pid_ab,
+            port_ba: pid_ba,
+            parallel_idx,
         });
 
         if let NodeKind::Machine(mid) = nodes[rl.a_node].kind {
@@ -1165,7 +1613,9 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         machines,
         switches,
         ports,
+        links,
         link_count,
+        node_by_name,
         machine_by_name,
         machine_out_port,
         broadcast_ips,
@@ -1181,11 +1631,11 @@ struct SubnetCursor {
 }
 
 impl SubnetCursor {
-    fn new(net: Ipv4Net) -> Self {
+    fn new_from_offset(net: Ipv4Net, min_host: u32) -> Self {
         let n = u32::from(net.network());
         let b = u32::from(net.broadcast());
         if net.prefix_len() <= 30 {
-            let start = n.saturating_add(1);
+            let start = n.saturating_add(min_host.max(1));
             let count = if b > start { (b - start) as u64 } else { 0 };
             SubnetCursor { start, count, next_off: 0 }
         } else {
@@ -1213,12 +1663,13 @@ impl SubnetCursor {
 
 fn alloc_random_host(
     net: Ipv4Net,
+    min_host: u32,
     sim_seed: u64,
     node_id: usize,
     reserved: &HashMap<[u8; 4], usize>,
     broadcast_ips: &HashSet<[u8; 4]>,
 ) -> Option<[u8; 4]> {
-    let cur = SubnetCursor::new(net);
+    let cur = SubnetCursor::new_from_offset(net, min_host);
     if cur.count == 0 {
         return None;
     }
@@ -1823,5 +2274,230 @@ kind = "switch"
 "#,
         );
         assert!(ed.starts_with("test.toml:2:"), "{ed}");
+    }
+
+    #[test]
+    fn spine_leaf_expansion_sequential_and_random() {
+        let topo = parse_ok(
+            r#"
+seed = 42
+dns = "dc1.leaf-1.host-1"
+
+[profile.up]
+bandwidth = "10Gbps"
+latency = "2us"
+mtu = 9000
+
+[profile.down]
+bandwidth = "1Gbps"
+latency = "500ns"
+mtu = 1500
+
+[[spine_leaf]]
+name = "dc1"
+spines = 2
+leaves = 3
+hosts_per_leaf = 4
+subnet = "10.0.0.0/16"
+uplink = "up"
+downlink = "down"
+fwd_delay = "3us"
+
+[[node]]
+name = "ext"
+kind = "machine"
+ip = "192.168.1.10/24"
+
+[[link]]
+between = ["ext", "dc1.spine-1"]
+"#,
+        );
+        // 2 spines + 3 leaves + 12 hosts + 1 ext = 18 nodes; 6 uplinks + 12 downlinks + 1 manual = 19 links
+        assert_eq!(topo.nodes.len(), 18);
+        assert_eq!(topo.switches.len(), 5);
+        assert_eq!(topo.machines.len(), 13);
+        assert_eq!(topo.links.len(), 19);
+        assert_eq!(topo.link_count, 19);
+        assert_eq!(topo.dns_machine, Some(0));
+
+        // Deterministic node ordering & tiers
+        assert_eq!(topo.nodes[0].name, "dc1.spine-1");
+        assert_eq!(topo.nodes[0].tier, Some(0));
+        assert_eq!(topo.nodes[1].name, "dc1.spine-2");
+        assert_eq!(topo.nodes[1].tier, Some(0));
+        assert_eq!(topo.nodes[2].name, "dc1.leaf-1");
+        assert_eq!(topo.nodes[2].tier, Some(1));
+        assert_eq!(topo.nodes[5].name, "dc1.leaf-1.host-1");
+        assert_eq!(topo.nodes[5].tier, Some(2));
+        assert_eq!(topo.nodes[17].name, "ext");
+        assert_eq!(topo.nodes[17].tier, None);
+
+        // fwd_delay & MTU inheritance
+        assert_eq!(topo.switches[0].fwd_delay_ns, 3_000);
+        assert_eq!(topo.machines[0].ips, vec![([10, 0, 0, 10], 24)]);
+        assert_eq!(topo.machines[3].ips, vec![([10, 0, 0, 13], 24)]);
+        assert_eq!(topo.machines[4].ips, vec![([10, 0, 1, 10], 24)]);
+        assert_eq!(topo.machines[11].ips, vec![([10, 0, 2, 13], 24)]);
+        assert_eq!(topo.machines[0].mtu, 1500);
+
+        // Generated links ordered before manual links
+        assert_eq!(topo.ports[0].name, "dc1.leaf-1->dc1.spine-1");
+        assert_eq!(topo.ports[0].cfg.mtu, 9000);
+        assert_eq!(topo.ports[1].cfg.fwd_delay_ns, 3_000);
+        assert_eq!(topo.ports[36].name, "ext->dc1.spine-1");
+
+        // Random IPs deterministic and in .10..=.254
+        let rand_toml = r#"
+seed = 99
+[[spine_leaf]]
+name = "dc2"
+spines = 1
+leaves = 2
+hosts_per_leaf = 10
+subnet = "10.10.0.0/16"
+ips = "random"
+"#;
+        let r1 = parse_ok(rand_toml);
+        let r2 = parse_ok(rand_toml);
+        for i in 0..r1.machines.len() {
+            assert_eq!(r1.machines[i].ips, r2.machines[i].ips);
+            let oct = r1.machines[i].ips[0].0[3];
+            assert!((10..=254).contains(&oct), "host octet {oct} out of .10..=.254");
+        }
+    }
+
+    #[test]
+    fn spine_leaf_bounds_and_validation_errors() {
+        // 1. Exact OOM shape rejected pre-expansion
+        let oom = parse_err(
+            r#"
+[[spine_leaf]]
+name = "huge"
+spines = 1
+leaves = 4096
+hosts_per_leaf = 15
+subnet = "10.0.0.0/8"
+"#,
+        );
+        assert!(oom.contains("exceeds max"), "{oom}");
+
+        // 2. Multi-block cumulative overflow (switches, nodes, links, route entries)
+        let multi_sw = parse_err(
+            r#"
+[[spine_leaf]]
+name = "a"
+spines = 10
+leaves = 250
+hosts_per_leaf = 1
+subnet = "10.0.0.0/8"
+[[spine_leaf]]
+name = "b"
+spines = 10
+leaves = 250
+hosts_per_leaf = 1
+subnet = "10.1.0.0/8"
+"#,
+        );
+        assert!(multi_sw.contains("total switches"), "{multi_sw}");
+
+        let mut many_nodes = String::from(
+            "[[spine_leaf]]\nname = \"a\"\nspines = 2\nleaves = 20\nhosts_per_leaf = 200\nsubnet = \"10.0.0.0/16\"\n",
+        );
+        for i in 0..76 {
+            many_nodes.push_str(&format!(
+                "[[node]]\nname = \"m{i}\"\nkind = \"machine\"\nip = \"172.16.{}.{}/16\"\n",
+                i / 200,
+                (i % 200) + 1
+            ));
+        }
+        let mn_err = parse_err(&many_nodes);
+        assert!(mn_err.contains("total nodes"), "{mn_err}");
+
+        // 400 switches * 1000 dest_ips -> exceeds MAX_ROUTE_ENTRIES (262_144)
+        let rt_budget = parse_err(
+            r#"
+[[spine_leaf]]
+name = "a"
+spines = 10
+leaves = 390
+hosts_per_leaf = 2
+subnet = "10.0.0.0/8"
+"#,
+        );
+        assert!(rt_budget.contains("route table budget exceeded"), "{rt_budget}");
+
+        // 3. Subnet edge cases
+        assert!(parse_err("[[spine_leaf]]\nname=\"a\"\nspines=1\nleaves=1\nhosts_per_leaf=1\nsubnet=\"127.0.0.0/24\"\n").contains("martian"));
+        assert!(parse_err("[[spine_leaf]]\nname=\"a\"\nspines=1\nleaves=1\nhosts_per_leaf=1\nsubnet=\"224.0.0.0/16\"\n").contains("martian"));
+        assert!(parse_ok("[[spine_leaf]]\nname=\"a\"\nspines=1\nleaves=4\nhosts_per_leaf=1\nsubnet=\"126.0.0.0/7\"\n").machines.len() == 4);
+        assert!(parse_ok("[[spine_leaf]]\nname=\"a\"\nspines=1\nleaves=1\nhosts_per_leaf=1\nsubnet=\"223.255.255.0/24\"\n").machines.len() == 1);
+        assert!(parse_err("[[spine_leaf]]\nname=\"a\"\nspines=1\nleaves=2\nhosts_per_leaf=1\nsubnet=\"10.0.5.0/24\"\n").contains("holds at most"));
+        assert!(parse_err("[[spine_leaf]]\nname=\"a\"\nspines=1\nleaves=1\nhosts_per_leaf=1\nsubnet=\"10.0.0.1/16\"\n").contains("canonical"));
+
+        // 4. Host capacity & Pass 1 reservation skipping
+        assert_eq!(parse_ok("[[spine_leaf]]\nname=\"a\"\nspines=1\nleaves=1\nhosts_per_leaf=245\nsubnet=\"10.0.0.0/24\"\n").machines.len(), 245);
+        assert!(parse_err("[[spine_leaf]]\nname=\"a\"\nspines=1\nleaves=1\nhosts_per_leaf=246\nsubnet=\"10.0.0.0/24\"\n").contains("1..=245"));
+        assert!(parse_err("[[spine_leaf]]\nname=\"a\"\nspines=1\nleaves=1\nhosts_per_leaf=245\nsubnet=\"10.0.0.0/24\"\n[[node]]\nname=\"m\"\nkind=\"machine\"\nip=\"10.0.0.10/24\"\n").contains("exhausted"));
+        let skipped = parse_ok("[[spine_leaf]]\nname=\"a\"\nspines=1\nleaves=1\nhosts_per_leaf=2\nsubnet=\"10.0.0.0/24\"\n[[node]]\nname=\"m\"\nkind=\"machine\"\nip=\"10.0.0.10/24\"\n");
+        assert_eq!(skipped.machines[0].ips[0].0, [10, 0, 0, 11]);
+
+        // 5. Invalid effective settings on generated-only profile -> exact line number
+        let bad_prof = parse_err(
+            r#"
+[profile.bad]
+buffer = "64KB"
+ecn_k = "128KB"
+[[spine_leaf]]
+name = "dc"
+spines = 1
+leaves = 1
+hosts_per_leaf = 1
+subnet = "10.0.0.0/24"
+uplink = "bad"
+"#,
+        );
+        assert!(bad_prof.starts_with("test.toml:4:"), "{bad_prof}");
+
+        // 6. Long generated name (>63), case-insensitive collision, unknown profile, host 2nd link, parallel link suffix
+        let long_name = format!(
+            "[[spine_leaf]]\nname=\"{}\"\nspines=1\nleaves=1\nhosts_per_leaf=1\nsubnet=\"10.0.0.0/24\"\n",
+            "x".repeat(52)
+        );
+        assert!(parse_err(&long_name).contains("invalid node name"));
+        assert!(parse_err("[[spine_leaf]]\nname=\"dc\"\nspines=1\nleaves=1\nhosts_per_leaf=1\nsubnet=\"10.0.0.0/24\"\n[[node]]\nname=\"DC.SPINE-1\"\nkind=\"switch\"\n").contains("duplicate node name"));
+        assert!(parse_err("[[spine_leaf]]\nname=\"dc\"\nspines=1\nleaves=1\nhosts_per_leaf=1\nsubnet=\"10.0.0.0/24\"\nuplink=\"missing\"\n").contains("unknown profile"));
+        assert!(parse_err("[[spine_leaf]]\nname=\"dc\"\nspines=1\nleaves=1\nhosts_per_leaf=1\nsubnet=\"10.0.0.0/24\"\n[[link]]\nbetween=[\"dc.leaf-1.host-1\",\"dc.spine-1\"]\n").contains("cannot have more than 1 link"));
+
+        let par = parse_ok(
+            r#"
+[[spine_leaf]]
+name = "dc"
+spines = 1
+leaves = 1
+hosts_per_leaf = 1
+subnet = "10.0.0.0/24"
+[[link]]
+between = ["dc.spine-1", "dc.leaf-1"]
+"#,
+        );
+        assert_eq!(par.ports[0].name, "dc.leaf-1->dc.spine-1#0");
+        assert_eq!(par.ports[1].name, "dc.spine-1->dc.leaf-1#0");
+        assert_eq!(par.ports[4].name, "dc.spine-1->dc.leaf-1#1");
+        assert_eq!(par.ports[5].name, "dc.leaf-1->dc.spine-1#1");
+
+        // 7. resolve_link
+        let single_link_id = par.resolve_link("dc.leaf-1.host-1", "dc.leaf-1", None).unwrap();
+        assert_eq!(single_link_id, par.resolve_link("dc.leaf-1", "dc.leaf-1.host-1", Some(0)).unwrap());
+        assert_eq!(par.links[single_link_id].parallel_idx, None);
+        assert!(par.resolve_link("dc.leaf-1.host-1", "dc.leaf-1", Some(1)).is_err());
+        assert!(par.resolve_link("dc.leaf-1", "dc.spine-1", None).unwrap_err().contains("multiple parallel links"));
+        let l0 = par.resolve_link("dc.leaf-1", "dc.spine-1", Some(0)).unwrap();
+        let l1 = par.resolve_link("dc.spine-1", "dc.leaf-1", Some(1)).unwrap();
+        assert_ne!(l0, l1);
+        assert_eq!(par.links[l0].parallel_idx, Some(0));
+        assert_eq!(par.links[l1].parallel_idx, Some(1));
+        assert!(par.resolve_link("dc.leaf-1", "dc.spine-1", Some(2)).is_err());
+        assert!(par.resolve_link("dc.leaf-1.host-1", "dc.spine-1", None).is_err());
+        assert!(par.resolve_link("nope", "dc.spine-1", None).is_err());
     }
 }

@@ -184,7 +184,10 @@ impl Port {
         self.epoch
     }
 
-    #[allow(dead_code)]
+    pub fn is_down(&self) -> bool {
+        self.down
+    }
+
     pub fn set_down(&mut self, down: bool) {
         if down && !self.down {
             self.epoch = self.epoch.wrapping_add(1);
