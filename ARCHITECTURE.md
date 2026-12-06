@@ -27,7 +27,7 @@ netsim up [topo.toml]                          foreground; Ctrl-C = clean teardo
 └─ engine process (unprivileged user, exclusive cgroup scope/netsim/<sim>-<rid>/)
    ├─ main thread (engine loop)                epoll over TUNs, timerfd, ctrl_efd, signalfd; no async, no locks
    ├─ control thread (tokio current_thread)    Unix control.sock, HTTP GUI + /metrics + /api/events SSE, 4 Hz sampler
-   ├─ service-sup thread (std::thread)         spawns internal single-threaded `netsim __service-exec` helpers (<= 16 concurrent)
+   ├─ service-sup thread (std::thread)         spawns internal single-threaded `netsim __service-exec` helpers (<= 16 concurrent; PID 1 ns shim under `--no-cgroup`)
    ├─ gateway thread(s) (optional)             rootless NAT TCP/UDP/DNS/ICMP bridge per `kind = "gateway"`
    └─ event-writer thread (optional)           drains bounded 4096-entry channel to `0o600` JSONL file
 
@@ -53,9 +53,11 @@ Run directory (`$XDG_RUNTIME_DIR/netsim/<sim>/` or `/tmp/netsim-<uid>/<sim>/`) h
 5. **Start threads & engine:** Spawn `control` thread (wait for reactor readiness), optional `gateway` threads, optional `service-sup` thread (waits for `engine_ready`), then run `Engine::run` on the main thread, emit `sim_up`, print the ready banner, and release `service-sup`.
 
 ### Ordered Teardown Sequence
-1. `Engine::teardown` stops accepting execs, signals `sup_wake` shutdown, flushes/closes pcap taps (`pcap_stopped`), clears in-flight heap, and closes all TUN/netns FDs in parallel.
-2. `service_sup.shutdown_and_join()` cancels timers/probes, sends `SIGTERM` to `-pgid` across all active services with one shared `500 ms` grace deadline, then `SIGKILL`s and blocking-reaps all children.
-3. `shutdown_tx` signals `control` thread (closes Unix/HTTP/SSE listeners and drains clients) and joins it.
+1. `Engine::teardown` stops accepting execs, signals `sup_wake` shutdown, flushes/closes pcap taps (`pcap_stopped`), publishes final machine watch/events, clears in-flight heap, shuts down any `gateway` workers, closes `timerfd`/`epfd`, and closes all TUN/netns FDs in parallel.
+2. `service_sup.shutdown_and_join()` cancels timers/probes and terminates all active services against one shared `500 ms` monotonic grace deadline:
+   - **Cgroup v2 (direct) services:** sends `SIGTERM` to `-pgid` (preserving `-pgid` even if the leader already exited), then `SIGKILL` at the deadline and blocking-reaps children (with `gen-<epoch>/cgroup.kill` as final backstop).
+   - **`--no-cgroup` (`CLONE_NEWPID`) services:** sends `STOP` over each PID 1 init's exclusive control socket (running `kill(-1, SIGTERM)` inside the service PID namespace), escalates at the shared `500 ms` deadline so PID 1 exits and the kernel atomically `SIGKILL`s every remaining descendant, and waits for init teardown before returning.
+3. `shutdown_tx` signals `control` thread (closes Unix/HTTP/SSE listeners and drains clients), joins it, and closes `ctrl_efd`.
 4. `event_bus.finish_and_join(...)` marks the bus closed, reliably enqueues terminal `sim_down` via blocking send, drops the channel, flushes & joins `event-writer`.
 5. `SimCleanup::drop` kills and removes all machine/staging/sim cgroups in parallel (batch `cgroup.kill` + `populated 0` wait) and removes `run_dir/{machines,services,...}` via `remove_tree_nofollow` while holding `lock_fd`.
 
@@ -133,8 +135,8 @@ duplicate dice                            → enqueue copy through same capacity
 
 ### Scalable Embedded GUI (`src/gui.rs`, `src/gui.html`)
 - Zero-CDN single embedded HTML file (`include_str!`), read-only, strictly safe DOM (`textContent` only).
-- **Physical-link rack clustering:** Leaf-only single-NIC non-forwarding machines attached to a switch (`count >= 4`) collapse into a single rack card when `topo.nodes.length > 48` (turning a 512-machine `spine_leaf` into **36 SVG cards**), expanding/collapsing individual racks in place while preserving camera transform and exact `TopoNodeJson.machine_index` state mapping.
-- **60 fps incremental updates:** SVG elements are constructed only on topology/expansion changes; 250 ms SSE ticks mutate only strokes, widths, fills, and text in place. Includes cursor-anchored wheel zoom, 4 px threshold drag-to-pan, search-and-focus (nodes/IPs/NICs/services), Services card, and incremental 50-row Live Events feed.
+- **Physical-link rack clustering & readable layout:** Leaf-only single-NIC non-forwarding machines attached to a switch (`count >= 4`) collapse into a single rack card when `topo.nodes.length > 48` (turning a 512-machine `spine_leaf` into **36 SVG cards**), expanding/collapsing individual racks in place while preserving camera transform and exact `TopoNodeJson.machine_index` state mapping. Vertical tier spacing scales dynamically (`156–340 px`) with tier width, dense topologies (`> 24` visible links) automatically thin link strokes/opacity for legibility, and `fitView()` reserves clearance above the floating bottom toolbar.
+- **60 fps incremental updates:** SVG elements are constructed only on topology/expansion changes; 250 ms SSE ticks mutate only strokes, widths, fills, and text in place. Includes cursor-anchored wheel zoom, 4 px threshold drag-to-pan, search-and-focus (nodes/IPs/NICs/services), Services card, human-readable fault duration formatting (`ns`/`us`/`ms`/`s`), and incremental 50-row Live Events feed.
 
 ---
 
@@ -152,7 +154,7 @@ src/
 ├── ns.rs          Rootless userns/subuid, parallel netns/utsns/TUN setup, cgroup v2, teardown
 ├── netlink.rs     Pure-Rust rtnetlink encoder/parser (links, addresses, routes, RTNH_F_ONLINK)
 ├── gateway.rs     Zero-crate rootless host/NAT gateway (TCP/UDP/DNS/ICMP + destination policy)
-├── service.rs     Declarative [[service]] supervisor, __service-exec helper, ready_tcp, log tail
+├── service.rs     Declarative [[service]] supervisor, __service-exec + CLONE_NEWPID shim, ready_tcp, log tail
 ├── control.rs     Tokio Unix control server, SCM_RIGHTS exec, shared private-mount helper, clients
 ├── events.rs      Single-lock ordered EventBus, 0o600 JSONL writer, SSE replay/snapshot
 ├── metrics.rs     Prometheus 0.0.4 exposition formatter & label escaping
@@ -183,3 +185,5 @@ src/
 | 8 | Multi-NIC machines (`[[node.nic]]`), `ip_forward` Linux routers/firewalls, `[[node.route]]` | Done (`f5c181e`) |
 | 9 | Per-epoch private `/tmp`+`/var/run`, optional `subuid`, cgroup v2 limits/faults, NAT gateway | Done (`37b1e3b`) |
 | 10 | Declarative `[[service]]` runner, Prometheus `/metrics`, JSONL + SSE events, scalable GUI | Done (`f7d2d7a`) |
+| 10.5 | Strict `--no-cgroup` per-service `CLONE_NEWPID` PID 1 containment & service teardown fixes | Done (`a663972`) |
+| Release | Branding, GUI layout polish, live-verified examples, docs & verified GCP (`c3`/`n2`) benchmarks | Done (`1a91a7e`) |
