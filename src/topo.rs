@@ -19,6 +19,77 @@ pub(crate) const MAX_NODES: usize = 4_096;
 pub(crate) const MAX_SWITCHES: usize = 512;
 pub(crate) const MAX_LINKS: usize = 16_384;
 pub(crate) const MAX_ROUTE_ENTRIES: usize = 262_144;
+pub(crate) const DEFAULT_MAX_INFLIGHT_BYTES: u64 = 67_108_864; // 64 MiB
+pub(crate) const DEFAULT_MAX_INFLIGHT_PKTS: u64 = 65_536;
+pub(crate) const DEFAULT_MAX_ACTIVE_FAULTS: usize = 4_096;
+pub(crate) const DEFAULT_MAX_PCAP_TAPS: usize = 16;
+pub(crate) const DEFAULT_MAX_CLIENTS: usize = 64;
+pub(crate) const DEFAULT_MAX_HTTP_CONNS: usize = 64;
+pub(crate) const DEFAULT_MAX_SSE_CLIENTS: usize = 32;
+
+const ABS_MAX_NODES: i64 = 100_000;
+const ABS_MAX_SWITCHES: i64 = 65_535;
+const ABS_MAX_LINKS: i64 = 500_000;
+const ABS_MAX_ROUTE_ENTRIES: i64 = 10_000_000;
+const ABS_MAX_INFLIGHT_BYTES: u64 = 68_719_476_736; // 64 GiB
+const ABS_MAX_INFLIGHT_PKTS: i64 = 10_000_000;
+const ABS_MAX_ACTIVE_FAULTS: i64 = 65_536;
+const ABS_MAX_PCAP_TAPS: i64 = 256;
+const ABS_MAX_CLIENTS: i64 = 4_096;
+const ABS_MAX_HTTP_CONNS: i64 = 4_096;
+const ABS_MAX_SSE_CLIENTS: i64 = 4_096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Limits {
+    pub max_nodes: usize,
+    pub max_switches: usize,
+    pub max_links: usize,
+    pub max_route_entries: usize,
+    pub max_inflight_bytes: u64,
+    pub max_inflight_pkts: u64,
+    pub max_active_faults: usize,
+    pub max_pcap_taps: usize,
+    pub max_clients: usize,
+    pub max_http_conns: usize,
+    pub max_sse_clients: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_nodes: MAX_NODES,
+            max_switches: MAX_SWITCHES,
+            max_links: MAX_LINKS,
+            max_route_entries: MAX_ROUTE_ENTRIES,
+            max_inflight_bytes: DEFAULT_MAX_INFLIGHT_BYTES,
+            max_inflight_pkts: DEFAULT_MAX_INFLIGHT_PKTS,
+            max_active_faults: DEFAULT_MAX_ACTIVE_FAULTS,
+            max_pcap_taps: DEFAULT_MAX_PCAP_TAPS,
+            max_clients: DEFAULT_MAX_CLIENTS,
+            max_http_conns: DEFAULT_MAX_HTTP_CONNS,
+            max_sse_clients: DEFAULT_MAX_SSE_CLIENTS,
+        }
+    }
+}
+
+pub(crate) fn compute_needed_fds(
+    open: usize,
+    machines: usize,
+    max_clients: usize,
+    max_http_conns: usize,
+    no_gui: bool,
+) -> usize {
+    let gui_fds = if no_gui { 0 } else { max_http_conns };
+    // 3 persistent fds/machine (tun, netns, utsns)
+    // + 4 fds/control client (1 unix socket + up to 3 temp dup'd ns fds on exec_attach)
+    // + gui_fds (HTTP/SSE sockets)
+    // + 128 runtime reserve (listeners, lock, userns, signalfd, eventfd, epoll, timerfd,
+    //   tokio reactor, accept transients, setup_machine pipes & /proc reads)
+    open.saturating_add(machines.saturating_mul(3))
+        .saturating_add(max_clients.saturating_mul(4))
+        .saturating_add(gui_fds)
+        .saturating_add(128)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeKind {
@@ -106,6 +177,7 @@ pub struct Topology {
     pub dns_machine: Option<usize>,
     pub legacy_banner: bool,
     pub legacy_router_ip: [u8; 4],
+    pub limits: Limits,
     pub nodes: Vec<NodeSpec>,
     pub machines: Vec<MachineSpec>,
     pub switches: Vec<SwitchSpec>,
@@ -154,6 +226,7 @@ impl Topology {
             dns_machine: None,
             legacy_banner: true,
             legacy_router_ip: LEGACY_ROUTER_IP,
+            limits: Limits::default(),
             nodes: vec![
                 NodeSpec { name: "a".into(), kind: NodeKind::Machine(0), ips: vec![[10, 0, 0, 1]], tier: None },
                 NodeSpec { name: "b".into(), kind: NodeKind::Machine(1), ips: vec![[10, 0, 0, 2]], tier: None },
@@ -319,6 +392,7 @@ struct TopoRaw {
     reconverge: Option<Spanned<Scalar>>,
     gui_port: Option<Spanned<u16>>,
     ips: Option<Spanned<String>>,
+    limits: Option<Spanned<LimitsRaw>>,
     #[serde(default)]
     profile: BTreeMap<String, Spanned<ProfileRaw>>,
     #[serde(default)]
@@ -327,6 +401,22 @@ struct TopoRaw {
     node: Vec<Spanned<NodeRaw>>,
     #[serde(default)]
     link: Vec<Spanned<LinkRaw>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitsRaw {
+    max_nodes: Option<Spanned<i64>>,
+    max_switches: Option<Spanned<i64>>,
+    max_links: Option<Spanned<i64>>,
+    max_route_entries: Option<Spanned<i64>>,
+    max_inflight_bytes: Option<Spanned<Scalar>>,
+    max_inflight_pkts: Option<Spanned<i64>>,
+    max_active_faults: Option<Spanned<i64>>,
+    max_pcap_taps: Option<Spanned<i64>>,
+    max_clients: Option<Spanned<i64>>,
+    max_http_conns: Option<Spanned<i64>>,
+    max_sse_clients: Option<Spanned<i64>>,
 }
 
 #[derive(Deserialize)]
@@ -885,7 +975,153 @@ fn resolve_link_ports(
     Ok(ResolvedLink { a_node, b_node, eff_ab, eff_ba, line_start: link_start })
 }
 
+fn parse_limit_usize(
+    file: &str,
+    src: &str,
+    sp: Option<Spanned<i64>>,
+    default: usize,
+    name: &str,
+    min: i64,
+    max: i64,
+) -> Result<usize, String> {
+    let Some(sp) = sp else {
+        return Ok(default);
+    };
+    let start = sp.span().start;
+    let v = sp.into_inner();
+    if !(min..=max).contains(&v) {
+        return Err(at_err(file, src, start, &format!("limits.{name} must be in {min}..={max}, got {v}")));
+    }
+    usize::try_from(v).map_err(|_| at_err(file, src, start, &format!("limits.{name} out of range: {v}")))
+}
+
+fn parse_limit_u64(
+    file: &str,
+    src: &str,
+    sp: Option<Spanned<i64>>,
+    default: u64,
+    name: &str,
+    min: i64,
+    max: i64,
+) -> Result<u64, String> {
+    let Some(sp) = sp else {
+        return Ok(default);
+    };
+    let start = sp.span().start;
+    let v = sp.into_inner();
+    if !(min..=max).contains(&v) {
+        return Err(at_err(file, src, start, &format!("limits.{name} must be in {min}..={max}, got {v}")));
+    }
+    u64::try_from(v).map_err(|_| at_err(file, src, start, &format!("limits.{name} out of range: {v}")))
+}
+
+fn parse_limits(file: &str, src: &str, raw: Option<Spanned<LimitsRaw>>) -> Result<(Limits, Option<usize>), String> {
+    let mut lim = Limits::default();
+    let Some(sp_raw) = raw else {
+        return Ok((lim, None));
+    };
+    let limits_span = sp_raw.span().start;
+    let r = sp_raw.into_inner();
+    lim.max_nodes = parse_limit_usize(file, src, r.max_nodes, lim.max_nodes, "max_nodes", 1, ABS_MAX_NODES)?;
+    lim.max_switches = parse_limit_usize(file, src, r.max_switches, lim.max_switches, "max_switches", 0, ABS_MAX_SWITCHES)?;
+    lim.max_links = parse_limit_usize(file, src, r.max_links, lim.max_links, "max_links", 0, ABS_MAX_LINKS)?;
+    lim.max_route_entries = parse_limit_usize(
+        file,
+        src,
+        r.max_route_entries,
+        lim.max_route_entries,
+        "max_route_entries",
+        0,
+        ABS_MAX_ROUTE_ENTRIES,
+    )?;
+    if let Some(sp) = r.max_inflight_bytes {
+        let start = sp.span().start;
+        let bytes = match sp.get_ref() {
+            Scalar::Int(v) => {
+                if !(1..=ABS_MAX_INFLIGHT_BYTES as i64).contains(v) {
+                    return Err(at_err(
+                        file,
+                        src,
+                        start,
+                        &format!("limits.max_inflight_bytes must be in 1..={ABS_MAX_INFLIGHT_BYTES}, got {v}"),
+                    ));
+                }
+                u64::try_from(*v).map_err(|_| at_err(file, src, start, "limits.max_inflight_bytes out of range"))?
+            }
+            Scalar::Str(s) => {
+                let b = parse_size(s).map_err(|e| at_err(file, src, start, &e))?;
+                if !(1..=ABS_MAX_INFLIGHT_BYTES).contains(&b) {
+                    return Err(at_err(
+                        file,
+                        src,
+                        start,
+                        &format!("limits.max_inflight_bytes must be in 1..={ABS_MAX_INFLIGHT_BYTES}, got {b}"),
+                    ));
+                }
+                b
+            }
+            Scalar::Float(f) => {
+                return Err(at_err(
+                    file,
+                    src,
+                    start,
+                    &format!("limits.max_inflight_bytes must be an integer or size string (B/KB/MB/GB), got float {f}"),
+                ));
+            }
+        };
+        lim.max_inflight_bytes = bytes;
+    }
+    lim.max_inflight_pkts = parse_limit_u64(
+        file,
+        src,
+        r.max_inflight_pkts,
+        lim.max_inflight_pkts,
+        "max_inflight_pkts",
+        1,
+        ABS_MAX_INFLIGHT_PKTS,
+    )?;
+    lim.max_active_faults = parse_limit_usize(
+        file,
+        src,
+        r.max_active_faults,
+        lim.max_active_faults,
+        "max_active_faults",
+        0,
+        ABS_MAX_ACTIVE_FAULTS,
+    )?;
+    lim.max_pcap_taps = parse_limit_usize(
+        file,
+        src,
+        r.max_pcap_taps,
+        lim.max_pcap_taps,
+        "max_pcap_taps",
+        0,
+        ABS_MAX_PCAP_TAPS,
+    )?;
+    lim.max_clients = parse_limit_usize(file, src, r.max_clients, lim.max_clients, "max_clients", 1, ABS_MAX_CLIENTS)?;
+    lim.max_http_conns = parse_limit_usize(
+        file,
+        src,
+        r.max_http_conns,
+        lim.max_http_conns,
+        "max_http_conns",
+        1,
+        ABS_MAX_HTTP_CONNS,
+    )?;
+    lim.max_sse_clients = parse_limit_usize(
+        file,
+        src,
+        r.max_sse_clients,
+        lim.max_sse_clients,
+        "max_sse_clients",
+        1,
+        ABS_MAX_SSE_CLIENTS,
+    )?;
+    Ok((lim, Some(limits_span)))
+}
+
 fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, String> {
+    let (limits, limits_span) = parse_limits(file, src, raw.limits)?;
     let sim = match raw.name {
         Some(sp) => {
             if !valid_sim(sp.get_ref()) {
@@ -952,9 +1188,11 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
     let mut broadcast_ips: HashSet<[u8; 4]> = HashSet::new();
     let mut used_profiles: HashSet<String> = HashSet::new();
     let mut validated_sl: Vec<ValidatedSpineLeaf> = Vec::with_capacity(raw.spine_leaf.len());
+    let mut last_switch_or_node_span: Option<usize> = None;
 
     for sp_sl in raw.spine_leaf {
         let sl_start = sp_sl.span().start;
+        last_switch_or_node_span = Some(sl_start);
         let sl = sp_sl.into_inner();
         let name_sp = sl.name.ok_or_else(|| at_err(file, src, sl_start, "spine_leaf is missing 'name'"))?;
         let name_start = name_sp.span().start;
@@ -973,21 +1211,23 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         if spines_val < 1 {
             return Err(at_err(file, src, spines_sp.span().start, &format!("spines must be >= 1, got {spines_val}")));
         }
+        let spines = usize::try_from(spines_val)
+            .map_err(|_| at_err(file, src, spines_sp.span().start, &format!("spines out of range: {spines_val}")))?;
         let leaves_sp = sl.leaves.ok_or_else(|| at_err(file, src, sl_start, &format!("spine_leaf '{name}' is missing 'leaves'")))?;
         let leaves_val = *leaves_sp.get_ref();
         if leaves_val < 1 {
             return Err(at_err(file, src, leaves_sp.span().start, &format!("leaves must be >= 1, got {leaves_val}")));
         }
+        let leaves = usize::try_from(leaves_val)
+            .map_err(|_| at_err(file, src, leaves_sp.span().start, &format!("leaves out of range: {leaves_val}")))?;
         let hpl_sp = sl.hosts_per_leaf.ok_or_else(|| at_err(file, src, sl_start, &format!("spine_leaf '{name}' is missing 'hosts_per_leaf'")))?;
         let hpl_val = *hpl_sp.get_ref();
         if !(1..=245).contains(&hpl_val) {
             return Err(at_err(file, src, hpl_sp.span().start, &format!("hosts_per_leaf must be in 1..=245, got {hpl_val}")));
         }
+        let hosts_per_leaf = usize::try_from(hpl_val)
+            .map_err(|_| at_err(file, src, hpl_sp.span().start, &format!("hosts_per_leaf out of range: {hpl_val}")))?;
         let sub_sp = sl.subnet.ok_or_else(|| at_err(file, src, sl_start, &format!("spine_leaf '{name}' is missing 'subnet'")))?;
-
-        let spines = spines_val as usize;
-        let leaves = leaves_val as usize;
-        let hosts_per_leaf = hpl_val as usize;
 
         let block_switches = spines.checked_add(leaves)
             .ok_or_else(|| at_err(file, src, sl_start, "spine_leaf switch count overflow"))?;
@@ -1000,18 +1240,33 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
 
         total_switches = total_switches.checked_add(block_switches)
             .ok_or_else(|| at_err(file, src, sl_start, "total switch count overflow"))?;
-        if total_switches > MAX_SWITCHES {
-            return Err(at_err(file, src, sl_start, &format!("total switches {total_switches} exceeds max {MAX_SWITCHES}")));
+        if total_switches > limits.max_switches {
+            return Err(at_err(
+                file,
+                src,
+                sl_start,
+                &format!("total switches {total_switches} exceeds max {} (raise [limits].max_switches in TOML)", limits.max_switches),
+            ));
         }
         total_nodes = total_nodes.checked_add(block_nodes)
             .ok_or_else(|| at_err(file, src, sl_start, "total node count overflow"))?;
-        if total_nodes > MAX_NODES {
-            return Err(at_err(file, src, sl_start, &format!("total nodes {total_nodes} exceeds max {MAX_NODES}")));
+        if total_nodes > limits.max_nodes {
+            return Err(at_err(
+                file,
+                src,
+                sl_start,
+                &format!("total nodes {total_nodes} exceeds max {} (raise [limits].max_nodes in TOML)", limits.max_nodes),
+            ));
         }
         total_links = total_links.checked_add(block_links)
             .ok_or_else(|| at_err(file, src, sl_start, "total link count overflow"))?;
-        if total_links > MAX_LINKS {
-            return Err(at_err(file, src, sl_start, &format!("total links {total_links} exceeds max {MAX_LINKS}")));
+        if total_links > limits.max_links {
+            return Err(at_err(
+                file,
+                src,
+                sl_start,
+                &format!("total links {total_links} exceeds max {} (raise [limits].max_links in TOML)", limits.max_links),
+            ));
         }
 
         let sub = Ipv4Net::from_str(sub_sp.get_ref()).map_err(|e| {
@@ -1101,24 +1356,40 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
     }
 
     for sp_node in &raw.node {
+        last_switch_or_node_span = Some(sp_node.span().start);
         total_nodes = total_nodes.checked_add(1)
             .ok_or_else(|| at_err(file, src, sp_node.span().start, "total node count overflow"))?;
-        if total_nodes > MAX_NODES {
-            return Err(at_err(file, src, sp_node.span().start, &format!("total nodes {total_nodes} exceeds max {MAX_NODES}")));
+        if total_nodes > limits.max_nodes {
+            return Err(at_err(
+                file,
+                src,
+                sp_node.span().start,
+                &format!("total nodes {total_nodes} exceeds max {} (raise [limits].max_nodes in TOML)", limits.max_nodes),
+            ));
         }
         if sp_node.get_ref().kind.as_ref().map(|k| k.get_ref().as_str()) == Some("switch") {
             total_switches = total_switches.checked_add(1)
                 .ok_or_else(|| at_err(file, src, sp_node.span().start, "total switch count overflow"))?;
-            if total_switches > MAX_SWITCHES {
-                return Err(at_err(file, src, sp_node.span().start, &format!("total switches {total_switches} exceeds max {MAX_SWITCHES}")));
+            if total_switches > limits.max_switches {
+                return Err(at_err(
+                    file,
+                    src,
+                    sp_node.span().start,
+                    &format!("total switches {total_switches} exceeds max {} (raise [limits].max_switches in TOML)", limits.max_switches),
+                ));
             }
         }
     }
     for sp_link in &raw.link {
         total_links = total_links.checked_add(1)
             .ok_or_else(|| at_err(file, src, sp_link.span().start, "total link count overflow"))?;
-        if total_links > MAX_LINKS {
-            return Err(at_err(file, src, sp_link.span().start, &format!("total links {total_links} exceeds max {MAX_LINKS}")));
+        if total_links > limits.max_links {
+            return Err(at_err(
+                file,
+                src,
+                sp_link.span().start,
+                &format!("total links {total_links} exceeds max {} (raise [limits].max_links in TOML)", limits.max_links),
+            ));
         }
     }
 
@@ -1464,12 +1735,32 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         }
     }
 
-    let total_dest_ips: usize = nodes.iter().map(|n| n.ips.len()).sum();
-    let route_entries = switches.len().saturating_mul(total_dest_ips);
-    if route_entries > MAX_ROUTE_ENTRIES {
-        return Err(format!(
-            "{file}: route table budget exceeded: {} switches * {total_dest_ips} dest_ips = {route_entries} > max {MAX_ROUTE_ENTRIES}",
-            switches.len(),
+    let route_span = limits_span.or(last_switch_or_node_span).unwrap_or(0);
+    let total_dest_ips = nodes
+        .iter()
+        .try_fold(0usize, |acc, n| acc.checked_add(n.ips.len()))
+        .ok_or_else(|| at_err(file, src, route_span, "total destination IP count overflow"))?;
+    let route_entries = switches.len().checked_mul(total_dest_ips).ok_or_else(|| {
+        at_err(
+            file,
+            src,
+            route_span,
+            &format!(
+                "route table budget overflow: {} switches * {total_dest_ips} dest_ips (raise [limits].max_route_entries in TOML)",
+                switches.len()
+            ),
+        )
+    })?;
+    if route_entries > limits.max_route_entries {
+        return Err(at_err(
+            file,
+            src,
+            route_span,
+            &format!(
+                "route table budget exceeded: {} switches * {total_dest_ips} dest_ips = {route_entries} > max {} (raise [limits].max_route_entries in TOML)",
+                switches.len(),
+                limits.max_route_entries,
+            ),
         ));
     }
 
@@ -1669,6 +1960,7 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         dns_machine,
         legacy_banner: false,
         legacy_router_ip: LEGACY_ROUTER_IP,
+        limits,
         nodes,
         machines,
         switches,
@@ -2575,5 +2867,201 @@ between = ["dc.spine-1", "dc.leaf-1"]
         let bad_gui = parse_err("name = \"g\"\ngui_port = 0\n[[node]]\nname = \"a\"\nkind = \"machine\"\nip = \"10.0.0.1/24\"\n");
         assert!(bad_gui.starts_with("test.toml:2:"), "{bad_gui}");
         assert!(bad_gui.contains("gui_port"), "{bad_gui}");
+    }
+
+    #[test]
+    fn toml_limits_defaults_overrides_validation_and_hints() {
+        let def = Limits::default();
+        assert_eq!(def.max_nodes, 4_096);
+        assert_eq!(def.max_switches, 512);
+        assert_eq!(def.max_links, 16_384);
+        assert_eq!(def.max_route_entries, 262_144);
+        assert_eq!(def.max_inflight_bytes, 67_108_864);
+        assert_eq!(def.max_inflight_pkts, 65_536);
+        assert_eq!(def.max_active_faults, 4_096);
+        assert_eq!(def.max_pcap_taps, 16);
+        assert_eq!(def.max_clients, 64);
+        assert_eq!(def.max_http_conns, 64);
+        assert_eq!(def.max_sse_clients, 32);
+
+        // All overrides including size-string max_inflight_bytes
+        let t1 = parse_ok(
+            r#"
+[limits]
+max_nodes = 10000
+max_switches = 1000
+max_links = 25000
+max_route_entries = 1000000
+max_inflight_bytes = "512MB"
+max_inflight_pkts = 100000
+max_active_faults = 0
+max_pcap_taps = 0
+max_clients = 128
+max_http_conns = 256
+max_sse_clients = 64
+
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.0.1/24"
+"#,
+        );
+        assert_eq!(t1.limits.max_nodes, 10_000);
+        assert_eq!(t1.limits.max_switches, 1_000);
+        assert_eq!(t1.limits.max_links, 25_000);
+        assert_eq!(t1.limits.max_route_entries, 1_000_000);
+        assert_eq!(t1.limits.max_inflight_bytes, 512_000_000);
+        assert_eq!(t1.limits.max_inflight_pkts, 100_000);
+        assert_eq!(t1.limits.max_active_faults, 0);
+        assert_eq!(t1.limits.max_pcap_taps, 0);
+        assert_eq!(t1.limits.max_clients, 128);
+        assert_eq!(t1.limits.max_http_conns, 256);
+        assert_eq!(t1.limits.max_sse_clients, 64);
+
+        // Integer max_inflight_bytes
+        let t2 = parse_ok(
+            r#"
+[limits]
+max_inflight_bytes = 1048576
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.0.1/24"
+"#,
+        );
+        assert_eq!(t2.limits.max_inflight_bytes, 1_048_576);
+
+        // Raised limits allow >4096 nodes, >512 switches, >16384 links, >262144 routes
+        let big = parse_ok(
+            r#"
+[limits]
+max_nodes = 12000
+max_switches = 600
+max_links = 20000
+max_route_entries = 5000000
+[[spine_leaf]]
+name = "dc"
+spines = 2
+leaves = 550
+hosts_per_leaf = 10
+subnet = "10.0.0.0/8"
+"#,
+        );
+        assert_eq!(big.switches.len(), 552);
+        assert_eq!(big.machines.len(), 5_500);
+        assert_eq!(big.nodes.len(), 6_052);
+        assert_eq!(big.links.len(), 2 * 550 + 5_500);
+
+        // Unknown field rejected with line number
+        let e_unk = parse_err("[limits]\nbogus_limit = 5\n");
+        assert!(e_unk.starts_with("test.toml:2:"), "{e_unk}");
+
+        // Float, zero, negative, out-of-range rejections with line numbers
+        let e_flt = parse_err("[limits]\nmax_inflight_bytes = 1.5\n");
+        assert!(e_flt.starts_with("test.toml:2:"), "{e_flt}");
+        assert!(e_flt.contains("float"), "{e_flt}");
+
+        let e_zero_bytes = parse_err("[limits]\nmax_inflight_bytes = 0\n");
+        assert!(e_zero_bytes.starts_with("test.toml:2:"), "{e_zero_bytes}");
+
+        let e_zero_str = parse_err("[limits]\nmax_inflight_bytes = \"0B\"\n");
+        assert!(e_zero_str.starts_with("test.toml:2:"), "{e_zero_str}");
+
+        let e_huge_bytes = parse_err("[limits]\nmax_inflight_bytes = \"69GB\"\n");
+        assert!(e_huge_bytes.starts_with("test.toml:2:"), "{e_huge_bytes}");
+
+        let e_neg = parse_err("[limits]\nmax_active_faults = -1\n");
+        assert!(e_neg.starts_with("test.toml:2:"), "{e_neg}");
+
+        let e_zero_nodes = parse_err("[limits]\nmax_nodes = 0\n");
+        assert!(e_zero_nodes.starts_with("test.toml:2:"), "{e_zero_nodes}");
+
+        let e_zero_pkts = parse_err("[limits]\nmax_inflight_pkts = 0\n");
+        assert!(e_zero_pkts.starts_with("test.toml:2:"), "{e_zero_pkts}");
+
+        let e_zero_clients = parse_err("[limits]\nmax_clients = 0\n");
+        assert!(e_zero_clients.starts_with("test.toml:2:"), "{e_zero_clients}");
+
+        let e_over_taps = parse_err("[limits]\nmax_pcap_taps = 257\n");
+        assert!(e_over_taps.starts_with("test.toml:2:"), "{e_over_taps}");
+
+        // Lowered limits reject with [limits] hint
+        let e_low_nodes = parse_err(
+            r#"
+[limits]
+max_nodes = 1
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.0.1/24"
+[[node]]
+name = "b"
+kind = "machine"
+ip = "10.0.0.2/24"
+"#,
+        );
+        assert!(e_low_nodes.starts_with("test.toml:8:"), "{e_low_nodes}");
+        assert!(e_low_nodes.contains("raise [limits].max_nodes in TOML"), "{e_low_nodes}");
+
+        let e_low_sw = parse_err(
+            r#"
+[limits]
+max_switches = 0
+[[node]]
+name = "s1"
+kind = "switch"
+"#,
+        );
+        assert!(e_low_sw.starts_with("test.toml:4:"), "{e_low_sw}");
+        assert!(e_low_sw.contains("raise [limits].max_switches in TOML"), "{e_low_sw}");
+
+        let e_low_links = parse_err(
+            r#"
+[limits]
+max_links = 0
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.0.1/24"
+[[node]]
+name = "b"
+kind = "machine"
+ip = "10.0.0.2/24"
+[[link]]
+between = ["a", "b"]
+"#,
+        );
+        assert!(e_low_links.starts_with("test.toml:12:"), "{e_low_links}");
+        assert!(e_low_links.contains("raise [limits].max_links in TOML"), "{e_low_links}");
+
+        // Route budget error includes source line and [limits] hint (with and without [limits] set)
+        let e_rt_no_lim = parse_err(
+            r#"
+[[spine_leaf]]
+name = "a"
+spines = 10
+leaves = 390
+hosts_per_leaf = 2
+subnet = "10.0.0.0/8"
+"#,
+        );
+        assert!(e_rt_no_lim.starts_with("test.toml:2:"), "{e_rt_no_lim}");
+        assert!(e_rt_no_lim.contains("raise [limits].max_route_entries in TOML"), "{e_rt_no_lim}");
+
+        let e_rt_with_lim = parse_err(
+            r#"
+[limits]
+max_route_entries = 1
+[[node]]
+name = "s1"
+kind = "switch"
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.0.1/24"
+"#,
+        );
+        assert!(e_rt_with_lim.starts_with("test.toml:2:"), "{e_rt_with_lim}");
+        assert!(e_rt_with_lim.contains("raise [limits].max_route_entries in TOML"), "{e_rt_with_lim}");
     }
 }

@@ -15,7 +15,7 @@ use tokio::net::UnixStream;
 use tokio::sync::{Notify, Semaphore, oneshot, watch};
 
 use crate::gui::server::{
-    GuiAppState, GuiFrame, GuiSnapshot, MAX_SSE_CLIENTS, run_http_server, run_sampler,
+    GuiAppState, GuiFrame, GuiSnapshot, run_http_server, run_sampler,
 };
 use crate::gui::{RawStatsSample, StatsSamplerState, TopologyJson, format_watch_frame};
 use crate::ns::{reexec, signal_pending};
@@ -156,7 +156,25 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 const PROBE_MAX_LINE: usize = 4096;
 const MAX_REQ_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
-const MAX_CONCURRENT_CLIENTS: usize = 64;
+#[cfg_attr(not(test), allow(dead_code))]
+const MAX_CONCURRENT_CLIENTS: usize = crate::topo::DEFAULT_MAX_CLIENTS;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ControlLimits {
+    pub max_clients: usize,
+    pub max_http_conns: usize,
+    pub max_sse_clients: usize,
+}
+
+impl Default for ControlLimits {
+    fn default() -> Self {
+        ControlLimits {
+            max_clients: crate::topo::DEFAULT_MAX_CLIENTS,
+            max_http_conns: crate::topo::DEFAULT_MAX_HTTP_CONNS,
+            max_sse_clients: crate::topo::DEFAULT_MAX_SSE_CLIENTS,
+        }
+    }
+}
 
 #[repr(C, align(8))]
 struct CmsgBuf([u8; 64]);
@@ -169,7 +187,8 @@ pub(crate) fn serve(
     mut shutdown_rx: watch::Receiver<bool>,
     ctrl_efd: i32,
     req_tx: Sender<CtrlMsg>,
-    topo_json: Arc<TopologyJson>,
+    topo_json: Option<Arc<TopologyJson>>,
+    limits: ControlLimits,
     ready_tx: std::sync::mpsc::SyncSender<Res<()>>,
 ) {
     let rt = match tokio::runtime::Builder::new_current_thread()
@@ -227,26 +246,30 @@ pub(crate) fn serve(
             }));
 
             let topo_str = Arc::new(
-                serde_json::to_string(&*topo_json).unwrap_or_else(|_| "{}".to_string()),
+                topo_json
+                    .as_deref()
+                    .and_then(|t| serde_json::to_string(t).ok())
+                    .unwrap_or_else(|| "{}".to_string()),
             );
             let app_state = GuiAppState {
                 topo_json: topo_str,
-                sse_sem: Arc::new(Semaphore::new(MAX_SSE_CLIENTS)),
+                sse_sem: Arc::new(Semaphore::new(limits.max_sse_clients)),
                 active_sse,
                 wake_sampler,
                 frame_rx,
                 shutdown_rx: shutdown_rx.clone(),
             };
             let h_shutdown = shutdown_rx.clone();
+            let max_http_conns = limits.max_http_conns;
             http_handle = Some(tokio::spawn(async move {
-                run_http_server(tcp_listener, app_state, h_shutdown).await;
+                run_http_server(tcp_listener, app_state, max_http_conns, h_shutdown).await;
             }));
         }
 
         // Listeners are registered on tokio's reactor; ready banner may now be printed.
         let _ = ready_tx.send(Ok(()));
 
-        let ctrl_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CLIENTS));
+        let ctrl_sem = Arc::new(Semaphore::new(limits.max_clients));
         let mut tasks = tokio::task::JoinSet::new();
 
         loop {
@@ -269,9 +292,15 @@ pub(crate) fn serve(
                                 });
                             }
                             Err(_) => {
-                                let _ = stream.try_write(
-                                    br#"{"ok":false,"error":"too many concurrent control connections"}\n"#,
-                                );
+                                let msg = b"{\"ok\":false,\"error\":\"too many concurrent control connections\"}\n";
+                                let _ = unsafe {
+                                    libc::send(
+                                        stream.as_raw_fd(),
+                                        msg.as_ptr().cast(),
+                                        msg.len(),
+                                        libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                                    )
+                                };
                                 drop(stream);
                             }
                         },
@@ -1060,6 +1089,9 @@ fn read_frame(fd: i32) -> Res<(Value, Vec<OwnedFd>)> {
         buf.extend_from_slice(&tmp[..r as usize]);
         if let Some(rel) = buf[prev_len..].iter().position(|&b| b == b'\n') {
             let nl = prev_len + rel;
+            if nl > MAX_REPLY_BYTES {
+                return Err("reply too large".into());
+            }
             let v: Value =
                 serde_json::from_slice(&buf[..nl]).map_err(|e| format!("bad reply: {e}"))?;
             if !v.get("ok").and_then(|o| o.as_bool()).unwrap_or(false) {
@@ -1598,6 +1630,7 @@ fn mount_path(source: Option<&str>, target: &str, flags: libc::c_ulong) -> Res<(
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+    use crate::gui::server::MAX_SSE_CLIENTS;
 
     fn open_fd_count() -> usize {
         std::fs::read_dir("/proc/self/fd").unwrap().count()
@@ -1905,7 +1938,16 @@ mod tests {
         });
 
         let ctrl_thread = std::thread::spawn(move || {
-            serve(listen_fd, None, shutdown_rx, efd_val, req_tx, topo_json, ready_tx);
+            serve(
+                listen_fd,
+                None,
+                shutdown_rx,
+                efd_val,
+                req_tx,
+                Some(topo_json),
+                ControlLimits::default(),
+                ready_tx,
+            );
         });
         ready_rx.recv().unwrap().unwrap();
 
@@ -2084,7 +2126,8 @@ mod tests {
                 shutdown_rx,
                 efd_val,
                 req_tx,
-                topo_json,
+                Some(topo_json),
+                ControlLimits::default(),
                 ready_tx,
             );
         });
@@ -2216,5 +2259,181 @@ mod tests {
             serde_json::from_slice::<RawCtrlReq>(br#"{"cmd":"fault_clear","id":7}"#).unwrap(),
             RawCtrlReq::FaultClear { id: Some(7) }
         ));
+    }
+
+    #[test]
+    fn lowered_max_clients_rejects_with_valid_json_and_recovers() {
+        let _fd_guard = crate::test_fd_lock();
+        let dir = std::env::temp_dir().join(format!("netsim-maxcli-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("control.sock");
+        let listen_fd = {
+            let p = CString::new(sock_path.to_str().unwrap()).unwrap();
+            let fd = unsafe {
+                libc::socket(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                    0,
+                )
+            };
+            assert!(fd >= 0);
+            let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    p.as_ptr().cast::<u8>(),
+                    addr.sun_path.as_mut_ptr().cast::<u8>(),
+                    p.as_bytes().len(),
+                );
+            }
+            assert_eq!(
+                unsafe {
+                    libc::bind(
+                        fd,
+                        &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                        std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+                    )
+                },
+                0
+            );
+            assert_eq!(unsafe { libc::listen(fd, 16) }, 0);
+            fd
+        };
+
+        let ctrl_efd_raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        let ctrl_efd = unsafe { OwnedFd::from_raw_fd(ctrl_efd_raw) };
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<CtrlMsg>();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let stop_eng = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_eng2 = Arc::clone(&stop_eng);
+        let efd_val = ctrl_efd.as_raw_fd();
+
+        let eng_thread = std::thread::spawn(move || {
+            while !stop_eng2.load(Ordering::Acquire) {
+                let mut b = [0u8; 8];
+                let _ = unsafe { libc::read(efd_val, b.as_mut_ptr().cast(), 8) };
+                while let Ok(msg) = req_rx.try_recv() {
+                    match msg {
+                        CtrlMsg::Rpc { req: CtrlReq::Info, rsp_tx } => {
+                            let _ = rsp_tx.send(CtrlRsp::json(&json!({ "ok": true })));
+                        }
+                        CtrlMsg::Rpc { req: CtrlReq::ExecBegin { .. }, rsp_tx } => {
+                            let _ = rsp_tx.send(CtrlRsp::json(&json!({
+                                "ok": true,
+                                "run_id": "rid",
+                                "machine_epoch": 0,
+                            })));
+                        }
+                        _ => {}
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let limits = ControlLimits { max_clients: 2, max_http_conns: 4, max_sse_clients: 2 };
+        let ctrl_thread = std::thread::spawn(move || {
+            serve(listen_fd, None, shutdown_rx, efd_val, req_tx, None, limits, ready_tx);
+        });
+        ready_rx.recv().unwrap().unwrap();
+
+        // Hold 2 concurrent clients open via exec_begin (stays in handle_unix_client for exec_attach)
+        let mut c1 = std::os::unix::net::UnixStream::connect(&sock_path).unwrap();
+        let mut c2 = std::os::unix::net::UnixStream::connect(&sock_path).unwrap();
+        c1.write_all(b"{\"cmd\":\"exec_begin\",\"machine\":\"a\"}\n").unwrap();
+        c2.write_all(b"{\"cmd\":\"exec_begin\",\"machine\":\"a\"}\n").unwrap();
+        let mut br1 = BufferedReader::new(&mut c1);
+        let mut br2 = BufferedReader::new(&mut c2);
+        let l1 = br1.read_line_nl(4096).unwrap();
+        let l2 = br2.read_line_nl(4096).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&l1).unwrap()["ok"], true);
+        assert_eq!(serde_json::from_slice::<Value>(&l2).unwrap()["ok"], true);
+
+        // 3rd concurrent client is rejected with newline-terminated JSON error
+        let mut c3 = std::os::unix::net::UnixStream::connect(&sock_path).unwrap();
+        c3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut raw = Vec::new();
+        c3.read_to_end(&mut raw).unwrap();
+        assert!(raw.ends_with(b"\n"), "missing newline terminator: {:?}", String::from_utf8_lossy(&raw));
+        let v3: Value = serde_json::from_slice(&raw[..raw.len() - 1]).unwrap();
+        assert_eq!(v3["ok"], false);
+        assert!(v3["error"].as_str().unwrap().contains("too many concurrent"));
+        drop(c3);
+
+        // Drop c1 -> permit recovers -> new client succeeds
+        drop(c1);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut c4 = std::os::unix::net::UnixStream::connect(&sock_path).unwrap();
+            c4.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let _ = c4.write_all(b"{\"cmd\":\"info\"}\n");
+            let mut br4 = BufferedReader::new(&mut c4);
+            if let Ok(line4) = br4.read_line_nl(4096) {
+                let v4: Value = serde_json::from_slice(&line4).unwrap();
+                if v4["ok"] == true {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "permit did not recover");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(c2);
+
+        let _ = shutdown_tx.send(true);
+        ctrl_thread.join().unwrap();
+        stop_eng.store(true, Ordering::Release);
+        eng_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_frame_enforces_exact_max_reply_bytes_boundary() {
+        let _fd_guard = crate::test_fd_lock();
+        let prefix = b"{\"ok\":true,\"data\":\"";
+        let suffix = b"\"}\n";
+
+        // 1. Exact MAX_REPLY_BYTES (excluding '\n') succeeds
+        let exact_fill = MAX_REPLY_BYTES - prefix.len() - (suffix.len() - 1);
+        let mut fds = [0i32; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
+            0
+        );
+        let rfd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wfd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let writer = std::thread::spawn(move || {
+            let mut msg = Vec::with_capacity(MAX_REPLY_BYTES + 1);
+            msg.extend_from_slice(prefix);
+            msg.resize(prefix.len() + exact_fill, b'a');
+            msg.extend_from_slice(suffix);
+            assert_eq!(msg.len(), MAX_REPLY_BYTES + 1);
+            write_all(wfd.as_raw_fd(), &msg).unwrap();
+        });
+        let (v, _) = read_frame(rfd.as_raw_fd()).unwrap();
+        writer.join().unwrap();
+        assert_eq!(v["data"].as_str().unwrap().len(), exact_fill);
+
+        // 2. MAX_REPLY_BYTES + 1 (excluding '\n') with newline is rejected as reply too large
+        let over_fill = exact_fill + 1;
+        let mut fds2 = [0i32; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds2.as_mut_ptr()) },
+            0
+        );
+        let rfd2 = unsafe { OwnedFd::from_raw_fd(fds2[0]) };
+        let wfd2 = unsafe { OwnedFd::from_raw_fd(fds2[1]) };
+        let writer2 = std::thread::spawn(move || {
+            let mut msg = Vec::with_capacity(MAX_REPLY_BYTES + 2);
+            msg.extend_from_slice(prefix);
+            msg.resize(prefix.len() + over_fill, b'b');
+            msg.extend_from_slice(suffix);
+            assert_eq!(msg.len(), MAX_REPLY_BYTES + 2);
+            let _ = write_all(wfd2.as_raw_fd(), &msg);
+        });
+        let err = read_frame(rfd2.as_raw_fd()).unwrap_err();
+        writer2.join().unwrap();
+        assert!(err.contains("reply too large"), "{err}");
     }
 }

@@ -5,7 +5,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::topo::{Topology, fmt_ip};
+use crate::topo::{Limits, Topology, compute_needed_fds, fmt_ip};
 use crate::io_err;
 
 pub(crate) struct Config {
@@ -97,6 +97,8 @@ impl Drop for SimCleanup {
             }
             if let Some(rd) = self.run_dir.take() {
                 let _ = std::fs::remove_dir_all(rd.join("machines"));
+                let _ = std::fs::remove_file(rd.join("hosts"));
+                let _ = std::fs::remove_file(rd.join("resolv.conf"));
                 let _ = std::fs::remove_file(rd.join("lock"));
                 if let Err(e) = std::fs::remove_dir(&rd) {
                     eprintln!("netsim: warning: cannot remove {}: {e}", rd.display());
@@ -268,37 +270,125 @@ fn secure_dir(path: &Path, uid: u32) -> std::io::Result<()> {
     Ok(())
 }
 
-fn check_fd_limit(machines: usize) -> crate::Res<()> {
+fn read_u64_sysctl(path: &str) -> Option<u64> {
+    std::fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
+}
+
+fn needed_fds_for_up(limits: &Limits, machines: usize, no_gui: bool) -> crate::Res<(usize, libc::rlim_t)> {
     let open = std::fs::read_dir("/proc/self/fd")
         .map_err(|e| format!("/proc/self/fd: {e}"))?
         .count();
-    let needed = open + machines.saturating_mul(3) + 64;
+    let needed = compute_needed_fds(open, machines, limits.max_clients, limits.max_http_conns, no_gui);
+    let needed_rlim = libc::rlim_t::try_from(needed)
+        .map_err(|_| format!("needed fd count {needed} overflows rlim_t"))?;
+    Ok((needed, needed_rlim))
+}
+
+fn check_fd_hard_limit(limits: &Limits, machines: usize, no_gui: bool) -> crate::Res<()> {
+    let (needed, needed_rlim) = needed_fds_for_up(limits, machines, no_gui)?;
     let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } != 0 {
         return Err(format!("getrlimit(RLIMIT_NOFILE): {}", io_err(&std::io::Error::last_os_error())));
     }
-    let needed_rlim = needed as libc::rlim_t;
-    if needed_rlim > rlim.rlim_cur {
-        let target = if rlim.rlim_max == libc::RLIM_INFINITY {
-            needed_rlim
-        } else {
-            needed_rlim.min(rlim.rlim_max)
-        };
-        if target < needed_rlim {
-            return Err(format!(
-                "need {needed} open fds for {machines} machines, but RLIMIT_NOFILE hard limit is {}",
-                rlim.rlim_max
-            ));
+    if rlim.rlim_max != libc::RLIM_INFINITY && needed_rlim > rlim.rlim_max {
+        let nr_open = read_u64_sysctl("/proc/sys/fs/nr_open");
+        if let Some(nr) = nr_open {
+            if (needed as u64) > nr {
+                return Err(format!(
+                    "need {needed} open fds for {machines} machines, but RLIMIT_NOFILE hard limit is {} and fs.nr_open is {nr}; raise fs.nr_open (`sudo sysctl -w fs.nr_open={}`) and raise RLIMIT_NOFILE (`sudo prlimit --pid $$ --nofile={needed}:{needed}` or /etc/security/limits.conf)",
+                    rlim.rlim_max,
+                    needed.saturating_add(4096)
+                ));
+            }
         }
-        rlim.rlim_cur = target;
+        return Err(format!(
+            "need {needed} open fds for {machines} machines, but RLIMIT_NOFILE hard limit is {}; raise hard limit via `sudo prlimit --pid $$ --nofile={needed}:{needed}` or /etc/security/limits.conf (or lower [limits].max_clients / pass --no-gui)",
+            rlim.rlim_max
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_fd_limit(limits: &Limits, machines: usize, no_gui: bool) -> crate::Res<()> {
+    let (_needed, needed_rlim) = needed_fds_for_up(limits, machines, no_gui)?;
+    let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } != 0 {
+        return Err(format!("getrlimit(RLIMIT_NOFILE): {}", io_err(&std::io::Error::last_os_error())));
+    }
+    if needed_rlim > rlim.rlim_cur {
+        if rlim.rlim_max != libc::RLIM_INFINITY && needed_rlim > rlim.rlim_max {
+            check_fd_hard_limit(limits, machines, no_gui)?;
+        }
+        let old_cur = rlim.rlim_cur;
+        rlim.rlim_cur = needed_rlim;
         if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) } != 0 {
             return Err(format!(
-                "setrlimit(RLIMIT_NOFILE, {target}): {}",
+                "setrlimit(RLIMIT_NOFILE, {needed_rlim}): {}",
                 io_err(&std::io::Error::last_os_error())
+            ));
+        }
+        let hard_str = if rlim.rlim_max == libc::RLIM_INFINITY {
+            "unlimited".to_string()
+        } else {
+            rlim.rlim_max.to_string()
+        };
+        eprintln!("netsim: raised RLIMIT_NOFILE soft limit {old_cur} -> {needed_rlim} (hard={hard_str})");
+    }
+    Ok(())
+}
+
+fn check_ns_limits(machines: usize) -> crate::Res<()> {
+    if read_u64_sysctl("/proc/sys/user/max_user_namespaces") == Some(0) {
+        return Err(
+            "user namespaces are disabled (user.max_user_namespaces=0); run `sudo sysctl -w user.max_user_namespaces=32768` or `netsim doctor --fix`"
+                .into(),
+        );
+    }
+    let m = machines as u64;
+    let want = m.saturating_add(1024).max(32_768);
+    if let Some(lim) = read_u64_sysctl("/proc/sys/user/max_net_namespaces") {
+        if m > lim {
+            return Err(format!(
+                "topology needs {machines} network namespaces, exceeding user.max_net_namespaces={lim}; run `sudo sysctl -w user.max_net_namespaces={want}`"
+            ));
+        }
+    }
+    if let Some(lim) = read_u64_sysctl("/proc/sys/user/max_uts_namespaces") {
+        if m > lim {
+            return Err(format!(
+                "topology needs {machines} UTS namespaces, exceeding user.max_uts_namespaces={lim}; run `sudo sysctl -w user.max_uts_namespaces={want}`"
             ));
         }
     }
     Ok(())
+}
+
+fn run_with_timeout(cmd: &mut std::process::Command, timeout: std::time::Duration) -> std::io::Result<Option<std::process::ExitStatus>> {
+    use std::os::unix::process::CommandExt;
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    let pgid = child.id() as libc::pid_t;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if std::time::Instant::now() >= deadline {
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 fn run_id() -> std::io::Result<String> {
@@ -352,33 +442,40 @@ fn cgroup_scope() -> std::io::Result<PathBuf> {
 
 pub(crate) fn up(cfg: Config) -> crate::Res<()> {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+    check_fd_hard_limit(&cfg.topo.limits, cfg.topo.machines.len(), cfg.no_gui)?;
+    check_ns_limits(cfg.topo.machines.len())?;
+
     let scoped = std::env::var_os("NETSIM_SCOPED").map(|v| v == "1").unwrap_or(false);
     if !cfg.no_cgroup && !scoped {
-        let probe = std::process::Command::new("systemd-run")
-            .args(["--user", "--scope", "-p", "Delegate=yes", "--quiet", "--", "true"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        if matches!(&probe, Ok(s) if s.success()) {
-            std::env::set_var("NETSIM_SCOPED", "1");
-            let mut argv: Vec<&OsStr> = vec![
-                OsStr::new("systemd-run"),
-                OsStr::new("--user"),
-                OsStr::new("--scope"),
-                OsStr::new("-p"),
-                OsStr::new("Delegate=yes"),
-                OsStr::new("--quiet"),
-                OsStr::new("--"),
-            ];
-            let args = self_argv();
-            argv.extend(args.iter().map(OsString::as_os_str));
-            reexec(&argv);
-        } else {
-            eprintln!("netsim: warning: no systemd user scope, running degraded; detached children of `netsim exec` will outlive Ctrl-C");
+        let mut probe_cmd = std::process::Command::new("systemd-run");
+        probe_cmd.args(["--user", "--scope", "-p", "Delegate=yes", "--quiet", "--", "true"]);
+        let probe = run_with_timeout(&mut probe_cmd, std::time::Duration::from_secs(5));
+        match probe {
+            Ok(Some(s)) if s.success() => {
+                std::env::set_var("NETSIM_SCOPED", "1");
+                let mut argv: Vec<&OsStr> = vec![
+                    OsStr::new("systemd-run"),
+                    OsStr::new("--user"),
+                    OsStr::new("--scope"),
+                    OsStr::new("-p"),
+                    OsStr::new("Delegate=yes"),
+                    OsStr::new("--quiet"),
+                    OsStr::new("--"),
+                ];
+                let args = self_argv();
+                argv.extend(args.iter().map(OsString::as_os_str));
+                reexec(&argv);
+            }
+            Ok(None) => {
+                eprintln!("netsim: warning: systemd-run probe timed out after 5s, running degraded; detached children of `netsim exec` will outlive Ctrl-C");
+            }
+            _ => {
+                eprintln!("netsim: warning: no systemd user scope, running degraded; detached children of `netsim exec` will outlive Ctrl-C");
+            }
         }
     }
 
-    check_fd_limit(cfg.topo.machines.len())?;
+    ensure_fd_limit(&cfg.topo.limits, cfg.topo.machines.len(), cfg.no_gui)?;
 
     let mut cg = SimCleanup::new();
 
@@ -443,11 +540,17 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
     let _ = std::fs::remove_file(&sock);
     cg.sock = Some(sock.clone());
 
-    for (mid, m) in cfg.topo.machines.iter().enumerate() {
-        let d = run_dir.join("machines").join(&m.name);
-        DirBuilder::new().mode(0o755).recursive(true).create(&d).map_err(|e| format!("{}: {e}", d.display()))?;
-        write_file(&d.join("hosts"), &cfg.topo.hosts_for(mid)).map_err(|e| format!("{}: {e}", d.display()))?;
-        write_file(&d.join("resolv.conf"), &cfg.topo.resolv_for(mid)).map_err(|e| format!("{}: {e}", d.display()))?;
+    write_file(&run_dir.join("resolv.conf"), &cfg.topo.resolv_for(0))
+        .map_err(|e| format!("{}/resolv.conf: {e}", run_dir.display()))?;
+    if cfg.topo.dns_machine.is_none() {
+        write_file(&run_dir.join("hosts"), &cfg.topo.hosts_for(0))
+            .map_err(|e| format!("{}/hosts: {e}", run_dir.display()))?;
+    } else {
+        for (mid, m) in cfg.topo.machines.iter().enumerate() {
+            let d = run_dir.join("machines").join(&m.name);
+            DirBuilder::new().mode(0o755).recursive(true).create(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+            write_file(&d.join("hosts"), &cfg.topo.hosts_for(mid)).map_err(|e| format!("{}: {e}", d.display()))?;
+        }
     }
 
     let mut cgroup: Option<PathBuf> = None;
@@ -509,7 +612,15 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
     }
 
     if unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0 {
-        return Err(format!("unshare(CLONE_NEWUSER): {}", io_err(&std::io::Error::last_os_error())));
+        let e = std::io::Error::last_os_error();
+        let errno = e.raw_os_error().unwrap_or(0);
+        let detail = crate::doctor::diagnose_userns_error(
+            errno,
+            read_u64_sysctl("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"),
+            read_u64_sysctl("/proc/sys/kernel/unprivileged_userns_clone"),
+            read_u64_sysctl("/proc/sys/user/max_user_namespaces"),
+        );
+        return Err(format!("unshare(CLONE_NEWUSER): {e} ({detail})"));
     }
     match OpenOptions::new().write(true).open("/proc/self/setgroups") {
         Ok(mut f) => f.write_all(b"deny").map_err(|e| format!("/proc/self/setgroups: {e}"))?,
@@ -544,11 +655,18 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
     }
 
     let ctrl_efd = eventfd()?;
-    let topo_json = std::sync::Arc::new(crate::gui::TopologyJson::from_topology(
-        &cfg.topo,
-        &rid,
-        bound_gui_port,
-    ));
+    let topo_json = gui_listener.as_ref().map(|_| {
+        std::sync::Arc::new(crate::gui::TopologyJson::from_topology(
+            &cfg.topo,
+            &rid,
+            bound_gui_port,
+        ))
+    });
+    let ctrl_limits = crate::control::ControlLimits {
+        max_clients: cfg.topo.limits.max_clients,
+        max_http_conns: cfg.topo.limits.max_http_conns,
+        max_sse_clients: cfg.topo.limits.max_sse_clients,
+    };
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     let (req_tx, req_rx) = std::sync::mpsc::channel();
@@ -560,6 +678,7 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
             ctrl_efd,
             req_tx,
             topo_json,
+            ctrl_limits,
             ready_tx,
         )
     }) {
@@ -589,8 +708,8 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
         Some(p) => format!("http://127.0.0.1:{p}"),
         None => "disabled".to_string(),
     };
-    if cfg.topo.legacy_banner {
-        println!(
+    let ready_banner = if cfg.topo.legacy_banner {
+        format!(
             "netsim: sim \"{}\" up (run_id={}, a={}, b={}, bw={}, delay={}, mtu={}, link_mtu={}, cgroup={}, gui={})",
             cfg.topo.sim,
             rid,
@@ -602,9 +721,9 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
             cfg.topo.ports[0].cfg.mtu,
             if cgroup.is_some() { "enabled" } else { "disabled" },
             gui_str
-        );
+        )
     } else {
-        println!(
+        format!(
             "netsim: sim \"{}\" up (run_id={}, machines={}, switches={}, links={}, cgroup={}, gui={})",
             cfg.topo.sim,
             rid,
@@ -613,9 +732,8 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
             cfg.topo.link_count,
             if cgroup.is_some() { "enabled" } else { "disabled" },
             gui_str
-        );
-    }
-    std::io::stdout().flush().ok();
+        )
+    };
 
     let user_fd = cg.user_ns.as_ref().map(|f| f.as_raw_fd()).unwrap_or(-1);
 
@@ -631,6 +749,7 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
             gui_port: bound_gui_port,
             cgroup_dir: cgroup,
             run_dir: run_dir.clone(),
+            ready_banner,
         },
         req_rx,
     );
@@ -669,7 +788,13 @@ const TUNSETOFFLOAD: libc::c_ulong = 0x4004_54d0;
 
 pub(crate) fn setup_machine(name: &str, ips: &[([u8; 4], u8)], mtu: usize, sig_fd: i32) -> crate::Res<Machine> {
     if unsafe { libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWUTS) } != 0 {
-        return Err(format!("unshare(net|uts) for {name}: {}", io_err(&std::io::Error::last_os_error())));
+        let e = std::io::Error::last_os_error();
+        let hint = if e.raw_os_error() == Some(libc::ENOSPC) {
+            " (per-user user.max_net_namespaces or user.max_uts_namespaces ceiling reached)"
+        } else {
+            ""
+        };
+        return Err(format!("unshare(CLONE_NEWNET | CLONE_NEWUTS) for {name}: {e}{hint}"));
     }
     let hn = CString::new(name).map_err(|_| format!("bad hostname {name}"))?;
     if unsafe { libc::sethostname(hn.as_ptr(), name.len()) } != 0 {

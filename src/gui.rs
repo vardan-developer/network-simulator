@@ -686,8 +686,10 @@ pub mod server {
     use crate::control::CtrlMsg;
     use crate::{Res, write_all};
 
-    pub const MAX_HTTP_CONNS: usize = 64;
-    pub const MAX_SSE_CLIENTS: usize = 32;
+    #[allow(dead_code)]
+    pub const MAX_HTTP_CONNS: usize = crate::topo::DEFAULT_MAX_HTTP_CONNS;
+    #[allow(dead_code)]
+    pub const MAX_SSE_CLIENTS: usize = crate::topo::DEFAULT_MAX_SSE_CLIENTS;
     const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
     const GUI_HTML: &str = include_str!("gui.html");
 
@@ -1051,9 +1053,16 @@ pub mod server {
                             );
                         }
                         Err(_) => {
-                            let _ = stream.try_write(
-                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                            );
+                            use std::os::fd::AsRawFd;
+                            let msg = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = unsafe {
+                                libc::send(
+                                    stream.as_raw_fd(),
+                                    msg.as_ptr().cast(),
+                                    msg.len(),
+                                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                                )
+                            };
                             drop(stream);
                         }
                     },
@@ -1072,11 +1081,12 @@ pub mod server {
     pub async fn run_http_server(
         listener: tokio::net::TcpListener,
         state: GuiAppState,
+        max_http_conns: usize,
         mut shutdown_rx: watch::Receiver<bool>,
     ) {
         let bounded = BoundedListener {
             inner: listener,
-            sem: Arc::new(Semaphore::new(MAX_HTTP_CONNS)),
+            sem: Arc::new(Semaphore::new(max_http_conns)),
             shutdown_rx: shutdown_rx.clone(),
         };
         let app = build_router(state);

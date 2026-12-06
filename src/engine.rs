@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -30,6 +31,7 @@ pub(crate) struct Args {
     pub gui_port: Option<u16>,
     pub cgroup_dir: Option<PathBuf>,
     pub run_dir: PathBuf,
+    pub ready_banner: String,
 }
 
 fn clock_ns() -> u64 {
@@ -269,6 +271,10 @@ pub(crate) fn run(mut args: Args, req_rx: Receiver<CtrlMsg>) -> Res<()> {
         req_rx,
     };
     e.setup()?;
+    if !e.args.ready_banner.is_empty() {
+        println!("{}", e.args.ready_banner);
+        let _ = std::io::stdout().flush();
+    }
     e.loop_()
 }
 
@@ -501,6 +507,7 @@ impl Engine {
                 "ok": true,
                 "sim": self.sim.topo.sim,
                 "run_id": self.args.run_id,
+                "pid": std::process::id(),
                 "machines": self.sim.topo.machines.len(),
                 "switches": self.sim.topo.switches.len(),
                 "links": self.sim.topo.link_count,
@@ -712,12 +719,17 @@ impl Engine {
             }
             fds.push(unsafe { OwnedFd::from_raw_fd(n) });
         }
-        let rd = self.args.run_dir.join("machines").join(machine);
+        let hosts_path = if self.sim.topo.dns_machine.is_some() {
+            self.args.run_dir.join("machines").join(machine).join("hosts")
+        } else {
+            self.args.run_dir.join("hosts")
+        };
+        let resolv_path = self.args.run_dir.join("resolv.conf");
         CtrlRsp::fds(
             json!({
                 "ok": true,
-                "hosts_path": rd.join("hosts").display().to_string(),
-                "resolv_path": rd.join("resolv.conf").display().to_string(),
+                "hosts_path": hosts_path.display().to_string(),
+                "resolv_path": resolv_path.display().to_string(),
             }),
             fds,
         )
@@ -1239,6 +1251,7 @@ mod tests {
                 gui_port: None,
                 cgroup_dir: None,
                 run_dir: PathBuf::from("/tmp/none"),
+                ready_banner: String::new(),
             },
             sim: Sim::new(topo, 64 * 1024 * 1024),
             machine_names: vec!["a".into(), "b".into()],

@@ -1,5 +1,6 @@
 #[cfg(target_os = "linux")]
 mod control;
+mod doctor;
 #[cfg(target_os = "linux")]
 mod engine;
 mod gui;
@@ -86,8 +87,8 @@ enum Cmd {
         mtu: Option<usize>,
         #[arg(long, value_name = "bytes")]
         link_mtu: Option<usize>,
-        #[arg(long, default_value_t = 67_108_864, value_name = "bytes")]
-        max_inflight_bytes: u64,
+        #[arg(long, value_name = "bytes")]
+        max_inflight_bytes: Option<u64>,
         /// Skip the systemd user scope (degraded: detached children survive Ctrl-C).
         #[arg(long)]
         no_cgroup: bool,
@@ -154,6 +155,31 @@ enum Cmd {
     },
     /// List running simulations.
     Ls,
+    /// Check Linux host compatibility, limits, and optionally benchmark this machine.
+    Doctor {
+        /// Run a quick ephemeral 2-machine RTT floor & TCP throughput benchmark.
+        #[arg(long)]
+        bench: bool,
+        /// Emit machine-readable JSON instead of human-readable output.
+        #[arg(long)]
+        json: bool,
+        /// Apply reversible kernel/module host fixes via sudo (modprobe/sysctl).
+        #[arg(long)]
+        fix: bool,
+        /// Skip interactive confirmation prompt when applying --fix.
+        #[arg(long)]
+        yes: bool,
+    },
+    #[command(hide = true, name = "__doctor-ns-probe")]
+    DoctorNsProbe,
+    #[command(hide = true, name = "__doctor-cgroup-probe")]
+    DoctorCgroupProbe,
+    #[command(hide = true, name = "__doctor-bench-worker")]
+    DoctorBenchWorker {
+        mode: String,
+        addr: Option<String>,
+        arg: Option<u64>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -426,7 +452,7 @@ fn run(cmd: Cmd) -> Res<()> {
             if gui_port == Some(0) {
                 return Err("--gui-port must be 1..=65535, got 0".into());
             }
-            let (topo, delay_s, bw_s) = if let Some(path) = topo_path {
+            let (mut topo, delay_s, bw_s) = if let Some(path) = topo_path {
                 let forbidden: [(&str, bool); 20] = [
                     ("--delay", delay.is_some()),
                     ("--delay-b2a", delay_b2a.is_some()),
@@ -560,6 +586,8 @@ fn run(cmd: Cmd) -> Res<()> {
                 (t, delay_s, bw_s)
             };
 
+            let effective_max_inflight_bytes = max_inflight_bytes.unwrap_or(topo.limits.max_inflight_bytes);
+            topo.limits.max_inflight_bytes = effective_max_inflight_bytes;
             let effective_gui_port = if no_gui { None } else { gui_port.or(topo.gui_port) };
             #[cfg(target_os = "linux")]
             {
@@ -577,7 +605,7 @@ fn run(cmd: Cmd) -> Res<()> {
                     topo,
                     delay_s,
                     bw_s,
-                    max_inflight_bytes,
+                    max_inflight_bytes: effective_max_inflight_bytes,
                     no_cgroup,
                     gui_port: effective_gui_port,
                     no_gui,
@@ -585,7 +613,7 @@ fn run(cmd: Cmd) -> Res<()> {
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = (topo, delay_s, bw_s, max_inflight_bytes, no_cgroup, effective_gui_port);
+                let _ = (topo, delay_s, bw_s, effective_max_inflight_bytes, no_cgroup, effective_gui_port);
                 Err("netsim runtime is only supported on Linux".into())
             }
         }
@@ -918,6 +946,18 @@ fn run(cmd: Cmd) -> Res<()> {
             {
                 Err("netsim runtime is only supported on Linux".into())
             }
+        }
+        Cmd::Doctor { bench, json, fix, yes } => {
+            let code = doctor::run(bench, json, fix, yes)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Cmd::DoctorNsProbe => doctor::ns_probe_main(),
+        Cmd::DoctorCgroupProbe => doctor::cgroup_probe_main(),
+        Cmd::DoctorBenchWorker { mode, addr, arg } => {
+            doctor::bench_worker_main(&mode, addr.as_deref(), arg)
         }
     }
 }

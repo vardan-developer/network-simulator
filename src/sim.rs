@@ -20,9 +20,12 @@ use crate::scenario::{
 };
 use crate::topo::{LinkDir, MachineSpec, NodeKind, Topology};
 
-pub const MAX_INFLIGHT_PKTS: u64 = 65_536;
-pub const MAX_ACTIVE_FAULTS: usize = 4_096;
-pub const MAX_PCAP_TAPS: usize = 16;
+#[allow(dead_code)]
+pub const MAX_INFLIGHT_PKTS: u64 = crate::topo::DEFAULT_MAX_INFLIGHT_PKTS;
+#[allow(dead_code)]
+pub const MAX_ACTIVE_FAULTS: usize = crate::topo::DEFAULT_MAX_ACTIVE_FAULTS;
+#[allow(dead_code)]
+pub const MAX_PCAP_TAPS: usize = crate::topo::DEFAULT_MAX_PCAP_TAPS;
 
 pub struct PcapTap {
     pub id: u64,
@@ -323,7 +326,8 @@ pub struct Sim<C> {
 }
 
 impl<C> Sim<C> {
-    pub fn new(topo: Topology, max_inflight_bytes: u64) -> Self {
+    pub fn new(mut topo: Topology, max_inflight_bytes: u64) -> Self {
+        topo.limits.max_inflight_bytes = max_inflight_bytes;
         let ports: Vec<Port> = topo
             .ports
             .iter()
@@ -428,7 +432,7 @@ impl<C> Sim<C> {
             self.ports[pid].stats.rx_bytes += len;
         }
         if self.inflight_bytes + len <= self.max_inflight_bytes
-            && self.inflight_pkts < MAX_INFLIGHT_PKTS
+            && self.inflight_pkts < self.topo.limits.max_inflight_pkts
         {
             let machine_epoch = self.machine_epoch[mid];
             self.push(SimEvent::Ingress { mid, machine_epoch, pkt }, at);
@@ -638,8 +642,11 @@ impl<C> Sim<C> {
         let (_, ports) = self.topo.resolve_link_ports(a, b, index, LinkDir::A2b)?;
         let pid = ports[0];
         self.sweep_closed_taps();
-        if self.active_tap_count >= MAX_PCAP_TAPS {
-            return Err(format!("too many active pcap captures (max {MAX_PCAP_TAPS})"));
+        if self.active_tap_count >= self.topo.limits.max_pcap_taps {
+            return Err(format!(
+                "too many active pcap captures (max {})",
+                self.topo.limits.max_pcap_taps
+            ));
         }
         let tap_id = self.next_tap_id;
         self.next_tap_id += 1;
@@ -796,8 +803,11 @@ impl<C> Sim<C> {
         ops: &mut dyn LifecycleOps,
     ) -> Result<FaultApplyResult, String> {
         validate_fault_spec(&spec, duration_ns)?;
-        if self.active_faults.len() >= MAX_ACTIVE_FAULTS {
-            return Err(format!("too many active faults (max {MAX_ACTIVE_FAULTS})"));
+        if self.active_faults.len() >= self.topo.limits.max_active_faults {
+            return Err(format!(
+                "too many active faults (max {})",
+                self.topo.limits.max_active_faults
+            ));
         }
         let expires_at = match duration_ns {
             Some(d) => Some(MonoTime(
@@ -1834,7 +1844,7 @@ impl<C> Sim<C> {
         );
         if let Some((a2, dup_pkt)) = dup {
             if self.inflight_bytes + dup_pkt.len() as u64 <= self.max_inflight_bytes
-                && self.inflight_pkts < MAX_INFLIGHT_PKTS
+                && self.inflight_pkts < self.topo.limits.max_inflight_pkts
             {
                 self.push(
                     SimEvent::Arrive {
@@ -1931,7 +1941,7 @@ impl<C> Sim<C> {
             }
             EnqueueOutcome::IcmpError(icmp) => {
                 if self.inflight_bytes + icmp.len() as u64 <= self.max_inflight_bytes
-                    && self.inflight_pkts < MAX_INFLIGHT_PKTS
+                    && self.inflight_pkts < self.topo.limits.max_inflight_pkts
                 {
                     self.push(
                         SimEvent::LocalDeliver {
@@ -2133,7 +2143,7 @@ impl<C> Sim<C> {
         at: MonoTime,
     ) {
         if self.inflight_bytes + pkt.len() as u64 > self.max_inflight_bytes
-            || self.inflight_pkts >= MAX_INFLIGHT_PKTS
+            || self.inflight_pkts >= self.topo.limits.max_inflight_pkts
         {
             self.switch_stats[sid].icmp_drop_overload += 1;
             return;
@@ -3974,5 +3984,145 @@ profile = "fast"
         assert_eq!(sim.active_pcap_taps(), 1);
         sim.pcap_stop(tap17);
         assert_eq!(sim.active_pcap_taps(), 0);
+    }
+
+    #[test]
+    fn toml_limits_enforced_in_sim() {
+        let base_toml = r#"
+[limits]
+max_inflight_bytes = 1000000
+max_inflight_pkts = 2
+max_active_faults = 0
+max_pcap_taps = 0
+
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.1.2/24"
+[[node]]
+name = "s1"
+kind = "switch"
+[[node]]
+name = "b"
+kind = "machine"
+ip = "10.0.2.2/24"
+[[link]]
+between = ["a", "s1"]
+[[link]]
+between = ["s1", "b"]
+"#;
+        let topo = Topology::parse_str("lim.toml", base_toml).unwrap();
+        // Sim::new reconciles topo.limits.max_inflight_bytes with passed argument
+        let mut sim: Sim<()> = Sim::new(topo, 123_456);
+        assert_eq!(sim.max_inflight_bytes, 123_456);
+        assert_eq!(sim.topo.limits.max_inflight_bytes, 123_456);
+
+        // 1. max_active_faults == 0 rejects before applying any side effects
+        let err_fault = sim
+            .fault_apply_with_ops(
+                FaultSpec::Down { a: "a".into(), b: "s1".into(), index: None },
+                None,
+                MonoTime(1_000),
+                &mut NoopLifecycleOps,
+            )
+            .unwrap_err();
+        assert!(err_fault.contains("max 0"), "{err_fault}");
+        assert!(sim.active_faults.is_empty());
+        assert!(!sim.ports[0].is_down());
+
+        // 2. max_pcap_taps == 0 rejects before allocating any tap
+        struct RejectSink;
+        impl PcapSink for RejectSink {
+            fn try_send_slice(&mut self, _: u32, _: u32, _: u32, _: &[u8]) -> TapSend {
+                TapSend::Sent
+            }
+            fn is_closed(&self) -> bool {
+                false
+            }
+        }
+        let err_pcap = sim
+            .pcap_start("a", "s1", None, 65535, Box::new(RejectSink))
+            .err()
+            .unwrap();
+        assert!(err_pcap.contains("max 0"), "{err_pcap}");
+        assert_eq!(sim.active_tap_count, 0);
+
+        // 3. max_inflight_pkts enforced at all 4 admission sites
+        let a_ip = [10, 0, 1, 2];
+        let b_ip = [10, 0, 2, 2];
+        let s1_ip = sim.topo.switches[0].infra_ip;
+
+        // 3a. enqueue_ingress (max_inflight_pkts = 2)
+        sim.enqueue_ingress(0, make_udp(a_ip, b_ip, 64, b"p1"), MonoTime(10_000));
+        sim.enqueue_ingress(0, make_udp(a_ip, b_ip, 64, b"p2"), MonoTime(20_000));
+        sim.enqueue_ingress(0, make_udp(a_ip, b_ip, 64, b"p3"), MonoTime(30_000));
+        assert_eq!(sim.inflight_pkts, 2);
+        assert_eq!(sim.machine_stats[0].drop_overload, 1);
+
+        // Drain those 2
+        while let Some(item) = sim.pop_event() {
+            let _ = sim.process_item(item);
+        }
+        assert_eq!(sim.inflight_pkts, 0);
+
+        // 3b. push_arrive_with_dup (dup branch) with max_inflight_pkts = 1 and 100% duplicate
+        sim.topo.limits.max_active_faults = 4;
+        sim.topo.limits.max_inflight_pkts = 1;
+        sim.fault_apply_with_ops(
+            FaultSpec::Duplicate { a: "a".into(), b: "s1".into(), index: None, dir: LinkDir::A2b, p: 1.0 },
+            None,
+            MonoTime(40_000),
+            &mut NoopLifecycleOps,
+        )
+        .unwrap();
+        let pid_a_s1 = sim.topo.machine_out_port[0].unwrap();
+        let drops_before_dup = sim.ports[pid_a_s1].stats.drop_overload;
+        sim.enqueue_ingress(0, make_udp(a_ip, b_ip, 64, b"dup"), MonoTime(50_000));
+        let item = sim.pop_event().unwrap();
+        let _ = sim.process_item(item);
+        assert_eq!(sim.ports[pid_a_s1].stats.drop_overload, drops_before_dup + 1);
+        while let Some(item) = sim.pop_event() {
+            let _ = sim.process_item(item);
+        }
+        sim.fault_clear(None, MonoTime(60_000)).unwrap();
+
+        // 3c. ingress IcmpError branch: mtu=68 on a->s1, 200B DF pkt, 1 other pkt kept inflight with limit=1
+        sim.fault_apply_with_ops(
+            FaultSpec::Mtu { a: "a".into(), b: "s1".into(), index: None, dir: LinkDir::A2b, mtu: 68 },
+            None,
+            MonoTime(70_000),
+            &mut NoopLifecycleOps,
+        )
+        .unwrap();
+        sim.topo.limits.max_inflight_pkts = 2;
+        let mut df_pkt = make_udp(a_ip, b_ip, 64, &[b'x'; 200]);
+        df_pkt[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+        df_pkt[10..12].fill(0);
+        let c = checksum(&df_pkt[..20]);
+        df_pkt[10..12].copy_from_slice(&c.to_be_bytes());
+        sim.enqueue_ingress(0, df_pkt, MonoTime(80_000));
+        sim.enqueue_ingress(1, make_udp(b_ip, a_ip, 64, b"hold"), MonoTime(90_000));
+        sim.topo.limits.max_inflight_pkts = 1;
+        let item_df = sim.pop_event().unwrap();
+        let _ = sim.process_item(item_df);
+        assert_eq!(sim.machine_stats[0].icmp_drop_overload, 1);
+        while let Some(item) = sim.pop_event() {
+            let _ = sim.process_item(item);
+        }
+        sim.fault_clear(None, MonoTime(100_000)).unwrap();
+
+        // 3d. route_and_enqueue_local (switch ICMP echo reply) with 1 other pkt kept inflight at limit=1
+        sim.topo.limits.max_inflight_pkts = 2;
+        sim.enqueue_ingress(0, make_echo(a_ip, s1_ip, 64, 1, 1), MonoTime(110_000));
+        sim.enqueue_ingress(1, make_udp(b_ip, a_ip, 64, b"hold2"), MonoTime(120_000));
+        // Pop ingress of echo -> pushes Arrive at s1 at t~111_000 (inflight_pkts becomes 2 again)
+        let it_in = sim.pop_event().unwrap();
+        let _ = sim.process_item(it_in);
+        assert_eq!(sim.inflight_pkts, 2);
+        sim.topo.limits.max_inflight_pkts = 1;
+        // Pop Arrive at s1 -> inflight_pkts is 1 (>= limit 1) -> icmp_drop_overload incremented!
+        let it_arr = sim.pop_event().unwrap();
+        let _ = sim.process_item(it_arr);
+        assert_eq!(sim.switch_stats[0].icmp_drop_overload, 1);
     }
 }
