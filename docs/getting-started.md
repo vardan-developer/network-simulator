@@ -13,6 +13,17 @@ This guide walks from a fresh Linux machine to two real Linux processes exchangi
 
 ## 1. Install and check your `PATH`
 
+**Option A — install from crates.io (recommended):**
+
+```bash
+cargo install ferro-netsim
+netsim --version
+```
+
+This builds and installs both the `netsim` CLI and the bundled `loadgen` TCP traffic generator into `~/.cargo/bin`.
+
+**Option B — build from a local git clone:**
+
 ```bash
 git clone https://github.com/vardan-developer/network-simulator.git
 cd network-simulator

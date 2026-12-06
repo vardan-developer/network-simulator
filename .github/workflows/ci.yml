@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit, integration, and docs_verify tests (zero warnings)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --all-targets
+
+      - name: Run Rustdoc examples
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --doc
+
+      - name: Build Rustdoc with warnings denied
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps
+
+  scripts:
+    name: Shell Scripts & Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check bash syntax and owned-PID cleanup hygiene
+        run: |
+          for f in scripts/*.sh; do
+            bash -n "$f"
+          done
+          for f in scripts/*.sh; do
+            if grep -n -v '^[[:space:]]*#' "$f" | grep -E '(^|[^a-zA-Z0-9_])(pkill|killall)([^a-zA-Z0-9_]|$)'; then
+              echo "ERROR: process-name kill (pkill/killall) found in $f" >&2
+              exit 1
+            fi
+          done

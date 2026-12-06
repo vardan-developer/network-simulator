@@ -165,6 +165,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
+name = "ferro-netsim"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "clap",
+ "futures-core",
+ "ipnet",
+ "libc",
+ "rand_chacha",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -340,22 +356,6 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "netsim"
-version = "0.2.0"
-dependencies = [
- "axum",
- "clap",
- "futures-core",
- "ipnet",
- "libc",
- "rand_chacha",
- "serde",
- "serde_json",
- "tokio",
- "toml",
 ]
 
 [[package]]

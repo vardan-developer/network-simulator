@@ -1,6 +1,6 @@
-//! `netsim`: rootless Linux network simulator and deterministic L3 packet engine.
+//! `ferro-netsim` (CLI binary: `netsim`): rootless Linux network simulator and deterministic L3 packet engine.
 //!
-//! `netsim` combines two cleanly separated layers:
+//! `ferro-netsim` combines two cleanly separated layers:
 //!
 //! 1. **Portable deterministic core** (compiles and tests on Linux and macOS):
 //!    - [`topo`] — TOML topology schema, spine-leaf expansion, IP allocation, and unit parsers.
@@ -25,9 +25,9 @@
 //! without requiring Linux namespaces:
 //!
 //! ```rust
-//! use netsim::port::MonoTime;
-//! use netsim::sim::Sim;
-//! use netsim::topo::Topology;
+//! use ferro_netsim::port::MonoTime;
+//! use ferro_netsim::sim::Sim;
+//! use ferro_netsim::topo::Topology;
 //!
 //! let spec = r#"
 //! name = "doctest-wan"

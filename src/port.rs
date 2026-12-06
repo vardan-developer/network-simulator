@@ -9,7 +9,7 @@
 //! # Example
 //!
 //! ```rust
-//! use netsim::port::{Framing, JitterDist, LossModel, PortConfig};
+//! use ferro_netsim::port::{Framing, JitterDist, LossModel, PortConfig};
 //!
 //! let cfg = PortConfig {
 //!     bw_bps: Some(100_000_000),

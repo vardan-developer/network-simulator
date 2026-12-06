@@ -1,509 +1,1307 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>netsim — Rootless Linux Network Simulator</title>
-  <meta name="description" content="Run unmodified Linux binaries inside isolated kernel namespaces connected by a deterministic L3 network & chaos engine — no sudo, no Docker, no VMs.">
-  <meta property="og:title" content="netsim — Rootless Linux Network Simulator">
-  <meta property="og:description" content="Real Linux namespaces, Clos ECMP routing, live fault injection, NAT gateway, declarative services, Prometheus metrics, and shared storage — completely rootless.">
-  <meta property="og:image" content="assets/social-preview.png">
-  <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>ferro-netsim — Rootless Linux network simulator. Real kernel namespaces.</title>
+  <meta name="description" content="Run unmodified Linux binaries inside isolated kernel namespaces connected by a fast, deterministic L3 network and chaos engine — no sudo, no Docker, no VMs." />
+  <meta property="og:title" content="ferro-netsim — Rootless Linux network simulator. Real kernel namespaces." />
+  <meta property="og:description" content="Isolated Linux namespaces, Clos ECMP routing, live fault injection, NAT gateway, declarative services, rootless FUSE storage, and 4 Hz SVG GUI in one Rust binary." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://vardan-developer.github.io/network-simulator/" />
+  <meta property="og:image" content="https://vardan-developer.github.io/network-simulator/assets/social-preview.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="ferro-netsim — Rootless Linux network simulator." />
+  <meta name="twitter:description" content="Real Linux binaries inside isolated kernel namespaces connected by a deterministic L3 packet & chaos engine — zero sudo, zero Docker." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2316191D'/%3E%3Cpath d='M9 22V10l14 12V10' stroke='%23F2F5F8' stroke-width='2.6' stroke-linecap='square' stroke-linejoin='miter' fill='none'/%3E%3Ccircle cx='9' cy='10' r='2.8' fill='%2322D3EE'/%3E%3Ccircle cx='23' cy='22' r='2.8' fill='%2334D399'/%3E%3C/svg%3E" />
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('netsim-theme');
+        if (t === 'dark' || t === 'light') {
+          document.documentElement.setAttribute('data-theme', t);
+        }
+      } catch (_) {}
+    })();
+  </script>
   <style>
     :root {
-      --bg: #141417;
-      --surface: #1d1d22;
-      --surface-elev: #282830;
-      --fg: #f6f4f2;
-      --muted: #b4b1af;
-      --border: rgb(255 255 255 / 0.10);
-      --border-strong: rgb(255 255 255 / 0.18);
-      --accent: #2563eb;
-      --accent-fg: #ffffff;
-      --emerald: #10b981;
-      --amber: #f59e0b;
-      --dot: rgb(255 255 255 / 0.06);
-      --radius-outer: 16px;
-      --radius-inner: 8px;
-      --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
-      --font-mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+      --bg: #16191D;
+      --surface-1: #1F242B;
+      --surface-2: #282F38;
+      --code-bg: #101317;
+      --ink: #F2F5F8;
+      --ink-2: #A6B0BD;
+      --ink-3: #7A8696;
+      --border: rgba(242, 245, 248, 0.10);
+      --border-strong: rgba(242, 245, 248, 0.20);
+      --accent: #22D3EE;
+      --accent-hover: #38E3FA;
+      --accent-soft: rgba(34, 211, 238, 0.12);
+      --accent-ink: #0B1218;
+      --emerald: #34D399;
+      --blue: #60A5FA;
+      --syn-kw: #38BDF8;
+      --syn-ty: #34D399;
+      --syn-fn: #F2F5F8;
+      --syn-str: #6EE7B7;
+      --syn-mac: #22D3EE;
+      --syn-cmt: #727E8E;
+      --syn-num: #93C5FD;
+      --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Helvetica, Arial, sans-serif;
+      --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      color-scheme: dark;
     }
 
-    html[data-theme="light"] {
-      --bg: #f3f3f3;
-      --surface: #fcfeff;
-      --surface-elev: #eaeae8;
-      --fg: #141417;
-      --muted: #4b4a48;
-      --border: rgb(0 0 0 / 0.10);
-      --border-strong: rgb(0 0 0 / 0.18);
-      --dot: rgb(0 0 0 / 0.06);
+    @media (prefers-color-scheme: light) {
+      :root:not([data-theme="dark"]) {
+        --bg: #F3F5F7;
+        --surface-1: #E7ECF0;
+        --surface-2: #DBE2E8;
+        --code-bg: #EAF0F4;
+        --ink: #0F1419;
+        --ink-2: #44505D;
+        --ink-3: #647282;
+        --border: rgba(15, 20, 25, 0.11);
+        --border-strong: rgba(15, 20, 25, 0.20);
+        --accent: #0284C7;
+        --accent-hover: #0369A1;
+        --accent-soft: rgba(2, 132, 199, 0.10);
+        --accent-ink: #F8FAFC;
+        --emerald: #059669;
+        --blue: #2563EB;
+        --syn-kw: #0369A1;
+        --syn-ty: #047857;
+        --syn-fn: #0F1419;
+        --syn-str: #0F766E;
+        --syn-mac: #0284C7;
+        --syn-cmt: #647282;
+        --syn-num: #1D4ED8;
+        color-scheme: light;
+      }
     }
 
-    * { box-sizing: border-box; }
+    :root[data-theme="light"] {
+      --bg: #F3F5F7;
+      --surface-1: #E7ECF0;
+      --surface-2: #DBE2E8;
+      --code-bg: #EAF0F4;
+      --ink: #0F1419;
+      --ink-2: #44505D;
+      --ink-3: #647282;
+      --border: rgba(15, 20, 25, 0.11);
+      --border-strong: rgba(15, 20, 25, 0.20);
+      --accent: #0284C7;
+      --accent-hover: #0369A1;
+      --accent-soft: rgba(2, 132, 199, 0.10);
+      --accent-ink: #F8FAFC;
+      --emerald: #059669;
+      --blue: #2563EB;
+      --syn-kw: #0369A1;
+      --syn-ty: #047857;
+      --syn-fn: #0F1419;
+      --syn-str: #0F766E;
+      --syn-mac: #0284C7;
+      --syn-cmt: #647282;
+      --syn-num: #1D4ED8;
+      color-scheme: light;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
 
     body {
       margin: 0;
       background: var(--bg);
-      color: var(--fg);
-      font-family: var(--font-sans);
-      line-height: 1.6;
-      -webkit-font-smoothing: antialiased;
+      color: var(--ink);
+      line-height: 1.55;
+      font-size: 16px;
     }
 
-    a { color: inherit; text-decoration: none; }
+    a {
+      color: inherit;
+      text-decoration: none;
+    }
 
-    .container {
-      max-width: 1080px;
+    :not(pre) > code {
+      font-family: var(--mono);
+      font-size: 0.88em;
+      color: var(--ink);
+      background: var(--surface-2);
+      padding: 1px 5px;
+      border-radius: 3px;
+    }
+
+    .install-pill code {
+      background: transparent;
+      padding: 0;
+      font-size: inherit;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .wrap {
+      width: 100%;
+      max-width: 1140px;
       margin: 0 auto;
       padding: 0 24px;
     }
 
     /* Header */
-    header {
-      position: sticky;
-      top: 0;
-      z-index: 20;
-      backdrop-filter: blur(12px);
-      background: color-mix(in srgb, var(--bg) 86%, transparent);
+    .topbar {
       border-bottom: 1px solid var(--border);
+      background: var(--bg);
     }
-    .nav {
+
+    .topbar-inner {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      height: 60px;
+      min-height: 60px;
       gap: 16px;
     }
+
     .brand {
-      display: flex;
+      display: inline-flex;
       align-items: center;
       gap: 10px;
-      font-family: var(--font-mono);
       font-weight: 700;
       font-size: 15px;
       letter-spacing: -0.02em;
+      white-space: nowrap;
     }
-    .brand img { width: 24px; height: 24px; display: block; }
-    .version-pill {
-      font-size: 11px;
-      font-weight: 600;
-      padding: 2px 7px;
-      border-radius: 999px;
-      background: var(--surface-elev);
-      color: var(--muted);
-      border: 1px solid var(--border);
+
+    .brand-mark {
+      width: 22px;
+      height: 22px;
+      display: block;
+      flex-shrink: 0;
     }
+
+    .brand-dot {
+      color: var(--accent);
+    }
+
+    .nav-group {
+      display: flex;
+      align-items: center;
+      gap: 22px;
+    }
+
     .nav-links {
       display: flex;
       align-items: center;
-      gap: 20px;
-      font-size: 14px;
-      color: var(--muted);
+      gap: 22px;
     }
-    .nav-links a:hover { color: var(--fg); }
+
+    .nav-link {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 500;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--ink-2);
+      padding: 6px 0;
+      transition: color 120ms ease;
+    }
+
+    .nav-link:hover {
+      color: var(--ink);
+    }
+
     .theme-btn {
-      background: var(--surface);
-      color: var(--fg);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 34px;
+      height: 34px;
+      padding: 0;
       border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 6px 10px;
-      font-family: var(--font-mono);
-      font-size: 12px;
+      border-radius: 5px;
+      background: var(--surface-1);
+      color: var(--ink-2);
       cursor: pointer;
+      transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+      flex-shrink: 0;
     }
-    .theme-btn:hover { border-color: var(--border-strong); }
+
+    .theme-btn:hover {
+      background: var(--surface-2);
+      border-color: var(--border-strong);
+      color: var(--ink);
+    }
+
+    .theme-btn svg {
+      width: 16px;
+      height: 16px;
+      stroke: currentColor;
+      stroke-width: 2.1;
+      fill: none;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .icon-sun { display: block; }
+    .icon-moon { display: none; }
+    @media (prefers-color-scheme: light) {
+      :root:not([data-theme="dark"]) .icon-sun { display: none; }
+      :root:not([data-theme="dark"]) .icon-moon { display: block; }
+    }
+    :root[data-theme="light"] .icon-sun { display: none; }
+    :root[data-theme="light"] .icon-moon { display: block; }
 
     /* Hero */
     .hero {
-      padding: 64px 0 40px;
-      background-image: radial-gradient(var(--dot) 1px, transparent 1px);
-      background-size: 20px 20px;
-      border-bottom: 1px solid var(--border);
+      padding: 48px 0 40px;
     }
-    .kicker {
+
+    .hero-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.02fr) minmax(0, 0.98fr);
+      gap: 44px;
+      align-items: center;
+    }
+
+    .eyebrow {
       display: inline-flex;
       align-items: center;
       gap: 8px;
-      font-family: var(--font-mono);
-      font-size: 12px;
-      letter-spacing: 0.04em;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 500;
+      letter-spacing: 0.08em;
       text-transform: uppercase;
-      color: var(--muted);
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 999px;
-      padding: 4px 12px;
-      margin-bottom: 20px;
+      color: var(--ink-2);
+      margin-bottom: 18px;
+      font-variant-numeric: tabular-nums;
     }
-    .kicker-dot {
+
+    .eyebrow-dot {
       width: 7px;
       height: 7px;
-      border-radius: 50%;
-      background: var(--emerald);
+      border-radius: 2px;
+      background: var(--accent);
+      flex-shrink: 0;
     }
+
     h1 {
-      margin: 0 0 16px;
-      font-size: clamp(34px, 5vw, 54px);
-      line-height: 1.08;
+      margin: 0 0 18px;
+      font-size: clamp(2.1rem, 4.1vw, 3.15rem);
+      line-height: 1.07;
       letter-spacing: -0.03em;
-      max-width: 18ch;
+      font-weight: 700;
+      text-wrap: balance;
     }
-    .hero-sub {
-      margin: 0 0 28px;
-      font-size: 18px;
-      color: var(--muted);
-      max-width: 60ch;
+
+    .hero-lead {
+      margin: 0 0 26px;
+      color: var(--ink-2);
+      font-size: 15.5px;
+      line-height: 1.62;
+      max-width: 56ch;
     }
+
+    .install-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    .install-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      height: 40px;
+      padding: 0 6px 0 12px;
+      background: var(--surface-1);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 13px;
+      color: var(--ink);
+    }
+
+    .install-pill .prompt {
+      color: var(--ink-3);
+      user-select: none;
+    }
+
+    .install-cmd {
+      user-select: all;
+      white-space: nowrap;
+    }
+
+    .copy-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 28px;
+      padding: 0 9px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: var(--surface-2);
+      color: var(--ink-2);
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: color 120ms ease, border-color 120ms ease, background 120ms ease;
+    }
+
+    .copy-btn:hover {
+      color: var(--ink);
+      border-color: var(--border-strong);
+    }
+
+    .copy-btn svg {
+      width: 13px;
+      height: 13px;
+      stroke: currentColor;
+      stroke-width: 2.1;
+      fill: none;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .copy-btn[data-state="ok"] {
+      color: var(--accent);
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .copy-btn[data-state="err"] {
+      color: var(--ink);
+      border-color: var(--border-strong);
+    }
+
     .cta-row {
       display: flex;
       flex-wrap: wrap;
-      gap: 12px;
-      margin-bottom: 36px;
+      align-items: center;
+      gap: 18px;
     }
-    .btn {
+
+    .btn-primary {
       display: inline-flex;
       align-items: center;
       gap: 8px;
-      padding: 11px 18px;
-      border-radius: 10px;
-      font-size: 14px;
+      height: 40px;
+      padding: 0 18px;
+      background: var(--accent);
+      color: var(--accent-ink);
+      border-radius: 5px;
       font-weight: 600;
-      border: 1px solid transparent;
-      cursor: pointer;
-      transition: transform 0.12s ease, border-color 0.12s ease;
-    }
-    .btn:hover { transform: translateY(-1px); }
-    .btn-primary {
-      background: linear-gradient(90deg in oklch, #2563eb, #1d4ed8);
-      color: var(--accent-fg);
-    }
-    .btn-secondary {
-      background: var(--surface);
-      color: var(--fg);
-      border-color: var(--border-strong);
+      font-size: 14px;
+      letter-spacing: -0.01em;
+      transition: background 120ms ease;
     }
 
-    /* Metrics strip */
-    .kpi-grid {
+    .btn-primary:hover {
+      background: var(--accent-hover);
+    }
+
+    .btn-primary svg {
+      width: 15px;
+      height: 15px;
+      stroke: currentColor;
+      stroke-width: 2.2;
+      fill: none;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .link-subtle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 40px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--ink-2);
+      border-bottom: 1px solid transparent;
+      transition: color 120ms ease;
+    }
+
+    .link-subtle:hover {
+      color: var(--ink);
+    }
+
+    /* Recessed Code Frame */
+    .code-frame {
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+
+    .code-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 9px 14px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-1);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--ink-2);
+    }
+
+    .code-meta {
+      color: var(--ink-3);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .code-body {
+      margin: 0;
+      padding: 15px 16px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.56;
+      tab-size: 4;
+      color: var(--ink);
+    }
+
+    .code-body .kw  { color: var(--syn-kw); }
+    .code-body .ty  { color: var(--syn-ty); }
+    .code-body .fn  { color: var(--syn-fn); }
+    .code-body .str { color: var(--syn-str); }
+    .code-body .mac { color: var(--syn-mac); }
+    .code-body .cmt { color: var(--syn-cmt); }
+    .code-body .num { color: var(--syn-num); }
+
+    .term-strip {
+      border-top: 1px solid var(--border);
+      padding: 11px 16px;
+      background: var(--bg);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      line-height: 1.62;
+      color: var(--ink-2);
+      overflow-x: auto;
+    }
+
+    .term-line {
+      white-space: nowrap;
+    }
+
+    .term-p {
+      color: var(--accent);
+      user-select: none;
+      margin-right: 6px;
+    }
+
+    .term-out {
+      color: var(--emerald);
+    }
+
+    .term-dim {
+      color: var(--ink-3);
+    }
+
+    /* Honest Status Strip */
+    .status-band {
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-1);
+    }
+
+    .status-grid {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 12px;
-      margin-bottom: 32px;
-    }
-    .kpi {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 16px 18px;
-    }
-    .kpi-val {
-      font-family: var(--font-mono);
-      font-variant-numeric: tabular-nums;
-      font-size: 24px;
-      font-weight: 700;
-      letter-spacing: -0.02em;
-      color: var(--fg);
-    }
-    .kpi-label {
-      margin-top: 4px;
-      font-size: 13px;
-      color: var(--muted);
     }
 
-    /* Preview frame with concentric radius */
-    .preview-shell {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-outer);
-      padding: 10px;
+    .status-cell {
+      padding: 14px 18px;
+      border-right: 1px solid var(--border);
     }
-    .preview-shell img {
+
+    .status-cell:first-child {
+      padding-left: 0;
+    }
+
+    .status-cell:last-child {
+      border-right: none;
+      padding-right: 0;
+    }
+
+    .status-k {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 500;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--ink-3);
+      margin-bottom: 4px;
+    }
+
+    .status-v {
+      font-size: 13px;
+      line-height: 1.42;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Architecture + Guide Band */
+    .arch-section {
+      padding: 44px 0 36px;
+    }
+
+    .arch-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
+      gap: 44px;
+      align-items: start;
+    }
+
+    .section-label {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 500;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--ink-3);
+      margin: 0 0 10px;
+    }
+
+    h2 {
+      margin: 0 0 14px;
+      font-size: 22px;
+      line-height: 1.2;
+      letter-spacing: -0.025em;
+      font-weight: 700;
+    }
+
+    .arch-copy {
+      margin: 0 0 20px;
+      color: var(--ink-2);
+      font-size: 14.5px;
+      line-height: 1.58;
+      max-width: 58ch;
+    }
+
+    .schematic-box {
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 18px 16px 14px;
+    }
+
+    .schematic-svg {
       display: block;
       width: 100%;
       height: auto;
-      aspect-ratio: 16 / 10;
-      object-fit: cover;
-      border-radius: calc(var(--radius-outer) - 10px);
-      border: 1px solid var(--border);
-    }
-    .preview-cap {
-      margin: 10px 6px 2px;
-      font-size: 13px;
-      color: var(--muted);
     }
 
-    /* Sections */
-    section {
-      padding: 52px 0;
+    .guide-list {
+      border-top: 1px solid var(--border);
+    }
+
+    .guide-item {
+      display: grid;
+      grid-template-columns: 28px minmax(0, 1fr) 16px;
+      gap: 10px;
+      align-items: baseline;
+      padding: 10px 4px;
+      border-bottom: 1px solid var(--border);
+      transition: background 120ms ease, color 120ms ease;
+    }
+
+    .guide-item:hover {
+      background: var(--surface-1);
+    }
+
+    .guide-item:hover .guide-title {
+      color: var(--accent);
+    }
+
+    .guide-num {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--ink-3);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .guide-main {
+      min-width: 0;
+    }
+
+    .guide-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--ink);
+      transition: color 120ms ease;
+    }
+
+    .guide-desc {
+      display: inline;
+      font-size: 13px;
+      color: var(--ink-3);
+      margin-left: 8px;
+    }
+
+    .guide-arrow {
+      font-family: var(--mono);
+      font-size: 13px;
+      color: var(--ink-3);
+      text-align: right;
+    }
+
+    .guide-item:hover .guide-arrow {
+      color: var(--accent);
+    }
+
+    /* Embedded GUI Preview Band */
+    .preview-section {
+      padding: 0 0 36px;
+    }
+
+    .preview-frame {
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+
+    .preview-img-wrap {
+      background: #0B0F14;
+      line-height: 0;
+    }
+
+    .preview-img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    .preview-caption {
+      padding: 11px 16px;
+      border-top: 1px solid var(--border);
+      background: var(--surface-1);
+      font-size: 12.5px;
+      color: var(--ink-2);
+      line-height: 1.5;
+    }
+
+    /* Compact Benchmarks Pointer Band */
+    .bench-section {
+      padding: 0 0 44px;
+    }
+
+    .bench-panel {
+      background: var(--surface-1);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+
+    .bench-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 13px 20px;
       border-bottom: 1px solid var(--border);
     }
-    h2 {
-      margin: 0 0 10px;
-      font-size: 24px;
-      letter-spacing: -0.02em;
-    }
-    .sec-lead {
-      margin: 0 0 24px;
-      color: var(--muted);
-      max-width: 64ch;
+
+    .bench-tag {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 500;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--ink-2);
     }
 
-    /* Code box */
-    .code-card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius-outer);
-      padding: 10px;
-    }
-    .code-head {
-      display: flex;
-      justify-content: space-between;
+    .bench-cta {
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--accent);
+      display: inline-flex;
       align-items: center;
-      padding: 4px 10px 10px;
-      font-family: var(--font-mono);
-      font-size: 12px;
-      color: var(--muted);
+      gap: 5px;
     }
-    .copy-btn {
-      background: var(--surface-elev);
-      color: var(--fg);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 4px 10px;
-      font-family: var(--font-mono);
-      font-size: 12px;
-      cursor: pointer;
-    }
-    .copy-btn:hover { border-color: var(--border-strong); }
-    pre {
-      margin: 0;
-      padding: 16px 18px;
-      background: var(--surface-elev);
-      border-radius: calc(var(--radius-outer) - 10px);
-      overflow-x: auto;
-      font-family: var(--font-mono);
-      font-size: 13px;
-      line-height: 1.65;
-      color: var(--fg);
-    }
-    .c { color: var(--muted); }
 
-    /* Guide cards */
-    .guide-grid {
+    .bench-cta:hover {
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+
+    .bench-stats {
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 14px;
-    }
-    .card {
-      display: flex;
-      flex-direction: column;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 20px;
-      transition: border-color 0.14s ease, transform 0.14s ease;
-    }
-    .card:hover {
-      border-color: var(--border-strong);
-      transform: translateY(-2px);
-    }
-    .card-tag {
-      font-family: var(--font-mono);
-      font-size: 11px;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      color: #60a5fa;
-      margin-bottom: 8px;
-    }
-    .card h3 {
-      margin: 0 0 8px;
-      font-size: 16px;
-    }
-    .card p {
-      margin: 0;
-      font-size: 14px;
-      color: var(--muted);
     }
 
-    footer {
-      padding: 28px 0 40px;
-      font-size: 13px;
-      color: var(--muted);
+    .bench-stat {
+      padding: 18px 20px;
+      border-right: 1px solid var(--border);
+    }
+
+    .bench-stat:last-child {
+      border-right: none;
+    }
+
+    .stat-num {
+      font-family: var(--mono);
+      font-size: 24px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+      margin-bottom: 4px;
+    }
+
+    .stat-label {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--ink);
+      margin-bottom: 3px;
+    }
+
+    .stat-note {
+      font-size: 12.5px;
+      line-height: 1.45;
+      color: var(--ink-2);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .bench-stat code {
+      white-space: nowrap;
+    }
+
+    /* Footer */
+    .footer {
+      border-top: 1px solid var(--border);
+      padding: 20px 0 28px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--ink-3);
+    }
+
+    .footer-inner {
       display: flex;
-      justify-content: space-between;
       flex-wrap: wrap;
-      gap: 12px;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px 24px;
     }
-    footer a:hover { color: var(--fg); text-decoration: underline; }
 
-    @media (max-width: 860px) {
-      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .guide-grid { grid-template-columns: 1fr; }
-      .nav-links .hide-sm { display: none; }
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 18px;
+    }
+
+    .footer-links a:hover {
+      color: var(--ink);
+    }
+
+    /* Responsive */
+    @media (max-width: 960px) {
+      .hero-grid,
+      .arch-grid {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 28px;
+      }
+
+      .status-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .status-cell {
+        padding: 14px 16px;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .status-cell:nth-child(odd) {
+        padding-left: 0;
+      }
+
+      .status-cell:nth-child(even) {
+        border-right: none;
+        padding-right: 0;
+      }
+
+      .status-cell:nth-last-child(-n+2) {
+        border-bottom: none;
+      }
+
+      .bench-stats {
+        grid-template-columns: minmax(0, 1fr);
+      }
+
+      .bench-stat {
+        border-right: none;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .bench-stat:last-child {
+        border-bottom: none;
+      }
+    }
+
+    @media (max-width: 640px) {
+      .wrap {
+        padding: 0 16px;
+      }
+
+      .topbar-inner {
+        flex-wrap: wrap;
+        padding: 10px 0;
+        gap: 8px;
+      }
+
+      .nav-group {
+        width: 100%;
+        justify-content: space-between;
+        gap: 12px;
+        padding-top: 8px;
+        border-top: 1px solid var(--border);
+      }
+
+      .nav-links {
+        gap: 14px;
+        flex-wrap: wrap;
+      }
+
+      .hero {
+        padding: 28px 0 28px;
+      }
+
+      .install-pill {
+        width: 100%;
+        justify-content: space-between;
+      }
+
+      .status-grid {
+        grid-template-columns: minmax(0, 1fr);
+      }
+
+      .status-cell {
+        padding: 12px 0;
+        border-right: none;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .status-cell:last-child {
+        border-bottom: none;
+      }
+
+      .guide-desc {
+        display: block;
+        margin-left: 0;
+        margin-top: 2px;
+      }
+
+      .arch-section {
+        padding: 32px 0 28px;
+      }
+
+      .bench-head {
+        padding: 12px 16px;
+      }
+
+      .bench-stat {
+        padding: 15px 16px;
+      }
     }
   </style>
 </head>
 <body>
-  <header>
-    <div class="container nav">
-      <a class="brand" href="./">
-        <img src="assets/icon.svg" alt="">
-        <span>netsim</span>
-        <span class="version-pill">v0.2.0</span>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <a class="brand" href="./" aria-label="ferro-netsim home">
+        <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="1.25" y="1.25" width="21.5" height="21.5" rx="4" fill="none" stroke="currentColor" stroke-opacity="0.24" stroke-width="1.5" />
+          <path d="M7 17V7l10 10V7" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="square" stroke-linejoin="miter" />
+          <circle cx="7" cy="7" r="2.1" fill="var(--accent)" />
+          <circle cx="17" cy="17" r="2.1" fill="var(--emerald)" />
+        </svg>
+        <span>ferro-netsim<span class="brand-dot">.</span></span>
       </a>
-      <nav class="nav-links" aria-label="Main navigation">
-        <a href="guide/getting-started.html">Getting Started</a>
-        <a class="hide-sm" href="guide/topology-reference.html">Reference</a>
-        <a class="hide-sm" href="guide/shared-storage.html">Shared Storage</a>
-        <a class="hide-sm" href="guide/benchmarks.html">Benchmarks</a>
-        <a href="https://github.com/vardan-developer/network-simulator" rel="noopener">GitHub</a>
-        <button class="theme-btn" id="theme-toggle" type="button" aria-label="Toggle color theme">Light</button>
-      </nav>
+      <div class="nav-group">
+        <nav class="nav-links" aria-label="Primary">
+          <a class="nav-link" href="./guide/">Guide</a>
+          <a class="nav-link" href="./benchmarks/">Benchmarks</a>
+          <a class="nav-link" href="https://docs.rs/ferro-netsim" rel="noopener">Docs.rs</a>
+          <a class="nav-link" href="https://github.com/vardan-developer/network-simulator" rel="noopener">GitHub</a>
+        </nav>
+        <button class="theme-btn" id="theme-toggle" type="button" aria-label="Switch color theme" title="Switch color theme">
+          <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"></path>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M20.2 14.5A8.2 8.2 0 1 1 9.5 3.8a6.5 6.5 0 0 0 10.7 10.7Z"></path>
+          </svg>
+        </button>
+      </div>
     </div>
   </header>
 
   <main>
-    <div class="hero">
-      <div class="container">
-        <div class="kicker"><span class="kicker-dot"></span>Rootless Linux Network &amp; Chaos Engine</div>
-        <h1>Real Linux binaries. Deterministic fake wires.</h1>
-        <p class="hero-sub">
-          Run unmodified <code>curl</code>, <code>nginx</code>, <code>redis</code>, <code>iptables</code>, and your own services inside isolated kernel namespaces connected by a single-threaded Rust L3 packet simulator — no <code>sudo</code>, no Docker, no VMs.
-        </p>
-        <div class="cta-row">
-          <a class="btn btn-primary" href="guide/getting-started.html">Read the Guide →</a>
-          <a class="btn btn-secondary" href="guide/">Browse All Docs</a>
-          <a class="btn btn-secondary" href="https://github.com/vardan-developer/network-simulator" rel="noopener">View on GitHub</a>
+    <section class="hero">
+      <div class="wrap hero-grid">
+        <div>
+          <div class="eyebrow">
+            <span class="eyebrow-dot" aria-hidden="true"></span>
+            <span>v0.2.0 &middot; Linux &middot; Rootless &middot; MIT</span>
+          </div>
+          <h1>Real Linux binaries. Deterministic networks.</h1>
+          <p class="hero-lead">
+            Boot isolated kernel namespaces connected by a single-threaded Rust <code>epoll</code> L3 engine&mdash;bandwidth shapers, correlated jitter, ECN, Clos ECMP routing, multi-NIC routers, rootless NAT gateway, declarative services, and FUSE shared storage with zero <code>sudo</code>, Docker, or VMs.
+          </p>
+          <div class="install-row">
+            <div class="install-pill">
+              <span><span class="prompt">$ </span><code class="install-cmd" id="install-cmd">cargo install ferro-netsim</code></span>
+              <button class="copy-btn" id="copy-btn" type="button" aria-label="Copy cargo install ferro-netsim">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="9" y="9" width="11" height="11" rx="2"></rect>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                </svg>
+                <span id="copy-label">Copy</span>
+              </button>
+            </div>
+          </div>
+          <div class="cta-row">
+            <a class="btn-primary" href="./guide/">
+              <span>Read the Guide</span>
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M5 12h14M13 6l6 6-6 6"></path>
+              </svg>
+            </a>
+            <a class="link-subtle" href="./benchmarks/">See Benchmarks &rarr;</a>
+          </div>
         </div>
 
-        <div class="kpi-grid">
-          <div class="kpi">
-            <div class="kpi-val">30.5 µs</div>
-            <div class="kpi-label">Zero-delay TCP p50 RTT floor (GCP c3)</div>
+        <div class="code-frame" aria-label="Two-node asymmetric WAN topology example">
+          <div class="code-bar">
+            <span>examples/wan_two_node.toml</span>
+            <span class="code-meta">TOML &middot; CLI: netsim</span>
           </div>
-          <div class="kpi">
-            <div class="kpi-val">35.9 Gbps</div>
-            <div class="kpi-label">4 independent simulators (MTU 9000)</div>
-          </div>
-          <div class="kpi">
-            <div class="kpi-val">8,000</div>
-            <div class="kpi-label">Simulated machines on one host</div>
-          </div>
-          <div class="kpi">
-            <div class="kpi-val">0 sudo</div>
-            <div class="kpi-label">Rootless userns, NAT &amp; FUSE storage</div>
-          </div>
-        </div>
+          <pre class="code-body"><code><span class="kw">name</span> = <span class="str">"wan-demo"</span>
+<span class="kw">seed</span> = <span class="num">42</span>
 
-        <div class="preview-shell">
-          <img src="assets/gui-preview.png" width="1280" height="800" alt="netsim embedded SVG GUI showing a 4-tier hybrid Clos fabric with NAT gateway, firewall router, live link utilization, and active link-down fault">
-          <p class="preview-cap">Embedded read-only SVG GUI (4 Hz live SSE stream): NAT gateway, multi-NIC Linux router, 2 spines, 4 leaves, collapsed host racks, live fault overlay, and supervised services.</p>
-        </div>
-      </div>
-    </div>
+<span class="mac">[profile.wan]</span>
+<span class="kw">bandwidth</span> = <span class="str">"100Mbps"</span>
+<span class="kw">latency</span>   = <span class="str">"25ms"</span>
+<span class="kw">jitter</span>    = <span class="str">"4ms"</span>
+<span class="kw">loss</span>      = <span class="str">"0.1%"</span>
+<span class="kw">buffer</span>    = <span class="str">"512KB"</span>
 
-    <section>
-      <div class="container">
-        <h2>30-Second Quickstart</h2>
-        <p class="sec-lead">Install on any Linux 5.15+ host, boot two isolated machines over a 100 Mbps / 20 ms link, and exchange real packets.</p>
-        <div class="code-card">
-          <div class="code-head">
-            <span>bash · Linux (no sudo required)</span>
-            <button class="copy-btn" id="copy-qs" type="button">Copy</button>
+<span class="mac">[[node]]</span>
+<span class="kw">name</span> = <span class="str">"office"</span>
+<span class="kw">kind</span> = <span class="str">"machine"</span>
+<span class="kw">ip</span>   = <span class="str">"10.0.1.10/24"</span>
+
+<span class="mac">[[node]]</span>
+<span class="kw">name</span> = <span class="str">"server"</span>
+<span class="kw">kind</span> = <span class="str">"machine"</span>
+<span class="kw">ip</span>   = <span class="str">"10.0.1.20/24"</span>
+
+<span class="mac">[[link]]</span>
+<span class="kw">between</span> = [<span class="str">"office"</span>, <span class="str">"server"</span>]
+<span class="kw">profile</span> = <span class="str">"wan"</span>
+<span class="kw">a_to_b</span>  = { <span class="kw">bandwidth</span> = <span class="str">"20Mbps"</span> }  <span class="cmt"># asymmetric upload</span></code></pre>
+          <div class="term-strip" aria-label="Example terminal output">
+            <div class="term-line"><span class="term-p">$</span>netsim up examples/wan_two_node.toml <span class="term-dim"># GUI :7700</span></div>
+            <div class="term-line"><span class="term-p">$</span>netsim exec office -- ping -c 2 server &nbsp;&rarr;&nbsp; <span class="term-out">50.4 ms avg</span></div>
+            <div class="term-line"><span class="term-p">$</span>netsim fault loss office server 5% --duration 10s &nbsp;&rarr;&nbsp; <span class="term-out">ok</span></div>
           </div>
-          <pre id="qs-code"><span class="c"># 1. Install release binaries and run read-only host preflight</span>
-git clone https://github.com/vardan-developer/network-simulator.git
-cd network-simulator &amp;&amp; ./scripts/install.sh
-export PATH="$HOME/.local/bin:$PATH"
-
-<span class="c"># 2. Terminal 1: boot two machines ("a" and "b") with 100 Mbps, 20 ms delay</span>
-netsim up --bw 100Mbps --delay 20ms
-
-<span class="c"># 3. Terminal 2: verify ~40 ms RTT, inject live loss, and inspect stats</span>
-netsim exec a -- ping -c 4 b
-netsim fault loss a b 5% --duration 10s
-netsim stats</pre>
         </div>
       </div>
     </section>
 
-    <section style="border-bottom: 0;">
-      <div class="container">
-        <h2>Compile-Tested Documentation</h2>
-        <p class="sec-lead">Every TOML topology, scenario block, metric name, service state, and Rust doc-test in these guides is automatically verified by CI from a single <code>docs/</code> source of truth.</p>
-        <div class="guide-grid">
-          <a class="card" href="guide/getting-started.html">
-            <div class="card-tag">01 · Start</div>
-            <h3>Getting Started</h3>
-            <p>Install, PATH setup, read-only <code>doctor</code> vs <code>doctor --fix</code>, asymmetric WAN walkthrough, and <code>--no-cgroup</code> path.</p>
-          </a>
-          <a class="card" href="guide/topology-reference.html">
-            <div class="card-tag">02 · Schema</div>
-            <h3>Topology Reference</h3>
-            <p>Profiles, multi-NIC Linux routers, single-gateway NAT with multi-path failover, <code>[[spine_leaf]]</code> Clos fabrics, and exact unit domains.</p>
-          </a>
-          <a class="card" href="guide/faults-and-chaos.html">
-            <div class="card-tag">03 · Chaos</div>
-            <h3>Faults &amp; Scenarios</h3>
-            <p>Live link cuts, flaps, throttles, burst loss, partitions, cgroup pause/crash/CPU/RAM, exact stacking rules, and timed <code>[[event]]</code> scripts.</p>
-          </a>
-          <a class="card" href="guide/services-and-observability.html">
-            <div class="card-tag">04 · Observe</div>
-            <h3>Services, Metrics &amp; GUI</h3>
-            <p>Declarative <code>[[service]]</code> probes, JSONL event streams, Prometheus 0.0.4 <code>/metrics</code>, raw-IP <code>pcap</code>, and the 4 Hz SVG GUI.</p>
-          </a>
-          <a class="card" href="guide/shared-storage.html">
-            <div class="card-tag">05 · Storage</div>
-            <h3>Shared Storage (NetFS)</h3>
-            <p>Rootless FUSE-over-TCP mounts obeying simulated latency &amp; partitions, dir-FD confinement, incarnation handles, and lock-lane isolation.</p>
-          </a>
-          <a class="card" href="guide/benchmarks.html">
-            <div class="card-tag">06 · Scale</div>
-            <h3>Benchmarks &amp; Contributing</h3>
-            <p>Historical GCP &amp; KVM measurements with exact probes, plus the Rust library API (<code>src/lib.rs</code>) and five contributor change maps.</p>
-          </a>
+    <section class="status-band" aria-label="Project status and constraints">
+      <div class="wrap status-grid">
+        <div class="status-cell">
+          <div class="status-k">Release</div>
+          <div class="status-v">Pre-1.0 (v0.2.0) &mdash; binary <code>netsim</code>, crate <code>ferro-netsim</code></div>
+        </div>
+        <div class="status-cell">
+          <div class="status-k">Targets</div>
+          <div class="status-v">Linux 5.15+ runtime (x86_64/arm64); portable core compiles on macOS</div>
+        </div>
+        <div class="status-cell">
+          <div class="status-k">Privileges</div>
+          <div class="status-v">100% rootless namespaces &mdash; zero <code>sudo</code>, Docker, or VMs</div>
+        </div>
+        <div class="status-cell">
+          <div class="status-k">Scope</div>
+          <div class="status-v">IPv4 L3 fabric (no IPv6/L2/BGP); read-only localhost HTTP GUI</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="arch-section">
+      <div class="wrap arch-grid">
+        <div>
+          <p class="section-label">Packet Pipeline</p>
+          <h2>One epoll engine, from namespace to wire.</h2>
+          <p class="arch-copy">
+            Real unmodified binaries execute inside isolated Linux namespaces while every cable, switch, queue, fault overlay, NAT gateway, and shared NetFS mount flows through <code>netsim</code>'s lock-free forwarding engine.
+          </p>
+          <div class="schematic-box">
+            <svg class="schematic-svg" viewBox="0 0 540 318" role="img" aria-label="ferro-netsim pipeline schematic: Linux namespaces and TUN devices to single-threaded epoll engine to L3 ECMP routing and link physics to services, NAT gateway, and NetFS to 4 Hz GUI, Prometheus metrics, JSONL events, and PCAP">
+              <!-- Subtle coordinate ticks -->
+              <g stroke="currentColor" stroke-opacity="0.14" stroke-width="1">
+                <line x1="20" y1="16" x2="28" y2="16" /><line x1="24" y1="12" x2="24" y2="20" />
+                <line x1="512" y1="16" x2="520" y2="16" /><line x1="516" y1="12" x2="516" y2="20" />
+                <line x1="20" y1="302" x2="28" y2="302" /><line x1="24" y1="298" x2="24" y2="306" />
+                <line x1="512" y1="302" x2="520" y2="302" /><line x1="516" y1="298" x2="516" y2="306" />
+              </g>
+
+              <!-- Vertical spine & arrows -->
+              <g stroke="currentColor" stroke-opacity="0.34" stroke-width="1.3" fill="none">
+                <line x1="176" y1="62" x2="176" y2="78" />
+                <line x1="176" y1="120" x2="176" y2="136" />
+                <line x1="176" y1="178" x2="176" y2="194" />
+                <line x1="176" y1="236" x2="176" y2="252" />
+              </g>
+              <g fill="var(--accent)">
+                <polygon points="176,78 172.5,72 179.5,72" />
+                <polygon points="176,136 172.5,130 179.5,130" />
+                <polygon points="176,194 172.5,188 179.5,188" />
+                <polygon points="176,252 172.5,246 179.5,246" />
+              </g>
+
+              <!-- Stage 1 -->
+              <rect x="28" y="20" width="296" height="42" rx="4" fill="var(--surface-1)" stroke="currentColor" stroke-opacity="0.18" stroke-width="1.1" />
+              <text x="42" y="38" fill="var(--ink-3)" font-family="var(--mono)" font-size="9.5" letter-spacing="0.08em">01 &middot; NAMESPACES</text>
+              <text x="42" y="53" fill="var(--ink)" font-family="var(--mono)" font-size="12" font-weight="600">user / net / uts / mnt + TUN</text>
+              <path d="M324 41 L354 41 L368 29 L514 29" fill="none" stroke="currentColor" stroke-opacity="0.22" stroke-width="1" />
+              <text x="514" y="25" text-anchor="end" fill="var(--ink-3)" font-family="var(--mono)" font-size="10">rtnetlink &middot; cgroup v2</text>
+
+              <!-- Stage 2 -->
+              <rect x="28" y="78" width="296" height="42" rx="4" fill="var(--surface-1)" stroke="var(--accent)" stroke-opacity="0.76" stroke-width="1.2" />
+              <rect x="28" y="78" width="3" height="42" rx="1.5" fill="var(--accent)" />
+              <text x="42" y="96" fill="var(--accent)" font-family="var(--mono)" font-size="9.5" letter-spacing="0.08em">02 &middot; PACKET ENGINE</text>
+              <text x="42" y="111" fill="var(--ink)" font-family="var(--mono)" font-size="12" font-weight="600">Single-Threaded epoll + timerfd</text>
+              <path d="M324 99 L358 99 L370 89 L514 89" fill="none" stroke="var(--accent)" stroke-opacity="0.58" stroke-width="1" />
+              <text x="514" y="85" text-anchor="end" fill="var(--ink-2)" font-family="var(--mono)" font-size="10">lock-free &middot; deterministic</text>
+
+              <!-- Stage 3 -->
+              <rect x="28" y="136" width="296" height="42" rx="4" fill="var(--surface-1)" stroke="currentColor" stroke-opacity="0.18" stroke-width="1.1" />
+              <text x="42" y="154" fill="var(--ink-3)" font-family="var(--mono)" font-size="9.5" letter-spacing="0.08em">03 &middot; L3 ROUTING &amp; PHYSICS</text>
+              <text x="42" y="169" fill="var(--ink)" font-family="var(--mono)" font-size="12" font-weight="600">Dijkstra ECMP &middot; Port Queues</text>
+              <path d="M324 157 L362 157 L374 149 L514 149" fill="none" stroke="currentColor" stroke-opacity="0.22" stroke-width="1" />
+              <text x="514" y="145" text-anchor="end" fill="var(--ink-3)" font-family="var(--mono)" font-size="10">bw &middot; jitter &middot; loss &middot; ECN</text>
+
+              <!-- Stage 4 -->
+              <rect x="28" y="194" width="296" height="42" rx="4" fill="var(--surface-1)" stroke="currentColor" stroke-opacity="0.18" stroke-width="1.1" />
+              <text x="42" y="212" fill="var(--ink-3)" font-family="var(--mono)" font-size="9.5" letter-spacing="0.08em">04 &middot; RUNTIME PLANES</text>
+              <text x="42" y="227" fill="var(--ink)" font-family="var(--mono)" font-size="12" font-weight="600">Services &middot; NAT &middot; NetFS FUSE</text>
+              <path d="M324 215 L362 215 L374 209 L514 209" fill="none" stroke="currentColor" stroke-opacity="0.22" stroke-width="1" />
+              <text x="514" y="205" text-anchor="end" fill="var(--emerald)" font-family="var(--mono)" font-size="10">openat2 &middot; flock &middot; SSRF guard</text>
+
+              <!-- Stage 5 -->
+              <rect x="28" y="252" width="296" height="42" rx="4" fill="var(--surface-1)" stroke="currentColor" stroke-opacity="0.18" stroke-width="1.1" />
+              <text x="42" y="270" fill="var(--ink-3)" font-family="var(--mono)" font-size="9.5" letter-spacing="0.08em">05 &middot; OBSERVABILITY</text>
+              <text x="42" y="285" fill="var(--ink)" font-family="var(--mono)" font-size="12" font-weight="600">4 Hz SVG GUI &middot; /metrics &middot; PCAP</text>
+              <path d="M324 273 L354 273 L368 283 L514 283" fill="none" stroke="currentColor" stroke-opacity="0.22" stroke-width="1" />
+              <text x="514" y="279" text-anchor="end" fill="var(--ink-3)" font-family="var(--mono)" font-size="10">SSE &middot; JSONL &middot; wireshark</text>
+            </svg>
+          </div>
+        </div>
+
+        <div>
+          <p class="section-label">Guide Chapters</p>
+          <h2>Straight to the manual.</h2>
+          <div class="guide-list">
+            <a class="guide-item" href="./guide/getting-started.html">
+              <span class="guide-num">01</span>
+              <span class="guide-main"><span class="guide-title">Getting Started</span><span class="guide-desc">Install, read-only doctor, first WAN lab, --no-cgroup</span></span>
+              <span class="guide-arrow" aria-hidden="true">&rarr;</span>
+            </a>
+            <a class="guide-item" href="./guide/topology-reference.html">
+              <span class="guide-num">02</span>
+              <span class="guide-main"><span class="guide-title">Topology Reference</span><span class="guide-desc">Profiles, multi-NIC routers, NAT, spine-leaf Clos</span></span>
+              <span class="guide-arrow" aria-hidden="true">&rarr;</span>
+            </a>
+            <a class="guide-item" href="./guide/faults-and-chaos.html">
+              <span class="guide-num">03</span>
+              <span class="guide-main"><span class="guide-title">Faults &amp; Chaos Scenarios</span><span class="guide-desc">Live link/node faults, stacking rules, TOML timelines</span></span>
+              <span class="guide-arrow" aria-hidden="true">&rarr;</span>
+            </a>
+            <a class="guide-item" href="./guide/services-and-observability.html">
+              <span class="guide-num">04</span>
+              <span class="guide-main"><span class="guide-title">Services &amp; Observability</span><span class="guide-desc">[[service]], /metrics, JSONL events, PCAP, 4 Hz GUI</span></span>
+              <span class="guide-arrow" aria-hidden="true">&rarr;</span>
+            </a>
+            <a class="guide-item" href="./guide/shared-storage.html">
+              <span class="guide-num">05</span>
+              <span class="guide-main"><span class="guide-title">Shared Storage (NetFS)</span><span class="guide-desc">Rootless FUSE-over-TCP, flock, hard/soft timeouts</span></span>
+              <span class="guide-arrow" aria-hidden="true">&rarr;</span>
+            </a>
+            <a class="guide-item" href="./guide/benchmarks.html">
+              <span class="guide-num">06</span>
+              <span class="guide-main"><span class="guide-title">Benchmarks &amp; Scaling</span><span class="guide-desc">GCP C3/N2 sweeps, 8,000 nodes, reproducible scripts</span></span>
+              <span class="guide-arrow" aria-hidden="true">&rarr;</span>
+            </a>
+            <a class="guide-item" href="./guide/contributing.html">
+              <span class="guide-num">07</span>
+              <span class="guide-main"><span class="guide-title">Contributing &amp; API</span><span class="guide-desc">Embedding ferro_netsim::sim::Sim and change maps</span></span>
+              <span class="guide-arrow" aria-hidden="true">&rarr;</span>
+            </a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="preview-section" aria-label="Embedded SVG GUI preview">
+      <div class="wrap">
+        <div class="preview-frame">
+          <div class="code-bar">
+            <span>Embedded Read-Only SVG GUI &middot; http://127.0.0.1:7700</span>
+            <span class="code-meta">4 Hz SSE &middot; Pan/Zoom &middot; Rack Clustering</span>
+          </div>
+          <div class="preview-img-wrap">
+            <img class="preview-img" src="./assets/gui-preview.png" alt="ferro-netsim embedded SVG GUI rendering a 4-tier hybrid topology with NAT gateway, multi-NIC Linux firewall router, 2 spines, 4 leaves, 4 collapsed 16-host racks, live link utilization, active link-down fault, and supervised services" loading="lazy" />
+          </div>
+          <div class="preview-caption">
+            4-tier hybrid fabric (<code>nat-gw</code> + multi-NIC Linux router <code>fw-edge</code> &rarr; 2 spines &rarr; 4 leaves &rarr; 4 collapsed 16-host racks) with live link load, queue depths, active <code>spine-1 &lt;-&gt; leaf-3</code> link-down fault, and supervised services.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="bench-section" aria-label="Benchmark summary">
+      <div class="wrap">
+        <div class="bench-panel">
+          <div class="bench-head">
+            <span class="bench-tag">Benchmarks &middot; Measured on GCP c3-standard-8, n2-custom-12 &amp; 4-vCPU KVM</span>
+            <a class="bench-cta" href="./benchmarks/">Interactive explorer, methodology &amp; limits &rarr;</a>
+          </div>
+          <div class="bench-stats">
+            <div class="bench-stat">
+              <div class="stat-num">30.5 &micro;s</div>
+              <div class="stat-label">Zero-delay TCP p50 RTT floor</div>
+              <div class="stat-note">29.7 &micro;s min &middot; 36.8 &micro;s p99 on GCP <code>c3-standard-8</code> (<code>--spin 500us</code>); 1.0 &micro;s engine lateness.</div>
+            </div>
+            <div class="bench-stat">
+              <div class="stat-num">35.93 Gbps</div>
+              <div class="stat-label">4 pinned sims aggregate (MTU 9000)</div>
+              <div class="stat-note">12.11 Gbps single-sim at MTU 9000 (2.91 Gbps at MTU 1500), zero GSO/GRO, 0 overload drops.</div>
+            </div>
+            <div class="bench-stat">
+              <div class="stat-num">8,000 nodes</div>
+              <div class="stat-label">Live Clos fabric on one Linux host</div>
+              <div class="stat-note">3.16 GiB total system RAM (0.40 MiB/node), 42.1 &micro;s cross-spine RTT, 1.55 Gbps live <code>iperf3</code>.</div>
+            </div>
+          </div>
         </div>
       </div>
     </section>
   </main>
 
-  <footer class="container">
-    <span>netsim v0.2.0 · MIT License · Built in Rust with zero daemon privileges</span>
-    <span>
-      <a href="guide/">Multi-Page Docs</a> ·
-      <a href="guide/contributing.html">Contributing</a> ·
-      <a href="https://github.com/vardan-developer/network-simulator" rel="noopener">GitHub</a>
-    </span>
+  <footer class="footer">
+    <div class="wrap footer-inner">
+      <span>ferro-netsim &middot; v0.2.0 &middot; MIT License</span>
+      <div class="footer-links">
+        <a href="https://github.com/vardan-developer/network-simulator" rel="noopener">GitHub</a>
+        <a href="https://crates.io/crates/ferro-netsim" rel="noopener">crates.io</a>
+        <a href="https://docs.rs/ferro-netsim" rel="noopener">docs.rs</a>
+        <a href="https://github.com/vardan-developer/network-simulator/blob/main/CHANGELOG.md" rel="noopener">Changelog</a>
+        <a href="https://github.com/vardan-developer/network-simulator/blob/main/ARCHITECTURE.md" rel="noopener">Architecture</a>
+      </div>
+    </div>
   </footer>
 
   <script>
     (function () {
-      const root = document.documentElement;
-      const toggle = document.getElementById("theme-toggle");
-      const saved = localStorage.getItem("netsim-theme");
-      if (saved === "light" || saved === "dark") {
-        root.setAttribute("data-theme", saved);
-      }
-      function syncLabel() {
-        toggle.textContent = root.getAttribute("data-theme") === "dark" ? "Light" : "Dark";
-      }
-      syncLabel();
-      toggle.addEventListener("click", function () {
-        const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
-        root.setAttribute("data-theme", next);
-        localStorage.setItem("netsim-theme", next);
-        syncLabel();
-      });
+      var root = document.documentElement;
+      var toggle = document.getElementById('theme-toggle');
 
-      const copyBtn = document.getElementById("copy-qs");
-      copyBtn.addEventListener("click", function () {
-        const txt = document.getElementById("qs-code").textContent;
-        navigator.clipboard.writeText(txt).then(function () {
-          copyBtn.textContent = "Copied";
-          setTimeout(function () { copyBtn.textContent = "Copy"; }, 1600);
+      function currentTheme() {
+        var explicit = root.getAttribute('data-theme');
+        if (explicit === 'dark' || explicit === 'light') return explicit;
+        return window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+      }
+
+      if (toggle) {
+        toggle.addEventListener('click', function () {
+          var next = currentTheme() === 'dark' ? 'light' : 'dark';
+          root.setAttribute('data-theme', next);
+          try {
+            localStorage.setItem('netsim-theme', next);
+          } catch (_) {}
         });
-      });
+      }
+
+      var copyBtn = document.getElementById('copy-btn');
+      var copyLabel = document.getElementById('copy-label');
+      var installCmd = document.getElementById('install-cmd');
+      var resetTimer = null;
+
+      function setCopyState(state, text) {
+        if (!copyBtn || !copyLabel) return;
+        copyBtn.setAttribute('data-state', state);
+        copyLabel.textContent = text;
+        if (resetTimer) clearTimeout(resetTimer);
+        resetTimer = setTimeout(function () {
+          copyBtn.removeAttribute('data-state');
+          copyLabel.textContent = 'Copy';
+        }, 2000);
+      }
+
+      function fallbackCopy(text) {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        ta.style.pointerEvents = 'none';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        var ok = false;
+        try {
+          ok = document.execCommand('copy');
+        } catch (_) {
+          ok = false;
+        }
+        document.body.removeChild(ta);
+        return ok;
+      }
+
+      if (copyBtn && installCmd) {
+        copyBtn.addEventListener('click', function () {
+          var text = installCmd.textContent || 'cargo install ferro-netsim';
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            navigator.clipboard.writeText(text).then(function () {
+              setCopyState('ok', 'Copied');
+            }).catch(function () {
+              if (fallbackCopy(text)) {
+                setCopyState('ok', 'Copied');
+              } else {
+                setCopyState('err', 'Copy failed');
+              }
+            });
+          } else if (fallbackCopy(text)) {
+            setCopyState('ok', 'Copied');
+          } else {
+            setCopyState('err', 'Copy failed');
+          }
+        });
+      }
     })();
   </script>
 </body>

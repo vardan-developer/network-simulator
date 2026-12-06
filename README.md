@@ -1,27 +1,28 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
-  <img alt="netsim — Rootless Linux Network Simulator" src="assets/logo-dark.svg" width="380">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/vardan-developer/network-simulator/main/assets/logo-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/vardan-developer/network-simulator/main/assets/logo-light.svg">
+  <img alt="ferro-netsim — Rootless Linux Network Simulator" src="https://raw.githubusercontent.com/vardan-developer/network-simulator/main/assets/logo-dark.svg" width="380">
 </picture>
 
 **Run real, unmodified Linux binaries inside isolated kernel namespaces connected by a fast, deterministic L3 network & chaos engine — no `sudo`, no Docker, no VMs.**
 
-[![Rust](https://img.shields.io/badge/Rust-2021-141417?style=flat-square&logo=rust&logoColor=F6F4F2)](Cargo.toml)
-[![Platform](https://img.shields.io/badge/Platform-Linux-141417?style=flat-square&logo=linux&logoColor=34FAC8)](#requirements--scope)
-[![Rootless](https://img.shields.io/badge/Privileges-Rootless%20(Zero%20Sudo)-16A34A?style=flat-square)](#how-it-works)
-[![License: MIT](https://img.shields.io/badge/License-MIT-2563EB?style=flat-square)](LICENSE)
-[![Docs](https://img.shields.io/badge/Docs-GitHub%20Pages-34FAC8?style=flat-square&logo=githubpages&logoColor=141417)](https://vardan-developer.github.io/network-simulator/guide/)
+[![Crates.io](https://img.shields.io/crates/v/ferro-netsim?style=flat-square&color=22D3EE&labelColor=16191D)](https://crates.io/crates/ferro-netsim)
+[![Docs.rs](https://img.shields.io/docsrs/ferro-netsim?style=flat-square&color=34D399&labelColor=16191D)](https://docs.rs/ferro-netsim)
+[![Platform](https://img.shields.io/badge/Platform-Linux-16191D?style=flat-square&logo=linux&logoColor=22D3EE)](#requirements--scope)
+[![Rootless](https://img.shields.io/badge/Privileges-Rootless%20(Zero%20Sudo)-10B981?style=flat-square)](#how-it-works)
+[![License: MIT](https://img.shields.io/badge/License-MIT-0284C7?style=flat-square)](LICENSE)
+[![Guide](https://img.shields.io/badge/Guide-GitHub%20Pages-22D3EE?style=flat-square&logo=githubpages&logoColor=16191D)](https://vardan-developer.github.io/network-simulator/)
 
-[Quickstart](#30-second-quickstart) · [Guides](https://vardan-developer.github.io/network-simulator/guide/) · [Examples](#ready-to-run-examples) · [Benchmarks](#benchmarks) · [Architecture](ARCHITECTURE.md)
+[Quickstart](#30-second-quickstart) · [Guide](https://vardan-developer.github.io/network-simulator/guide/) · [Benchmarks](https://vardan-developer.github.io/network-simulator/benchmarks/) · [Examples](#ready-to-run-examples) · [Architecture](ARCHITECTURE.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
 ---
 
 <p align="center">
-  <img src="assets/gui-preview.png" alt="netsim embedded SVG GUI rendering a 4-tier hybrid topology with NAT gateway, multi-NIC Linux firewall router, 2 spines, 4 leaves, 4 collapsed 16-host racks, live link utilization, active link-down fault, and supervised services" width="100%">
+  <img src="https://raw.githubusercontent.com/vardan-developer/network-simulator/main/assets/gui-preview.png" alt="netsim embedded SVG GUI rendering a 4-tier hybrid topology with NAT gateway, multi-NIC Linux firewall router, 2 spines, 4 leaves, 4 collapsed 16-host racks, live link utilization, active link-down fault, and supervised services" width="100%">
 </p>
 <p align="center"><sub>Built-in read-only SVG GUI (<code>127.0.0.1:7700</code>, 4 Hz live updates): 4-tier hybrid fabric (<code>nat-gw</code> + multi-NIC Linux router <code>fw-edge</code> → 2 spines → 4 leaves → 4 collapsed 16-host racks) with live link load, queue depths, active <code>spine-1 &lt;-&gt; leaf-3</code> link-down fault, services, and gateways.</sub></p>
 
@@ -31,9 +32,13 @@
 
 Run two real Linux processes (`python3` + `curl`, or `ping`) inside isolated network namespaces connected by a simulated `100 Mbps`, `20 ms` one-way (~`40 ms` RTT) link — with no `sudo`, Docker, or VMs.
 
-### 1. Build & install on Linux
+### 1. Install on Linux
 
 ```bash
+# Install directly from crates.io (installs `netsim` + `loadgen` to ~/.cargo/bin)
+cargo install ferro-netsim
+
+# Or build from a local git clone:
 git clone https://github.com/vardan-developer/network-simulator.git
 cd network-simulator
 ./scripts/install.sh              # installs release `netsim` + `loadgen` to ~/.local/bin and runs read-only `netsim doctor`

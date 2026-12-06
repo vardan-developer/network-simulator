@@ -2168,10 +2168,6 @@ mod tests {
     use std::sync::atomic::Ordering;
     use crate::gui::server::MAX_SSE_CLIENTS;
 
-    fn open_fd_count() -> usize {
-        std::fs::read_dir("/proc/self/fd").unwrap().count()
-    }
-
     #[test]
     fn read_frame_handles_over_64kib_reply() {
         let _fd_guard = crate::test_fd_lock();
@@ -2266,7 +2262,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let base_fds = open_fd_count();
+        let mut read_ends = Vec::new();
         rt.block_on(async {
             let (_stx, mut srx) = watch::channel(false);
 
@@ -2285,9 +2281,13 @@ mod tests {
 
             let mut fds = Vec::new();
             for _ in 0..3 {
-                let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-                assert!(fd >= 0);
-                fds.push(unsafe { OwnedFd::from_raw_fd(fd) });
+                let mut p = [-1i32; 2];
+                assert_eq!(
+                    unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
+                    0
+                );
+                read_ends.push(unsafe { OwnedFd::from_raw_fd(p[0]) });
+                fds.push(unsafe { OwnedFd::from_raw_fd(p[1]) });
             }
             let payload = "y".repeat(256 * 1024);
             let line = format!("{{\"ok\":true,\"data\":\"{payload}\"}}\n");
@@ -2328,9 +2328,13 @@ mod tests {
             let (stx2, mut srx2) = watch::channel(false);
             let mut fds2 = Vec::new();
             for _ in 0..3 {
-                let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-                assert!(fd >= 0);
-                fds2.push(unsafe { OwnedFd::from_raw_fd(fd) });
+                let mut p = [-1i32; 2];
+                assert_eq!(
+                    unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
+                    0
+                );
+                read_ends.push(unsafe { OwnedFd::from_raw_fd(p[0]) });
+                fds2.push(unsafe { OwnedFd::from_raw_fd(p[1]) });
             }
             let line2 = format!("{{\"ok\":true,\"data\":\"{}\"}}\n", "z".repeat(256 * 1024));
             let send_task = tokio::spawn(async move {
@@ -2348,47 +2352,57 @@ mod tests {
             let _ = send_task.await;
             drop(s_cli2);
         });
-        assert_eq!(open_fd_count(), base_fds, "fd leak after SCM_RIGHTS send/abort");
+        for (i, pr) in read_ends.iter().enumerate() {
+            let mut b = [0u8; 1];
+            let n = unsafe { libc::read(pr.as_raw_fd(), b.as_mut_ptr().cast(), 1) };
+            assert_eq!(n, 0, "fd #{i} leaked after SCM_RIGHTS send/abort");
+        }
     }
 
     #[test]
     fn recv_msg_with_fds_adopts_and_closes_fds_on_truncation() {
-        let _fd_guard = crate::test_fd_lock();
-        let base_fds = open_fd_count();
-        {
-            let mut sv = [-1i32; 2];
+        let mut sv = [-1i32; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                    0,
+                    sv.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        let s0 = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+        let s1 = unsafe { OwnedFd::from_raw_fd(sv[1]) };
+        // Send 3 pipe write ends with a normal payload, then receive with max_fds=1 so MSG_CTRUNC fires.
+        let mut read_ends = Vec::new();
+        let mut write_ends = Vec::new();
+        for _ in 0..3 {
+            let mut p = [-1i32; 2];
             assert_eq!(
-                unsafe {
-                    libc::socketpair(
-                        libc::AF_UNIX,
-                        libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
-                        0,
-                        sv.as_mut_ptr(),
-                    )
-                },
+                unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
                 0
             );
-            let s0 = unsafe { OwnedFd::from_raw_fd(sv[0]) };
-            let s1 = unsafe { OwnedFd::from_raw_fd(sv[1]) };
-            // Send 3 FDs with a normal payload, then receive with max_fds=1 so MSG_CTRUNC fires.
-            let mut sent_fds = Vec::new();
-            for _ in 0..3 {
-                let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
-                assert!(fd >= 0);
-                sent_fds.push(unsafe { OwnedFd::from_raw_fd(fd) });
-            }
-            let raw_fds: Vec<i32> = sent_fds.iter().map(|f| f.as_raw_fd()).collect();
-            send_msg_with_fds(s0.as_raw_fd(), b"hello", &raw_fds).unwrap();
-            drop(sent_fds);
-
-            let err = recv_msg_with_fds(s1.as_raw_fd(), 1).unwrap_err();
-            assert!(err.contains("truncated"), "expected truncation error, got: {err}");
+            read_ends.push(unsafe { OwnedFd::from_raw_fd(p[0]) });
+            write_ends.push(unsafe { OwnedFd::from_raw_fd(p[1]) });
         }
-        assert_eq!(
-            open_fd_count(),
-            base_fds,
-            "FD leaked when recv_msg_with_fds rejected truncated control message"
-        );
+        let raw_fds: Vec<i32> = write_ends.iter().map(|f| f.as_raw_fd()).collect();
+        send_msg_with_fds(s0.as_raw_fd(), b"hello", &raw_fds).unwrap();
+        drop(write_ends);
+
+        let err = recv_msg_with_fds(s1.as_raw_fd(), 1).unwrap_err();
+        assert!(err.contains("truncated"), "expected truncation error, got: {err}");
+
+        // Every pipe read end must immediately report EOF (0), proving zero received FDs leaked.
+        for (i, pr) in read_ends.iter().enumerate() {
+            let mut b = [0u8; 1];
+            let n = unsafe { libc::read(pr.as_raw_fd(), b.as_mut_ptr().cast(), 1) };
+            assert_eq!(
+                n, 0,
+                "FD #{i} leaked when recv_msg_with_fds rejected truncated control message"
+            );
+        }
     }
 
     #[test]

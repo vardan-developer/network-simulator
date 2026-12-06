@@ -19,12 +19,12 @@ For the full design deep-dive — including how packets traverse TUN devices, th
 
 ## 2. Embedding the Deterministic Engine in Rust
 
-You can parse topologies and step `netsim::sim::Sim` directly in unit tests or custom harnesses without creating Linux namespaces:
+Add the crate (`cargo add ferro-netsim`) to parse topologies and step `ferro_netsim::sim::Sim` directly in unit tests or custom harnesses without creating Linux namespaces:
 
 ```rust
-use netsim::port::MonoTime;
-use netsim::sim::Sim;
-use netsim::topo::Topology;
+use ferro_netsim::port::MonoTime;
+use ferro_netsim::sim::Sim;
+use ferro_netsim::topo::Topology;
 
 let spec = r#"
 name = "embed"

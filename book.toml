@@ -1,5 +1,5 @@
 [book]
-title = "netsim Documentation"
+title = "ferro-netsim Guide"
 description = "Rootless Linux network simulator with real kernel namespaces, L3 Clos routing, live fault injection, NAT gateway, declarative services, and shared storage."
 authors = ["Vardan"]
 language = "en"
@@ -12,9 +12,11 @@ create-missing = false
 [output.html]
 default-theme = "coal"
 preferred-dark-theme = "coal"
+site-url = "/network-simulator/guide/"
 git-repository-url = "https://github.com/vardan-developer/network-simulator"
 edit-url-template = "https://github.com/vardan-developer/network-simulator/edit/main/{path}"
-additional-css = ["site/mdbook-theme.css"]
+additional-css = ["docs-theme/netsim.css"]
+additional-js = ["docs-theme/netsim.js"]
 no-section-label = true
 
 [output.html.search]

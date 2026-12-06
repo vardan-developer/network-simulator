@@ -38,10 +38,13 @@ jobs:
         with:
           mdbook-version: "0.5.4"
 
-      - name: Build single-source mdBook site + slim landing page
+      - name: Assemble GitHub Pages site (landing + benchmarks + mdBook guide)
         run: |
-          mkdir -p _site
+          rm -rf _site
+          mkdir -p _site/benchmarks
           cp site/index.html _site/index.html
+          cp site/benchmarks.html _site/benchmarks/index.html
+          cp site/404.html _site/404.html
           cp -R assets _site/assets
           mdbook build -d _site/guide
           touch _site/.nojekyll

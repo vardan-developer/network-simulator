@@ -8,9 +8,9 @@
 //! # Example
 //!
 //! ```rust
-//! use netsim::port::MonoTime;
-//! use netsim::sim::Sim;
-//! use netsim::topo::Topology;
+//! use ferro_netsim::port::MonoTime;
+//! use ferro_netsim::sim::Sim;
+//! use ferro_netsim::topo::Topology;
 //!
 //! let toml = "name = \"s\"\n[[node]]\nname = \"a\"\nkind = \"machine\"\nip = \"10.0.0.1/24\"\n[[node]]\nname = \"b\"\nkind = \"machine\"\nip = \"10.0.0.2/24\"\n[[link]]\nbetween = [\"a\", \"b\"]\nlatency = \"5ms\"\n";
 //! let topo = Topology::parse_str("inline.toml", toml).unwrap();

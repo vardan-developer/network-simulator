@@ -3,15 +3,15 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 #[cfg(target_os = "linux")]
-use netsim::{control, netfs, ns, run_dir_of, service};
-use netsim::port::{LossModel, PortConfig};
-use netsim::scenario::{FaultSpec, LossSpec, validate_duration_opt, validate_fault_spec};
-use netsim::topo::{
+use ferro_netsim::{control, netfs, ns, run_dir_of, service};
+use ferro_netsim::port::{LossModel, PortConfig};
+use ferro_netsim::scenario::{FaultSpec, LossSpec, validate_duration_opt, validate_fault_spec};
+use ferro_netsim::topo::{
     Topology, parse_corr, parse_cpu_quota, parse_duration, parse_framing, parse_jitter_dist,
     parse_link_dir, parse_loss_model, parse_memory_limit, parse_prob, parse_rate, parse_size,
     valid_sim,
 };
-use netsim::{Res, doctor, gui, pcap, topo};
+use ferro_netsim::{Res, doctor, gui, pcap, topo};
 
 #[derive(Parser)]
 #[command(name = "netsim", version, about = "Run unmodified Linux programs on simulated machines")]
@@ -1035,7 +1035,7 @@ fn run(cmd: Cmd) -> Res<()> {
             {
                 match action {
                     ScenarioCmd::Run { file } => {
-                        let _ = netsim::scenario::parse_scenario_file(&file)?;
+                        let _ = ferro_netsim::scenario::parse_scenario_file(&file)?;
                     }
                     ScenarioCmd::Clear => {}
                 }
@@ -1116,7 +1116,7 @@ fn check_core(core: u32) -> Result<(), String> {
     if rc != 0 {
         return Err(format!(
             "sched_getaffinity failed: {}",
-            netsim::io_err(&std::io::Error::last_os_error())
+            ferro_netsim::io_err(&std::io::Error::last_os_error())
         ));
     }
     if mask[(core / 64) as usize] & (1u64 << (core % 64)) == 0 {
@@ -1128,8 +1128,8 @@ fn check_core(core: u32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netsim::port::LossModel;
-    use netsim::topo::parse_prob;
+    use ferro_netsim::port::LossModel;
+    use ferro_netsim::topo::parse_prob;
 
     #[test]
     fn durations_parse_with_checked_arithmetic() {

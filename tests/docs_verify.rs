@@ -15,9 +15,9 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use netsim::scenario::parse_scenario_str;
-use netsim::service::ServiceState;
-use netsim::topo::Topology;
+use ferro_netsim::scenario::parse_scenario_str;
+use ferro_netsim::service::ServiceState;
+use ferro_netsim::topo::Topology;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

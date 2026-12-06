@@ -1,11 +1,32 @@
 [package]
-name = "netsim"
+name = "ferro-netsim"
 version = "0.2.0"
 edition = "2021"
-description = "Rootless Linux network simulator with real kernel namespaces, L3 Clos routing, fault injection, NAT gateway, declarative services, Prometheus metrics, and live SVG GUI"
+rust-version = "1.82"
+description = "Rootless Linux network simulator with real kernel namespaces, L3 Clos routing, fault injection, NAT gateway, declarative services, shared FUSE storage, and live SVG GUI"
 repository = "https://github.com/vardan-developer/network-simulator"
+homepage = "https://vardan-developer.github.io/network-simulator/"
+documentation = "https://docs.rs/ferro-netsim"
 readme = "README.md"
 license = "MIT"
+keywords = ["network", "simulator", "linux", "namespaces", "chaos"]
+categories = ["network-programming", "simulation", "command-line-utilities", "development-tools::testing"]
+include = [
+    "/src/**",
+    "/docs/**",
+    "/examples/**",
+    "/tests/**",
+    "/book.toml",
+    "/Cargo.toml",
+    "/LICENSE",
+    "/README.md",
+    "/ARCHITECTURE.md",
+    "/CHANGELOG.md",
+]
+
+[lib]
+name = "ferro_netsim"
+path = "src/lib.rs"
 
 [[bin]]
 name = "netsim"
@@ -14,6 +35,9 @@ path = "src/main.rs"
 [[bin]]
 name = "loadgen"
 path = "src/bin/loadgen.rs"
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

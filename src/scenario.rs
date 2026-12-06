@@ -7,7 +7,7 @@
 //! # Example
 //!
 //! ```rust
-//! use netsim::scenario::parse_scenario_str;
+//! use ferro_netsim::scenario::parse_scenario_str;
 //!
 //! let src = r#"
 //! [[event]]

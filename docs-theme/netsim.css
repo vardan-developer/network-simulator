@@ -1,0 +1,270 @@
+/* ferro-netsim custom mdBook theme
+ * Aligns mdBook Guide with site/ cool obsidian slate (dark) and crisp cool off-white (light),
+ * using the cyan / emerald + electric blue accent system.
+ */
+
+:root {
+  --netsim-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Helvetica, Arial, sans-serif;
+  --netsim-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+/* Dark mdBook themes -> cool slate obsidian (#16191D) + cyan (#22D3EE) */
+html.coal,
+html.navy,
+html.ayu {
+  --bg: #16191D;
+  --fg: #F2F5F8;
+  --sidebar-bg: #111418;
+  --sidebar-fg: #A6B0BD;
+  --sidebar-non-existant: #7A8696;
+  --sidebar-active: #22D3EE;
+  --sidebar-spacer: rgba(242, 245, 248, 0.10);
+  --scrollbar: rgba(242, 245, 248, 0.22);
+  --icons: #7A8696;
+  --icons-hover: #F2F5F8;
+  --links: #22D3EE;
+  --inline-code-color: #F2F5F8;
+  --theme-popup-bg: #1F242B;
+  --theme-popup-border: rgba(242, 245, 248, 0.16);
+  --theme-hover: #282F38;
+  --quote-bg: #1F242B;
+  --quote-border: #22D3EE;
+  --warning-border: #34D399;
+  --table-border-color: rgba(242, 245, 248, 0.10);
+  --table-header-bg: #1F242B;
+  --table-alternate-bg: rgba(242, 245, 248, 0.025);
+  --searchbar-border-color: rgba(242, 245, 248, 0.15);
+  --searchbar-bg: #101317;
+  --searchbar-fg: #F2F5F8;
+  --searchbar-shadow-color: transparent;
+  --searchresults-header-fg: #A6B0BD;
+  --searchresults-border-color: rgba(242, 245, 248, 0.10);
+  --searchresults-li-bg: #1F242B;
+  --search-mark-bg: rgba(34, 211, 238, 0.24);
+  --netsim-code-bg: #101317;
+  --netsim-surface-1: #1F242B;
+  --netsim-surface-2: #282F38;
+  --netsim-ink-2: #A6B0BD;
+  --netsim-border-strong: rgba(242, 245, 248, 0.20);
+}
+
+/* Light mdBook themes -> crisp editorial cool off-white (#F3F5F7) + ocean blue (#0284C7) */
+html.light,
+html.rust {
+  --bg: #F3F5F7;
+  --fg: #0F1419;
+  --sidebar-bg: #E7ECF0;
+  --sidebar-fg: #44505D;
+  --sidebar-non-existant: #647282;
+  --sidebar-active: #0284C7;
+  --sidebar-spacer: rgba(15, 20, 25, 0.11);
+  --scrollbar: rgba(15, 20, 25, 0.22);
+  --icons: #647282;
+  --icons-hover: #0F1419;
+  --links: #0284C7;
+  --inline-code-color: #0F1419;
+  --theme-popup-bg: #E7ECF0;
+  --theme-popup-border: rgba(15, 20, 25, 0.16);
+  --theme-hover: #DBE2E8;
+  --quote-bg: #E7ECF0;
+  --quote-border: #0284C7;
+  --warning-border: #059669;
+  --table-border-color: rgba(15, 20, 25, 0.11);
+  --table-header-bg: #E7ECF0;
+  --table-alternate-bg: rgba(15, 20, 25, 0.025);
+  --searchbar-border-color: rgba(15, 20, 25, 0.15);
+  --searchbar-bg: #EAF0F4;
+  --searchbar-fg: #0F1419;
+  --searchbar-shadow-color: transparent;
+  --searchresults-header-fg: #44505D;
+  --searchresults-border-color: rgba(15, 20, 25, 0.11);
+  --searchresults-li-bg: #E7ECF0;
+  --search-mark-bg: rgba(2, 132, 199, 0.18);
+  --netsim-code-bg: #EAF0F4;
+  --netsim-surface-1: #E7ECF0;
+  --netsim-surface-2: #DBE2E8;
+  --netsim-ink-2: #44505D;
+  --netsim-border-strong: rgba(15, 20, 25, 0.20);
+}
+
+html,
+body {
+  font-family: var(--netsim-sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+code,
+pre,
+.hljs,
+.ace_editor {
+  font-family: var(--netsim-mono) !important;
+}
+
+/* Comfortable reading measure */
+.content main {
+  max-width: 780px;
+  margin-left: auto;
+  margin-right: auto;
+  padding-bottom: 4rem;
+}
+
+.content main p,
+.content main li {
+  max-width: 68ch;
+  line-height: 1.65;
+}
+
+/* Refined heading scale & tight display tracking */
+.content main h1,
+.content main h2,
+.content main h3,
+.content main h4 {
+  font-weight: 700;
+  color: var(--fg);
+}
+
+.content main h1 {
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+  margin-top: 1.2em;
+  padding-bottom: 0.35em;
+  border-bottom: 1px solid var(--table-border-color);
+}
+
+.content main h2 {
+  letter-spacing: -0.022em;
+  line-height: 1.22;
+  margin-top: 2em;
+}
+
+.content main h3 {
+  letter-spacing: -0.015em;
+  margin-top: 1.6em;
+}
+
+/* Menu bar & sidebar hairline craft */
+#menu-bar {
+  border-bottom: 1px solid var(--table-border-color);
+  box-shadow: none !important;
+}
+
+.menu-title {
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.sidebar {
+  border-right: 1px solid var(--table-border-color);
+}
+
+.chapter li.chapter-item a.active {
+  color: var(--sidebar-active);
+  font-weight: 600;
+}
+
+/* Recessed code wells & inline code */
+.content main pre {
+  margin: 1.25em 0;
+}
+
+.content main pre > code {
+  background: var(--netsim-code-bg) !important;
+  border: 1px solid var(--table-border-color);
+  border-radius: 6px;
+  padding: 14px 16px;
+  font-size: 0.86em;
+  line-height: 1.58;
+  box-shadow: none !important;
+}
+
+.content main :not(pre) > code {
+  background: var(--netsim-surface-1);
+  border: 1px solid var(--table-border-color);
+  border-radius: 4px;
+  padding: 0.12em 0.38em;
+  font-size: 0.87em;
+}
+
+/* Tables with tabular figures and alpha borders */
+.content main table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+  margin: 1.4em 0;
+  border: 1px solid var(--table-border-color);
+}
+
+.content main table th,
+.content main table td {
+  border: 1px solid var(--table-border-color);
+  padding: 8px 12px;
+}
+
+.content main table thead th {
+  font-family: var(--netsim-mono);
+  font-size: 0.78em;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  font-weight: 600;
+}
+
+/* Blockquotes */
+.content main blockquote {
+  background: var(--quote-bg);
+  border: 1px solid var(--table-border-color);
+  border-left: 3px solid var(--quote-border);
+  border-radius: 0 6px 6px 0;
+  padding: 0.85em 1.1em;
+  margin: 1.3em 0;
+}
+
+/* Theme popup without heavy shadows in dark mode */
+.theme-popup {
+  border-radius: 6px;
+  box-shadow: none !important;
+}
+
+/* Focus rings */
+a:focus-visible,
+button:focus-visible,
+input:focus-visible {
+  outline: 2px solid var(--links) !important;
+  outline-offset: 2px;
+}
+
+/* Injected site navigation links in mdBook top bar */
+.netsim-top-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  margin-right: 12px;
+  vertical-align: middle;
+}
+
+.netsim-top-link {
+  font-family: var(--netsim-mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--icons) !important;
+  text-decoration: none !important;
+  padding: 4px 2px;
+  transition: color 120ms ease;
+}
+
+.netsim-top-link:hover {
+  color: var(--links) !important;
+}
+
+@media (max-width: 540px) {
+  .netsim-top-links {
+    gap: 10px;
+    margin-right: 6px;
+  }
+
+  .netsim-top-link {
+    font-size: 10.5px;
+  }
+}

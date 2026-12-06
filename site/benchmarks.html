@@ -1,0 +1,1141 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Benchmarks — ferro-netsim</title>
+  <meta name="description" content="Measured ferro-netsim latency floor, peak TCP throughput, multi-simulator scaling, 8,000-machine Clos fabrics, real Linux apps, and parallel rtnetlink boot times on GCP C3, N2, and KVM." />
+  <meta property="og:title" content="Benchmarks — ferro-netsim" />
+  <meta property="og:description" content="Interactive benchmark explorer, methodology, provenance, and practical limits for ferro-netsim." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://vardan-developer.github.io/network-simulator/benchmarks/" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content="Benchmarks — ferro-netsim" />
+  <meta name="twitter:description" content="Interactive benchmark results, provenance, and limits for ferro-netsim." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2316191D'/%3E%3Cpath d='M9 22V10l14 12V10' stroke='%23F2F5F8' stroke-width='2.6' stroke-linecap='square' stroke-linejoin='miter' fill='none'/%3E%3Ccircle cx='9' cy='10' r='2.8' fill='%2322D3EE'/%3E%3Ccircle cx='23' cy='22' r='2.8' fill='%2334D399'/%3E%3C/svg%3E" />
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('netsim-theme');
+        if (t === 'dark' || t === 'light') {
+          document.documentElement.setAttribute('data-theme', t);
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <style>
+    :root {
+      --bg: #16191D;
+      --surface-1: #1F242B;
+      --surface-2: #282F38;
+      --code-bg: #101317;
+      --ink: #F2F5F8;
+      --ink-2: #A6B0BD;
+      --ink-3: #7A8696;
+      --border: rgba(242, 245, 248, 0.10);
+      --border-strong: rgba(242, 245, 248, 0.20);
+      --accent: #22D3EE;
+      --accent-hover: #38E3FA;
+      --accent-soft: rgba(34, 211, 238, 0.12);
+      --accent-ink: #0B1218;
+      --emerald: #34D399;
+      --blue: #60A5FA;
+      --bar-track: rgba(242, 245, 248, 0.06);
+      --bar-other: rgba(96, 165, 250, 0.48);
+      --bar-leader: #34D399;
+      --warn-bg: rgba(245, 158, 11, 0.12);
+      --warn-ink: #FBBF24;
+      --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Helvetica, Arial, sans-serif;
+      --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      color-scheme: dark;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root:not([data-theme="dark"]) {
+        --bg: #F3F5F7;
+        --surface-1: #E7ECF0;
+        --surface-2: #DBE2E8;
+        --code-bg: #EAF0F4;
+        --ink: #0F1419;
+        --ink-2: #44505D;
+        --ink-3: #647282;
+        --border: rgba(15, 20, 25, 0.11);
+        --border-strong: rgba(15, 20, 25, 0.20);
+        --accent: #0284C7;
+        --accent-hover: #0369A1;
+        --accent-soft: rgba(2, 132, 199, 0.10);
+        --accent-ink: #F8FAFC;
+        --emerald: #059669;
+        --blue: #2563EB;
+        --bar-track: rgba(15, 20, 25, 0.06);
+        --bar-other: rgba(37, 99, 235, 0.42);
+        --bar-leader: #059669;
+        --warn-bg: rgba(180, 83, 9, 0.10);
+        --warn-ink: #B45309;
+        color-scheme: light;
+      }
+    }
+
+    :root[data-theme="light"] {
+      --bg: #F3F5F7;
+      --surface-1: #E7ECF0;
+      --surface-2: #DBE2E8;
+      --code-bg: #EAF0F4;
+      --ink: #0F1419;
+      --ink-2: #44505D;
+      --ink-3: #647282;
+      --border: rgba(15, 20, 25, 0.11);
+      --border-strong: rgba(15, 20, 25, 0.20);
+      --accent: #0284C7;
+      --accent-hover: #0369A1;
+      --accent-soft: rgba(2, 132, 199, 0.10);
+      --accent-ink: #F8FAFC;
+      --emerald: #059669;
+      --blue: #2563EB;
+      --bar-track: rgba(15, 20, 25, 0.06);
+      --bar-other: rgba(37, 99, 235, 0.42);
+      --bar-leader: #059669;
+      --warn-bg: rgba(180, 83, 9, 0.10);
+      --warn-ink: #B45309;
+      color-scheme: light;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      line-height: 1.55;
+      font-size: 15.5px;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    a { color: inherit; text-decoration: none; }
+
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    code {
+      font-family: var(--mono);
+      font-size: 0.88em;
+      background: var(--surface-2);
+      padding: 1px 5px;
+      border-radius: 3px;
+    }
+
+    .wrap {
+      width: 100%;
+      max-width: 1140px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Topbar */
+    .topbar {
+      border-bottom: 1px solid var(--border);
+      background: var(--bg);
+    }
+
+    .topbar-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      min-height: 60px;
+      gap: 16px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: -0.02em;
+      white-space: nowrap;
+    }
+
+    .brand-mark { width: 22px; height: 22px; display: block; flex-shrink: 0; }
+    .brand-dot { color: var(--accent); }
+
+    .nav-group { display: flex; align-items: center; gap: 22px; }
+    .nav-links { display: flex; align-items: center; gap: 22px; }
+
+    .nav-link {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 500;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--ink-2);
+      padding: 6px 0;
+      transition: color 120ms ease;
+    }
+
+    .nav-link:hover { color: var(--ink); }
+    .nav-link.active { color: var(--accent); }
+
+    .theme-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 34px;
+      height: 34px;
+      padding: 0;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      background: var(--surface-1);
+      color: var(--ink-2);
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .theme-btn:hover {
+      background: var(--surface-2);
+      border-color: var(--border-strong);
+      color: var(--ink);
+    }
+
+    .theme-btn svg {
+      width: 16px;
+      height: 16px;
+      stroke: currentColor;
+      stroke-width: 2.1;
+      fill: none;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .icon-sun { display: block; }
+    .icon-moon { display: none; }
+    @media (prefers-color-scheme: light) {
+      :root:not([data-theme="dark"]) .icon-sun { display: none; }
+      :root:not([data-theme="dark"]) .icon-moon { display: block; }
+    }
+    :root[data-theme="light"] .icon-sun { display: none; }
+    :root[data-theme="light"] .icon-moon { display: block; }
+
+    /* Intro & Caveats */
+    .page-head {
+      padding: 36px 0 24px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .eyebrow {
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--ink-3);
+      margin: 0 0 10px;
+    }
+
+    h1 {
+      margin: 0 0 12px;
+      font-size: clamp(1.85rem, 3.4vw, 2.55rem);
+      line-height: 1.1;
+      letter-spacing: -0.03em;
+      font-weight: 700;
+    }
+
+    .lead {
+      margin: 0;
+      color: var(--ink-2);
+      max-width: 70ch;
+      font-size: 15px;
+    }
+
+    .lead a {
+      color: var(--accent);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+
+    .caveats-section {
+      padding: 24px 0 28px;
+    }
+
+    .caveats-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 16px;
+    }
+
+    .disclosure-box {
+      background: var(--surface-1);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 18px 20px;
+    }
+
+    .disclosure-box h2 {
+      margin: 0 0 12px;
+      font-size: 14px;
+      font-family: var(--mono);
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: var(--ink);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .disclosure-box h2 .mark {
+      width: 7px;
+      height: 7px;
+      border-radius: 2px;
+      background: var(--accent);
+      flex-shrink: 0;
+    }
+
+    .disclosure-box h2 .mark-muted {
+      background: var(--emerald);
+    }
+
+    .disclosure-list {
+      margin: 0;
+      padding: 0 0 0 16px;
+      color: var(--ink-2);
+      font-size: 13.5px;
+      line-height: 1.55;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .disclosure-list li {
+      margin-bottom: 8px;
+    }
+
+    .disclosure-list li:last-child {
+      margin-bottom: 0;
+    }
+
+    .disclosure-list strong {
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    /* Suite Explorer */
+    .explorer {
+      padding: 4px 0 48px;
+    }
+
+    .tabs-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 4px;
+      background: var(--surface-1);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      margin-bottom: 20px;
+    }
+
+    .tab-btn {
+      flex: 1 1 auto;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      min-height: 38px;
+      padding: 8px 14px;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--ink-2);
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+      white-space: nowrap;
+    }
+
+    .tab-btn:hover {
+      color: var(--ink);
+      background: var(--surface-2);
+    }
+
+    .tab-btn[aria-selected="true"] {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .controls-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+
+    .pill-group {
+      display: inline-flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      padding: 3px;
+      background: var(--surface-1);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+    }
+
+    .pill-btn {
+      min-height: 30px;
+      padding: 4px 10px;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--ink-2);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
+      cursor: pointer;
+    }
+
+    .pill-btn:hover {
+      color: var(--ink);
+      background: var(--surface-2);
+    }
+
+    .pill-btn.active {
+      background: var(--surface-2);
+      border-color: var(--border-strong);
+      color: var(--ink);
+    }
+
+    .meta-banner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 11px 16px;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      margin-bottom: 16px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--ink-2);
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 8px;
+      border-radius: 4px;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      background: var(--surface-1);
+      color: var(--ink-2);
+      white-space: nowrap;
+    }
+
+    .badge-accent {
+      background: var(--accent-soft);
+      border-color: transparent;
+      color: var(--accent);
+    }
+
+    /* Bar Chart */
+    .chart-card {
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 18px 20px;
+      margin-bottom: 16px;
+    }
+
+    .chart-title-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+
+    .chart-title {
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--ink);
+      margin: 0;
+    }
+
+    .chart-unit {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--ink-3);
+    }
+
+    .bar-list {
+      display: grid;
+      gap: 9px;
+    }
+
+    .bar-row {
+      display: grid;
+      grid-template-columns: 196px minmax(0, 1fr) 136px;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .bar-name {
+      font-family: var(--mono);
+      font-size: 12.5px;
+      color: var(--ink-2);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .bar-row.is-highlight .bar-name {
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .bar-track {
+      height: 18px;
+      background: var(--bar-track);
+      border-radius: 3px;
+      overflow: hidden;
+      position: relative;
+    }
+
+    .bar-fill {
+      height: 100%;
+      border-radius: 3px;
+      background: var(--bar-other);
+      min-width: 2px;
+    }
+
+    .bar-row.is-emerald .bar-fill {
+      background: var(--bar-leader);
+    }
+
+    .bar-row.is-highlight .bar-fill {
+      background: var(--accent);
+    }
+
+    .bar-val {
+      font-family: var(--mono);
+      font-size: 12.5px;
+      text-align: right;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .bar-row.is-highlight .bar-val {
+      font-weight: 600;
+    }
+
+    /* Data Table */
+    .table-wrap {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow-x: auto;
+      background: var(--bg);
+      margin-bottom: 16px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    th, td {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      white-space: nowrap;
+    }
+
+    th {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 500;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: var(--ink-3);
+      background: var(--surface-1);
+    }
+
+    th.num, td.num {
+      text-align: right;
+      font-family: var(--mono);
+    }
+
+    tbody tr:last-child td {
+      border-bottom: none;
+    }
+
+    tbody tr.row-highlight {
+      background: var(--accent-soft);
+    }
+
+    tbody tr.row-highlight td:first-child {
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .suite-note {
+      font-size: 13px;
+      color: var(--ink-2);
+      line-height: 1.55;
+      margin: 0;
+      max-width: 82ch;
+    }
+
+    /* Footer */
+    .footer {
+      border-top: 1px solid var(--border);
+      padding: 20px 0 28px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--ink-3);
+    }
+
+    .footer-inner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px 24px;
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 18px;
+    }
+
+    .footer-links a:hover { color: var(--ink); }
+
+    @media (max-width: 860px) {
+      .caveats-grid {
+        grid-template-columns: minmax(0, 1fr);
+      }
+
+      .bar-row {
+        grid-template-columns: 144px minmax(0, 1fr) 110px;
+        gap: 8px;
+      }
+    }
+
+    @media (max-width: 640px) {
+      .wrap { padding: 0 16px; }
+
+      .topbar-inner {
+        flex-wrap: wrap;
+        padding: 10px 0;
+        gap: 8px;
+      }
+
+      .nav-group {
+        width: 100%;
+        justify-content: space-between;
+        gap: 12px;
+        padding-top: 8px;
+        border-top: 1px solid var(--border);
+      }
+
+      .nav-links { gap: 14px; flex-wrap: wrap; }
+
+      .page-head { padding: 24px 0 18px; }
+      .disclosure-box { padding: 15px 16px; }
+      .chart-card { padding: 14px 14px; }
+
+      .bar-row {
+        grid-template-columns: 116px minmax(0, 1fr) 92px;
+        gap: 8px;
+      }
+
+      .bar-name, .bar-val { font-size: 11.5px; }
+      th, td { padding: 8px 10px; font-size: 12px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <a class="brand" href="../" aria-label="ferro-netsim home">
+        <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="1.25" y="1.25" width="21.5" height="21.5" rx="4" fill="none" stroke="currentColor" stroke-opacity="0.24" stroke-width="1.5" />
+          <path d="M7 17V7l10 10V7" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="square" stroke-linejoin="miter" />
+          <circle cx="7" cy="7" r="2.1" fill="var(--accent)" />
+          <circle cx="17" cy="17" r="2.1" fill="var(--emerald)" />
+        </svg>
+        <span>ferro-netsim<span class="brand-dot">.</span></span>
+      </a>
+      <div class="nav-group">
+        <nav class="nav-links" aria-label="Primary">
+          <a class="nav-link" href="../guide/">Guide</a>
+          <a class="nav-link active" href="./" aria-current="page">Benchmarks</a>
+          <a class="nav-link" href="https://docs.rs/ferro-netsim" rel="noopener">Docs.rs</a>
+          <a class="nav-link" href="https://github.com/vardan-developer/network-simulator" rel="noopener">GitHub</a>
+        </nav>
+        <button class="theme-btn" id="theme-toggle" type="button" aria-label="Switch color theme" title="Switch color theme">
+          <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"></path>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M20.2 14.5A8.2 8.2 0 1 1 9.5 3.8a6.5 6.5 0 0 0 10.7 10.7Z"></path>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="page-head">
+      <div class="wrap">
+        <p class="eyebrow">Real Linux Hardware &middot; GCP c3-standard-8, n2-custom-12 &amp; 4-vCPU KVM</p>
+        <h1>Benchmarks &amp; Scaling</h1>
+        <p class="lead">
+          All measurements below were captured on real Linux hosts running release builds with cgroup v2 enabled, <code>netsim doctor --fix --yes --bench</code> applied, and zero stray processes after teardown. Reproduce directly on your machine with <code>netsim doctor --bench</code> or the <a href="../guide/benchmarks.html">Benchmarks Guide</a>.
+        </p>
+      </div>
+    </section>
+
+    <section class="caveats-section" aria-label="Practical limits and methodology">
+      <div class="wrap caveats-grid">
+        <div class="disclosure-box">
+          <h2><span class="mark" aria-hidden="true"></span>Practical limits &amp; trade-offs</h2>
+          <ol class="disclosure-list">
+            <li><strong>Single-core packet loop:</strong> One simulation runs a single-threaded <code>epoll</code> packet plane for strict determinism. Peak single-sim throughput tops out near <strong>2.91 Gbps</strong> at MTU 1500 and <strong>12.11 Gbps</strong> at MTU 9000 (zero GSO/GRO); scale linearly across cores by running independent pinned simulations.</li>
+            <li><strong>Hyperthread saturation:</strong> Multi-sim aggregate peaks on physical cores (<strong>35.93 Gbps</strong> at <code>K=4</code> on 4-core C3; <strong>30.47 Gbps</strong> at <code>K=8</code> on 6-core N2) and dips once hyperthreads saturate.</li>
+            <li><strong>Per-node kernel overhead:</strong> Each simulated machine owns a real Linux <code>netns</code> + TUN device (~<code>0.36&ndash;0.40 MiB</code> total system RAM and <code>3</code> engine FDs per node), capping single-host density by RAM and <code>RLIMIT_NOFILE</code>.</li>
+          </ol>
+        </div>
+
+        <div class="disclosure-box">
+          <h2><span class="mark mark-muted" aria-hidden="true"></span>Hosts &amp; commit provenance</h2>
+          <ul class="disclosure-list">
+            <li><strong>GCP C3 (<code>deacdf4</code>):</strong> <code>c3-standard-8</code> (Intel Xeon 8481C @ 2.70 GHz, 4 phys / 8 vCPU, 32 GiB, Debian 12, kernel <code>6.1.0-57</code>, <code>tsc</code>).</li>
+            <li><strong>GCP N2 (<code>deacdf4</code>):</strong> <code>n2-custom-12-65536</code> (Intel Xeon @ 2.80 GHz, 6 phys / 12 vCPU, 64 GiB, Debian 12, kernel <code>6.1.0-57</code>, <code>tsc</code>).</li>
+            <li><strong>4-vCPU KVM VM (<code>f7d2d7a</code>):</strong> 4 vCPU / 8 GiB, kernel <code>7.1.5+kali-cloud-amd64</code>, post-M7 pure-Rust parallel <code>rtnetlink</code> boot (<strong>6.3&times;</strong> faster boot &amp; <strong>15.9&times;</strong> faster teardown vs v1).</li>
+            <li><strong>Live host variance:</strong> Virtualized clocks and CPU governors shift absolute numbers; run <code>netsim doctor --bench</code> to measure your host directly.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="explorer" aria-label="Interactive benchmark explorer">
+      <div class="wrap">
+        <div class="tabs-bar" role="tablist" aria-label="Benchmark suites">
+          <button class="tab-btn" role="tab" aria-selected="true" data-suite="latency">1. Latency Fidelity</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-suite="throughput">2. Peak TCP &amp; Multi-Sim</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-suite="clos">3. Clos Scale (500&ndash;8,000)</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-suite="apps">4. Real Linux Apps</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-suite="boot">5. v2 Boot &amp; Teardown</button>
+        </div>
+
+        <div id="suite-root"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap footer-inner">
+      <span>ferro-netsim &middot; v0.2.0 &middot; MIT License</span>
+      <div class="footer-links">
+        <a href="../">Home</a>
+        <a href="../guide/">Guide</a>
+        <a href="../guide/benchmarks.html">Reproduce Guide</a>
+        <a href="https://github.com/vardan-developer/network-simulator/tree/main/scripts" rel="noopener">Benchmark Scripts</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var root = document.documentElement;
+      var toggle = document.getElementById('theme-toggle');
+      function currentTheme() {
+        var explicit = root.getAttribute('data-theme');
+        if (explicit === 'dark' || explicit === 'light') return explicit;
+        return window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+      }
+      if (toggle) {
+        toggle.addEventListener('click', function () {
+          var next = currentTheme() === 'dark' ? 'light' : 'dark';
+          root.setAttribute('data-theme', next);
+          try { localStorage.setItem('netsim-theme', next); } catch (_) {}
+        });
+      }
+
+      var state = {
+        suite: 'latency',
+        latView: 'spin',
+        tpView: 'multisim',
+        closMetric: 'sys_ram',
+        appView: 'iperf',
+        bootMetric: 'boot'
+      };
+
+      var LATENCY_SPIN = [
+        { label: '--spin 500us (p50)', value: 30.5, p99: 36.8, min: 29.7, ping: '35 µs', highlight: true },
+        { label: '--spin 100us (p50)', value: 31.0, p99: 37.7, min: 30.1, ping: '35 µs', highlight: false },
+        { label: '--spin 0 (p50)',     value: 30.4, p99: 99.8, min: 29.6, ping: '35 µs', highlight: false }
+      ];
+
+      var LATENCY_SWEEP = [
+        { target: '0 µs (floor)',  targetUs: 0,     p50: 30.5,    p99: 36.8,    oh: '+30.5 µs', lateness: '1.0 / 2.0 µs' },
+        { target: '100 µs (50 µs 1w)', targetUs: 100,   p50: 143.5,   p99: 155.2,   oh: '+43.5 µs', lateness: '1.0 / 1.0 µs' },
+        { target: '200 µs (100 µs 1w)', targetUs: 200,  p50: 232.0,   p99: 305.6,   oh: '+32.0 µs', lateness: '1.0 / 1.0 µs' },
+        { target: '500 µs (250 µs 1w)', targetUs: 500,  p50: 546.0,   p99: 551.9,   oh: '+46.0 µs', lateness: '1.0 / 1.0 µs' },
+        { target: '1,000 µs (500 µs 1w)', targetUs: 1000, p50: 1046.8, p99: 1064.3, oh: '+46.8 µs', lateness: '1.0 / 1.0 µs' },
+        { target: '2,000 µs (1 ms 1w)', targetUs: 2000, p50: 2060.3,  p99: 2095.3,  oh: '+60.3 µs', lateness: '1.0 / 1.0 µs' },
+        { target: '10,000 µs (5 ms 1w)', targetUs: 10000, p50: 10076.3, p99: 10088.8, oh: '+76.3 µs', lateness: '1.0 / 1.0 µs' },
+        { target: '50,000 µs (25 ms 1w)', targetUs: 50000, p50: 50089.1, p99: 50109.9, oh: '+89.1 µs (0.18%)', lateness: '1.0 / 1.0 µs' }
+      ];
+
+      var TP_SINGLE = [
+        { label: 'MTU 9000 · 1 flow (peak)', value: 12.11, tun: '3.0 µs', drops: 0, highlight: true },
+        { label: 'MTU 9000 · 4 flows',       value: 9.51,  tun: '3.0 µs', drops: 0, emerald: true },
+        { label: 'MTU 1500 · 1 flow',        value: 2.91,  tun: '2.0 µs', drops: 0 },
+        { label: 'MTU 1500 · 4 flows',       value: 2.82,  tun: '2.0 µs', drops: 0 }
+      ];
+
+      var TP_MULTI = [
+        { label: 'C3 · K=4 pinned sims', value: 35.93, host: 'c3-standard-8 (4 phys)', per: '8.72–9.16 Gbps/sim', highlight: true },
+        { label: 'C3 · K=8 (HT sat)',    value: 30.87, host: 'c3-standard-8 (8 vCPU)', per: 'HT saturated' },
+        { label: 'N2 · K=8 pinned sims', value: 30.47, host: 'n2-custom-12 (6 phys)', per: '2.55–5.31 Gbps/sim', emerald: true },
+        { label: 'N2 · K=12 (HT sat)',   value: 28.36, host: 'n2-custom-12 (12 vCPU)', per: 'HT saturated' },
+        { label: 'N2 · K=4 pinned sims', value: 21.99, host: 'n2-custom-12', per: '5.07–5.89 Gbps/sim' },
+        { label: 'C3 · K=2 pinned sims', value: 19.91, host: 'c3-standard-8', per: '9.33–10.58 Gbps/sim' },
+        { label: 'N2 · K=2 pinned sims', value: 14.88, host: 'n2-custom-12', per: '7.23–7.65 Gbps/sim' },
+        { label: 'C3 · K=1 single sim',  value: 12.11, host: 'c3-standard-8', per: '12.11 Gbps/sim' },
+        { label: 'N2 · K=1 single sim',  value: 6.72,  host: 'n2-custom-12', per: '6.72 Gbps/sim' }
+      ];
+
+      var CLOS_DATA = [
+        { m: 500,  s: 12, routes: 6144,   rss: 8.0,  sys_ram: 198,  per_m: '0.40', fds: 1513,  rtt: 42.8, rtt_p99: 69.8, rpc: 3.2, iperf: '—' },
+        { m: 1000, s: 22, routes: 22484,  rss: 11.5, sys_ram: 357,  per_m: '0.36', fds: 3013,  rtt: 41.9, rtt_p99: 71.9, rpc: 3.3, iperf: '—' },
+        { m: 2000, s: 22, routes: 44484,  rss: 17.8, sys_ram: 738,  per_m: '0.37', fds: 6013,  rtt: 41.4, rtt_p99: 72.5, rpc: 2.9, iperf: '—' },
+        { m: 4000, s: 42, routes: 169764, rss: 37.5, sys_ram: 1589, per_m: '0.40', fds: 12013, rtt: 41.2, rtt_p99: 60.2, rpc: 3.5, iperf: '—' },
+        { m: 5000, s: 27, routes: 135729, rss: 35.6, sys_ram: 1975, per_m: '0.40', fds: 15013, rtt: 41.2, rtt_p99: 45.8, rpc: 3.4, iperf: '1,560 Mbps' },
+        { m: 8000, s: 42, routes: 337764, rss: 68.4, sys_ram: 3233, per_m: '0.40', fds: 24013, rtt: 42.1, rtt_p99: 79.8, rpc: 3.7, iperf: '1,546 Mbps', highlight: true }
+      ];
+
+      var APPS_IPERF = [
+        { label: 'DC 1 Gbps · CUBIC',             value: 940.5, unit: 'Mbps', note: '0.4 ms RTT · 33 queue drops', highlight: true },
+        { label: 'DC 1 Gbps · BBR',               value: 939.5, unit: 'Mbps', note: '0.4 ms RTT · low queue backlog', emerald: true },
+        { label: 'DC 1 Gbps · DCTCP + ECN (-P 4)', value: 843.2, unit: 'Mbps', note: '0 retransmits · 0 drops · 28,866 ECN CE marks', emerald: true },
+        { label: 'WAN 100 Mbps · CUBIC (50 ms)',  value: 85.6,  unit: 'Mbps', note: '25 ms 1-way · 512 KB buffer' },
+        { label: 'WAN 100 Mbps · BBR (50 ms)',    value: 85.2,  unit: 'Mbps', note: '25 ms 1-way · 512 KB buffer' }
+      ];
+
+      var APPS_REDIS = [
+        { label: 'DC 0.4 ms RTT (-c 10)',          value: 11152, unit: 'req/s', p50: '0.88 ms',  p99: '0.91 ms',   note: 'Clean datacenter baseline', highlight: true },
+        { label: 'DC + 2% packet loss (-c 10)',    value: 896.9, unit: 'req/s', p50: '0.88 ms',  p99: '208.90 ms', note: 'Exact Linux 200 ms TCP RTO spike', emerald: true },
+        { label: 'WAN 50 ms RTT (-c 10)',          value: 190.7, unit: 'req/s', p50: '50.75 ms', p99: '50.82 ms',  note: 'Textbook Little’s Law (10 / 0.05s)' }
+      ];
+
+      var BOOT_DATA = [
+        { size: 'M = 10 (S=6)',  boot: 155,  tear: 64,  rss: 7.2,  per: 737,  rtt: '0.75 ms', rpc: '11.0 ms' },
+        { size: 'M = 50 (S=4)',  boot: 255,  tear: 165, rss: 7.1,  per: 145,  rtt: '0.85 ms', rpc: '10.5 ms' },
+        { size: 'M = 100 (S=4)', boot: 408,  tear: 266, rss: 7.3,  per: 74,   rtt: '1.08 ms', rpc: '7.6 ms' },
+        { size: 'M = 250 (S=8)', boot: 611,  tear: 568, rss: 8.4,  per: 34,   rtt: '1.78 ms', rpc: '8.5 ms',  note: '6.3× boot / 15.9× teardown vs v1', emerald: true },
+        { size: 'M = 500 (S=12)',boot: 1325, tear: 971, rss: 10.1, per: 20.6, rtt: '3.18 ms', rpc: '9.7 ms',  highlight: true }
+      ];
+
+      function esc(s) {
+        return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      }
+
+      function renderBars(rows, title, unit, directionNote) {
+        var maxVal = rows.reduce(function (m, r) { return Math.max(m, r.value); }, 0) || 1;
+        var html = '<div class="chart-card">';
+        html += '<div class="chart-title-row"><h3 class="chart-title">' + esc(title) + '</h3><span class="chart-unit">' + esc(unit) + (directionNote ? ' &middot; ' + esc(directionNote) : '') + '</span></div>';
+        html += '<div class="bar-list">';
+        rows.forEach(function (r) {
+          var pct = Math.max(1.5, (r.value / maxVal) * 100);
+          var cls = 'bar-row' + (r.highlight ? ' is-highlight' : (r.emerald ? ' is-emerald' : ''));
+          html += '<div class="' + cls + '">';
+          html += '<div class="bar-name" title="' + esc(r.label) + '">' + esc(r.label) + '</div>';
+          html += '<div class="bar-track"><div class="bar-fill" style="width:' + pct.toFixed(2) + '%"></div></div>';
+          html += '<div class="bar-val">' + esc(r.formatted || (r.value + ' ' + unit)) + '</div>';
+          html += '</div>';
+        });
+        html += '</div></div>';
+        return html;
+      }
+
+      function renderLatency() {
+        var controls = '<div class="controls-row"><div class="pill-group" role="group" aria-label="Latency view">';
+        controls += '<button class="pill-btn' + (state.latView === 'spin' ? ' active' : '') + '" data-lat="spin">Zero-Delay Floor (Spin Modes)</button>';
+        controls += '<button class="pill-btn' + (state.latView === 'overhead' ? ' active' : '') + '" data-lat="overhead">Fixed Overhead Across Delay Sweep</button>';
+        controls += '</div></div>';
+
+        var meta = '<div class="meta-banner"><span>GCP c3-standard-8 (deacdf4) &middot; 2 machines, --core 0 --bw 0, MTU 1500 &middot; 200-sample TCP RTT probe</span><span class="badge badge-accent">30.5 &micro;s p50 floor</span></div>';
+
+        var bars;
+        if (state.latView === 'spin') {
+          var rows = [
+            { label: '--spin 500us · p50', value: 30.5, formatted: '30.5 µs', highlight: true },
+            { label: '--spin 500us · p99', value: 36.8, formatted: '36.8 µs', emerald: true },
+            { label: '--spin 100us · p50', value: 31.0, formatted: '31.0 µs' },
+            { label: '--spin 100us · p99', value: 37.7, formatted: '37.7 µs' },
+            { label: '--spin 0 · p50',     value: 30.4, formatted: '30.4 µs' },
+            { label: '--spin 0 · p99',     value: 99.8, formatted: '99.8 µs' }
+          ];
+          bars = renderBars(rows, 'Zero-Delay TCP RTT Floor by Engine Spin Budget', 'µs', 'lower is better');
+        } else {
+          var ohRows = LATENCY_SWEEP.map(function (r, idx) {
+            var diff = +(r.p50 - r.targetUs).toFixed(1);
+            return {
+              label: r.target,
+              value: diff,
+              formatted: '+' + diff.toFixed(1) + ' µs',
+              highlight: idx === 0,
+              emerald: idx === LATENCY_SWEEP.length - 1
+            };
+          });
+          bars = renderBars(ohRows, 'Measured TCP p50 Fixed Overhead Above Target RTT (--spin 500us)', 'µs overhead', 'lower is better');
+        }
+
+        var tbl = '<div class="table-wrap"><table><thead><tr>';
+        tbl += '<th>Target RTT (1-Way)</th><th class="num">Measured p50</th><th class="num">Measured p99</th><th class="num">Fixed Overhead</th><th class="num">Engine Lateness (p50 / p99)</th>';
+        tbl += '</tr></thead><tbody>';
+        LATENCY_SWEEP.forEach(function (r, idx) {
+          tbl += '<tr class="' + (idx === 0 ? 'row-highlight' : '') + '">';
+          tbl += '<td>' + esc(r.target) + '</td>';
+          tbl += '<td class="num">' + r.p50.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + ' &micro;s</td>';
+          tbl += '<td class="num">' + r.p99.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + ' &micro;s</td>';
+          tbl += '<td class="num">' + esc(r.oh) + '</td>';
+          tbl += '<td class="num">' + esc(r.lateness) + '</td>';
+          tbl += '</tr>';
+        });
+        tbl += '</tbody></table></div>';
+
+        var note = '<p class="suite-note">At 50 ms target RTT (25 ms one-way), fixed overhead is +89.1 &micro;s (0.18%), while internal engine timer delivery lateness stays flat at 1.0 &micro;s p50 / 1.0 &micro;s p99 across the entire sweep.</p>';
+        return controls + meta + bars + tbl + note;
+      }
+
+      function renderThroughput() {
+        var controls = '<div class="controls-row"><div class="pill-group" role="group" aria-label="Throughput view">';
+        controls += '<button class="pill-btn' + (state.tpView === 'multisim' ? ' active' : '') + '" data-tp="multisim">Multi-Simulator Scaling (MTU 9000)</button>';
+        controls += '<button class="pill-btn' + (state.tpView === 'single' ? ' active' : '') + '" data-tp="single">Single Simulator (MTU 1500 vs 9000)</button>';
+        controls += '</div></div>';
+
+        var meta = '<div class="meta-banner"><span>Bundled loadgen &middot; 3 s TCP streams, --delay 0ms --bw 0 --spin 100us, zero GSO/GRO</span><span class="badge badge-accent">0 engine overload drops</span></div>';
+
+        var bars;
+        var tbl;
+        if (state.tpView === 'single') {
+          bars = renderBars(TP_SINGLE.map(function (r) {
+            return { label: r.label, value: r.value, formatted: r.value.toFixed(2) + ' Gbps', highlight: r.highlight, emerald: r.emerald };
+          }), 'Single-Simulator Peak TCP Throughput (GCP c3-standard-8)', 'Gbps', 'higher is better');
+
+          tbl = '<div class="table-wrap"><table><thead><tr><th>Configuration</th><th class="num">Throughput</th><th class="num">tun_write p50</th><th class="num">Overload Drops</th></tr></thead><tbody>';
+          TP_SINGLE.forEach(function (r) {
+            tbl += '<tr class="' + (r.highlight ? 'row-highlight' : '') + '">';
+            tbl += '<td>' + esc(r.label) + '</td>';
+            tbl += '<td class="num">' + r.value.toFixed(2) + ' Gbps</td>';
+            tbl += '<td class="num">' + esc(r.tun) + '</td>';
+            tbl += '<td class="num">' + r.drops + '</td>';
+            tbl += '</tr>';
+          });
+          tbl += '</tbody></table></div>';
+        } else {
+          bars = renderBars(TP_MULTI.map(function (r) {
+            return { label: r.label, value: r.value, formatted: r.value.toFixed(2) + ' Gbps', highlight: r.highlight, emerald: r.emerald };
+          }), 'Aggregate TCP Throughput Across Independent Pinned Simulators (MTU 9000)', 'Gbps', 'higher is better');
+
+          tbl = '<div class="table-wrap"><table><thead><tr><th>Run</th><th>Host</th><th class="num">Aggregate</th><th class="num">Per-Sim / Notes</th></tr></thead><tbody>';
+          TP_MULTI.forEach(function (r) {
+            tbl += '<tr class="' + (r.highlight ? 'row-highlight' : '') + '">';
+            tbl += '<td>' + esc(r.label) + '</td>';
+            tbl += '<td>' + esc(r.host) + '</td>';
+            tbl += '<td class="num">' + r.value.toFixed(2) + ' Gbps</td>';
+            tbl += '<td class="num">' + esc(r.per) + '</td>';
+            tbl += '</tr>';
+          });
+          tbl += '</tbody></table></div>';
+        }
+
+        var note = '<p class="suite-note">Each independent simulation pins its single-threaded forwarding core cleanly with <code>--core N</code>, scaling near-linearly across physical cores up to 35.93 Gbps on 4-core GCP C3 before hyperthreading contention sets in.</p>';
+        return controls + meta + bars + tbl + note;
+      }
+
+      function renderClos() {
+        var metrics = {
+          sys_ram: { label: 'Total System RAM', unit: 'MiB', note: '0.36–0.40 MiB/node linear', fmt: function (r) { return r.sys_ram.toLocaleString('en-US') + ' MiB'; }, val: function (r) { return r.sys_ram; } },
+          rss:     { label: 'Engine RSS',       unit: 'MiB', note: 'single Rust process',       fmt: function (r) { return r.rss.toFixed(1) + ' MiB'; }, val: function (r) { return r.rss; } },
+          rtt:     { label: 'Cross-Spine RTT p50', unit: 'µs', note: 'flat from 500 to 8,000', fmt: function (r) { return r.rtt.toFixed(1) + ' µs'; }, val: function (r) { return r.rtt; } },
+          rpc:     { label: 'Fault RPC',        unit: 'ms',  note: 'live link cut/clear',       fmt: function (r) { return r.rpc.toFixed(1) + ' ms'; }, val: function (r) { return r.rpc; } }
+        };
+        var m = metrics[state.closMetric] || metrics.sys_ram;
+
+        var controls = '<div class="controls-row"><div class="pill-group" role="group" aria-label="Clos metric">';
+        Object.keys(metrics).forEach(function (k) {
+          controls += '<button class="pill-btn' + (state.closMetric === k ? ' active' : '') + '" data-clos="' + k + '">' + esc(metrics[k].label) + '</button>';
+        });
+        controls += '</div></div>';
+
+        var meta = '<div class="meta-banner"><span>GCP n2-custom-12-65536 (deacdf4) &middot; 2-spine Clos, --core 0 --spin 100us, bw=0, delay=0ms</span><span class="badge badge-accent">8,000 live machines · 3.16 GiB RAM</span></div>';
+
+        var bars = renderBars(CLOS_DATA.map(function (r) {
+          return {
+            label: r.m.toLocaleString('en-US') + ' machines (S=' + r.s + ')',
+            value: m.val(r),
+            formatted: m.fmt(r),
+            highlight: !!r.highlight,
+            emerald: r.m === 5000
+          };
+        }), 'Large-Scale Clos Fabric — ' + m.label, m.unit, m.note);
+
+        var tbl = '<div class="table-wrap"><table><thead><tr>';
+        tbl += '<th class="num">Machines</th><th class="num">Switches</th><th class="num">Routes</th><th class="num">Engine RSS</th><th class="num">Total Sys RAM</th><th class="num">Open FDs</th><th class="num">RTT p50 / p99</th><th class="num">Fault RPC</th><th class="num">Live iperf3</th>';
+        tbl += '</tr></thead><tbody>';
+        CLOS_DATA.forEach(function (r) {
+          tbl += '<tr class="' + (r.highlight ? 'row-highlight' : '') + '">';
+          tbl += '<td class="num">' + r.m.toLocaleString('en-US') + '</td>';
+          tbl += '<td class="num">' + r.s + '</td>';
+          tbl += '<td class="num">' + r.routes.toLocaleString('en-US') + '</td>';
+          tbl += '<td class="num">' + r.rss.toFixed(1) + ' MiB</td>';
+          tbl += '<td class="num">' + r.sys_ram.toLocaleString('en-US') + ' MiB (' + r.per_m + ')</td>';
+          tbl += '<td class="num">' + r.fds.toLocaleString('en-US') + '</td>';
+          tbl += '<td class="num">' + r.rtt.toFixed(1) + ' / ' + r.rtt_p99.toFixed(1) + ' &micro;s</td>';
+          tbl += '<td class="num">' + r.rpc.toFixed(1) + ' ms</td>';
+          tbl += '<td class="num">' + esc(r.iperf) + '</td>';
+          tbl += '</tr>';
+        });
+        tbl += '</tbody></table></div>';
+
+        var note = '<p class="suite-note">Cross-spine TCP RTT stayed flat at 41.2&ndash;42.8 &micro;s p50 and live fault RPC at 2.9&ndash;3.7 ms all the way to 8,000 machines (337,764 route entries). On GCP c3-standard-8 at M=1,000, cross-spine RTT was 36.3 &micro;s p50 / 42.2 &micro;s p99.</p>';
+        return controls + meta + bars + tbl + note;
+      }
+
+      function renderApps() {
+        var controls = '<div class="controls-row"><div class="pill-group" role="group" aria-label="Real app suite">';
+        controls += '<button class="pill-btn' + (state.appView === 'iperf' ? ' active' : '') + '" data-app="iperf">iperf3 (CUBIC, BBR, DCTCP+ECN)</button>';
+        controls += '<button class="pill-btn' + (state.appView === 'redis' ? ' active' : '') + '" data-app="redis">redis-server + redis-benchmark</button>';
+        controls += '</div></div>';
+
+        var meta = '<div class="meta-banner"><span>GCP c3-standard-8 (deacdf4) &middot; Hybrid 2-spine/2-leaf DC (1 Gbps, 0.4 ms RTT, ecn_k=32KB) + WAN (100 Mbps, 50 ms RTT)</span><span class="badge badge-accent">Unmodified Linux binaries</span></div>';
+
+        var bars, tbl;
+        if (state.appView === 'iperf') {
+          bars = renderBars(APPS_IPERF.map(function (r) {
+            return { label: r.label, value: r.value, formatted: r.value.toFixed(1) + ' Mbps', highlight: r.highlight, emerald: r.emerald };
+          }), 'Unmodified iperf3 Across Simulated DC & WAN Paths', 'Mbps', 'higher is better');
+
+          tbl = '<div class="table-wrap"><table><thead><tr><th>Path &amp; Congestion Control</th><th class="num">Throughput</th><th>Observed Behavior</th></tr></thead><tbody>';
+          APPS_IPERF.forEach(function (r) {
+            tbl += '<tr class="' + (r.highlight ? 'row-highlight' : '') + '"><td>' + esc(r.label) + '</td><td class="num">' + r.value.toFixed(1) + ' Mbps</td><td>' + esc(r.note) + '</td></tr>';
+          });
+          tbl += '</tbody></table></div>';
+        } else {
+          bars = renderBars(APPS_REDIS.map(function (r) {
+            return { label: r.label, value: r.value, formatted: r.value.toLocaleString('en-US') + ' req/s', highlight: r.highlight, emerald: r.emerald };
+          }), 'Unmodified redis-server + redis-benchmark (-c 10)', 'req/s', 'higher is better');
+
+          tbl = '<div class="table-wrap"><table><thead><tr><th>Scenario</th><th class="num">Throughput</th><th class="num">p50</th><th class="num">p99</th><th>Notes</th></tr></thead><tbody>';
+          APPS_REDIS.forEach(function (r) {
+            tbl += '<tr class="' + (r.highlight ? 'row-highlight' : '') + '"><td>' + esc(r.label) + '</td><td class="num">' + r.value.toLocaleString('en-US') + ' req/s</td><td class="num">' + esc(r.p50) + '</td><td class="num">' + esc(r.p99) + '</td><td>' + esc(r.note) + '</td></tr>';
+          });
+          tbl += '</tbody></table></div>';
+        }
+
+        var note = '<p class="suite-note"><code>nginx</code> + <code>curl</code> + live <code>netsim pcap | tshark</code> on the same hybrid topology verified WAN HTTP 200 OK TTFB of 101.9 ms (exact 2&times;50 ms SYN + GET), uninterrupted ECMP failover on <code>fault down</code>, timeout under <code>fault pause</code>, and instant recovery on <code>fault resume</code>.</p>';
+        return controls + meta + bars + tbl + note;
+      }
+
+      function renderBoot() {
+        var modes = {
+          boot: { label: 'Boot Time (ms)', unit: 'ms', note: 'lower is better · 6.3× faster at M=250', val: function (r) { return r.boot; }, fmt: function (r) { return r.boot.toLocaleString('en-US') + ' ms'; } },
+          tear: { label: 'Teardown Time (ms)', unit: 'ms', note: 'lower is better · 15.9× faster at M=250', val: function (r) { return r.tear; }, fmt: function (r) { return r.tear.toLocaleString('en-US') + ' ms'; } },
+          per:  { label: 'Engine RSS / Machine (KiB)', unit: 'KiB/node', note: 'amortizes cleanly at scale', val: function (r) { return r.per; }, fmt: function (r) { return r.per + ' KiB'; } }
+        };
+        var mode = modes[state.bootMetric] || modes.boot;
+
+        var controls = '<div class="controls-row"><div class="pill-group" role="group" aria-label="Boot metric">';
+        Object.keys(modes).forEach(function (k) {
+          controls += '<button class="pill-btn' + (state.bootMetric === k ? ' active' : '') + '" data-boot="' + k + '">' + esc(modes[k].label) + '</button>';
+        });
+        controls += '</div></div>';
+
+        var meta = '<div class="meta-banner"><span>4-vCPU KVM VM (f7d2d7a, post-M7 pure-Rust parallel rtnetlink) &middot; scripts/stress_bench.sh</span><span class="badge badge-accent">500 nodes in 1.33 s</span></div>';
+
+        var bars = renderBars(BOOT_DATA.map(function (r) {
+          return { label: r.size, value: mode.val(r), formatted: mode.fmt(r), highlight: !!r.highlight, emerald: !!r.emerald };
+        }), 'Parallel rtnetlink Lifecycle — ' + mode.label, mode.unit, mode.note);
+
+        var tbl = '<div class="table-wrap"><table><thead><tr>';
+        tbl += '<th>Topology Size</th><th class="num">Boot</th><th class="num">Teardown</th><th class="num">Engine RSS</th><th class="num">RSS / Node</th><th class="num">4-Hop RTT</th><th class="num">Fault RPC</th>';
+        tbl += '</tr></thead><tbody>';
+        BOOT_DATA.forEach(function (r) {
+          tbl += '<tr class="' + (r.highlight ? 'row-highlight' : '') + '">';
+          tbl += '<td>' + esc(r.size) + (r.note ? ' &middot; ' + esc(r.note) : '') + '</td>';
+          tbl += '<td class="num">' + r.boot.toLocaleString('en-US') + ' ms</td>';
+          tbl += '<td class="num">' + r.tear.toLocaleString('en-US') + ' ms</td>';
+          tbl += '<td class="num">' + r.rss.toFixed(1) + ' MiB</td>';
+          tbl += '<td class="num">' + r.per + ' KiB</td>';
+          tbl += '<td class="num">' + esc(r.rtt) + '</td>';
+          tbl += '<td class="num">' + esc(r.rpc) + '</td>';
+          tbl += '</tr>';
+        });
+        tbl += '</tbody></table></div>';
+
+        var note = '<p class="suite-note">Milestone 7 replaced sequential <code>ip</code> subprocess spawning with parallel pure-Rust Netlink (<code>rtnetlink</code>) configuration, cutting M=250 boot from ~3.85 s to 611 ms and teardown from ~9.0 s to 568 ms with zero stray processes or leaked mounts.</p>';
+        return controls + meta + bars + tbl + note;
+      }
+
+      function render() {
+        var container = document.getElementById('suite-root');
+        if (!container) return;
+        document.querySelectorAll('.tab-btn').forEach(function (btn) {
+          btn.setAttribute('aria-selected', btn.getAttribute('data-suite') === state.suite ? 'true' : 'false');
+        });
+        if (state.suite === 'latency') container.innerHTML = renderLatency();
+        else if (state.suite === 'throughput') container.innerHTML = renderThroughput();
+        else if (state.suite === 'clos') container.innerHTML = renderClos();
+        else if (state.suite === 'apps') container.innerHTML = renderApps();
+        else container.innerHTML = renderBoot();
+      }
+
+      document.addEventListener('click', function (ev) {
+        var el = ev.target && ev.target.closest ? ev.target.closest('button') : null;
+        if (!el) return;
+        if (el.hasAttribute('data-suite')) {
+          state.suite = el.getAttribute('data-suite');
+          render();
+        } else if (el.hasAttribute('data-lat')) {
+          state.latView = el.getAttribute('data-lat');
+          render();
+        } else if (el.hasAttribute('data-tp')) {
+          state.tpView = el.getAttribute('data-tp');
+          render();
+        } else if (el.hasAttribute('data-clos')) {
+          state.closMetric = el.getAttribute('data-clos');
+          render();
+        } else if (el.hasAttribute('data-app')) {
+          state.appView = el.getAttribute('data-app');
+          render();
+        } else if (el.hasAttribute('data-boot')) {
+          state.bootMetric = el.getAttribute('data-boot');
+          render();
+        }
+      });
+
+      render();
+    })();
+  </script>
+</body>
+</html>

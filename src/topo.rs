@@ -8,7 +8,7 @@
 //! # Example
 //!
 //! ```rust
-//! use netsim::topo::{Topology, parse_duration, parse_rate};
+//! use ferro_netsim::topo::{Topology, parse_duration, parse_rate};
 //!
 //! assert_eq!(parse_duration("1500ms").unwrap(), 1_500_000_000);
 //! assert!(parse_duration("1.5s").is_err());

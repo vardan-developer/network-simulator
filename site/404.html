@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>404 — Page Not Found · ferro-netsim</title>
+  <meta name="description" content="The requested ferro-netsim documentation page could not be found." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2316191D'/%3E%3Cpath d='M9 22V10l14 12V10' stroke='%23F2F5F8' stroke-width='2.6' stroke-linecap='square' stroke-linejoin='miter' fill='none'/%3E%3Ccircle cx='9' cy='10' r='2.8' fill='%2322D3EE'/%3E%3Ccircle cx='23' cy='22' r='2.8' fill='%2334D399'/%3E%3C/svg%3E" />
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('netsim-theme');
+        if (t === 'dark' || t === 'light') {
+          document.documentElement.setAttribute('data-theme', t);
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <style>
+    :root {
+      --bg: #16191D;
+      --surface-1: #1F242B;
+      --surface-2: #282F38;
+      --ink: #F2F5F8;
+      --ink-2: #A6B0BD;
+      --ink-3: #7A8696;
+      --border: rgba(242, 245, 248, 0.10);
+      --border-strong: rgba(242, 245, 248, 0.20);
+      --accent: #22D3EE;
+      --accent-hover: #38E3FA;
+      --accent-ink: #0B1218;
+      --emerald: #34D399;
+      --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Helvetica, Arial, sans-serif;
+      --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      color-scheme: dark;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root:not([data-theme="dark"]) {
+        --bg: #F3F5F7;
+        --surface-1: #E7ECF0;
+        --surface-2: #DBE2E8;
+        --ink: #0F1419;
+        --ink-2: #44505D;
+        --ink-3: #647282;
+        --border: rgba(15, 20, 25, 0.11);
+        --border-strong: rgba(15, 20, 25, 0.20);
+        --accent: #0284C7;
+        --accent-hover: #0369A1;
+        --accent-ink: #F8FAFC;
+        --emerald: #059669;
+        color-scheme: light;
+      }
+    }
+
+    :root[data-theme="light"] {
+      --bg: #F3F5F7;
+      --surface-1: #E7ECF0;
+      --surface-2: #DBE2E8;
+      --ink: #0F1419;
+      --ink-2: #44505D;
+      --ink-3: #647282;
+      --border: rgba(15, 20, 25, 0.11);
+      --border-strong: rgba(15, 20, 25, 0.20);
+      --accent: #0284C7;
+      --accent-hover: #0369A1;
+      --accent-ink: #F8FAFC;
+      --emerald: #059669;
+      color-scheme: light;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      display: flex;
+      flex-direction: column;
+    }
+
+    a { color: inherit; text-decoration: none; }
+
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .wrap {
+      width: 100%;
+      max-width: 1140px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    .topbar {
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      min-height: 60px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: -0.02em;
+    }
+
+    .brand-mark { width: 22px; height: 22px; display: block; }
+    .brand-dot { color: var(--accent); }
+
+    .theme-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 34px;
+      height: 34px;
+      padding: 0;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      background: var(--surface-1);
+      color: var(--ink-2);
+      cursor: pointer;
+    }
+
+    .theme-btn:hover {
+      background: var(--surface-2);
+      border-color: var(--border-strong);
+      color: var(--ink);
+    }
+
+    .theme-btn svg {
+      width: 16px;
+      height: 16px;
+      stroke: currentColor;
+      stroke-width: 2.1;
+      fill: none;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .icon-sun { display: block; }
+    .icon-moon { display: none; }
+    @media (prefers-color-scheme: light) {
+      :root:not([data-theme="dark"]) .icon-sun { display: none; }
+      :root:not([data-theme="dark"]) .icon-moon { display: block; }
+    }
+    :root[data-theme="light"] .icon-sun { display: none; }
+    :root[data-theme="light"] .icon-moon { display: block; }
+
+    main {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      padding: 56px 0;
+    }
+
+    .card {
+      max-width: 520px;
+      background: var(--surface-1);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 28px;
+    }
+
+    .code-tag {
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      color: var(--accent);
+      font-variant-numeric: tabular-nums;
+      margin: 0 0 10px;
+    }
+
+    h1 {
+      margin: 0 0 12px;
+      font-size: 28px;
+      line-height: 1.15;
+      letter-spacing: -0.025em;
+    }
+
+    p {
+      margin: 0 0 24px;
+      color: var(--ink-2);
+      font-size: 15px;
+      line-height: 1.6;
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .btn-primary,
+    .btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      height: 38px;
+      padding: 0 16px;
+      border-radius: 5px;
+      font-size: 13.5px;
+      font-weight: 600;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: var(--accent-ink);
+    }
+
+    .btn-primary:hover { background: var(--accent-hover); }
+
+    .btn-secondary {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--ink);
+    }
+
+    .btn-secondary:hover { border-color: var(--border-strong); }
+
+    @media (max-width: 640px) {
+      .wrap { padding: 0 16px; }
+      .card { padding: 22px 20px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <a class="brand" id="brand-link" href="./" aria-label="ferro-netsim home">
+        <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="1.25" y="1.25" width="21.5" height="21.5" rx="4" fill="none" stroke="currentColor" stroke-opacity="0.24" stroke-width="1.5" />
+          <path d="M7 17V7l10 10V7" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="square" stroke-linejoin="miter" />
+          <circle cx="7" cy="7" r="2.1" fill="var(--accent)" />
+          <circle cx="17" cy="17" r="2.1" fill="var(--emerald)" />
+        </svg>
+        <span>ferro-netsim<span class="brand-dot">.</span></span>
+      </a>
+      <button class="theme-btn" id="theme-toggle" type="button" aria-label="Switch color theme" title="Switch color theme">
+        <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"></circle>
+          <path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"></path>
+        </svg>
+        <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M20.2 14.5A8.2 8.2 0 1 1 9.5 3.8a6.5 6.5 0 0 0 10.7 10.7Z"></path>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <main>
+    <div class="wrap">
+      <div class="card">
+        <p class="code-tag">HTTP 404</p>
+        <h1>Page not found.</h1>
+        <p>The documentation path you requested does not exist or has moved. Jump back to the landing page, open the guide index, or inspect benchmarks.</p>
+        <div class="actions">
+          <a class="btn-primary" id="home-link" href="./">Back to Home</a>
+          <a class="btn-secondary" id="guide-link" href="./guide/">Open Guide</a>
+          <a class="btn-secondary" id="bench-link" href="./benchmarks/">Benchmarks</a>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      var root = document.documentElement;
+      var toggle = document.getElementById('theme-toggle');
+      function currentTheme() {
+        var explicit = root.getAttribute('data-theme');
+        if (explicit === 'dark' || explicit === 'light') return explicit;
+        return window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+      }
+      if (toggle) {
+        toggle.addEventListener('click', function () {
+          var next = currentTheme() === 'dark' ? 'light' : 'dark';
+          root.setAttribute('data-theme', next);
+          try { localStorage.setItem('netsim-theme', next); } catch (_) {}
+        });
+      }
+
+      // Resolve subpath root cleanly on GitHub Pages (/network-simulator/...) even for deep 404 URLs.
+      var p = window.location.pathname || '';
+      if (p.indexOf('/network-simulator/') === 0) {
+        var base = '/network-simulator/';
+        document.getElementById('brand-link').setAttribute('href', base);
+        document.getElementById('home-link').setAttribute('href', base);
+        document.getElementById('guide-link').setAttribute('href', base + 'guide/');
+        document.getElementById('bench-link').setAttribute('href', base + 'benchmarks/');
+      }
+    })();
+  </script>
+</body>
+</html>

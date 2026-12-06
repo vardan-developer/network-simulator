@@ -2659,33 +2659,38 @@ mod tests {
     #[test]
     fn recv_frame_closes_fds_on_truncated_message() {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        let _fd_guard = crate::test_fd_lock();
-        let count_fds = || std::fs::read_dir("/proc/self/fd").unwrap().count();
-        let base_fds = count_fds();
-        {
-            let mut sv = [-1i32; 2];
-            assert_eq!(
-                unsafe {
-                    libc::socketpair(
-                        libc::AF_UNIX,
-                        libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
-                        0,
-                        sv.as_mut_ptr(),
-                    )
-                },
-                0
-            );
-            let s0 = unsafe { OwnedFd::from_raw_fd(sv[0]) };
-            let s1 = unsafe { OwnedFd::from_raw_fd(sv[1]) };
-            let efd = unsafe { OwnedFd::from_raw_fd(libc::eventfd(0, libc::EFD_CLOEXEC)) };
-            // Send payload larger than recv_seqpacket's 8-byte buffer alongside an SCM_RIGHTS FD.
-            linux::send_seqpacket(s0.as_raw_fd(), b"0123456789abcdef", &[efd.as_raw_fd()]).unwrap();
-            drop(efd);
-            match linux::recv_seqpacket(s1.as_raw_fd(), 8, false) {
-                linux::RecvFrame::Err(e) => assert!(e.contains("truncated"), "got: {e}"),
-                _ => panic!("expected truncated RecvFrame::Err"),
-            }
+        let mut sv = [-1i32; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                    0,
+                    sv.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        let s0 = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+        let s1 = unsafe { OwnedFd::from_raw_fd(sv[1]) };
+        let mut p = [-1i32; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
+            0
+        );
+        let pr = unsafe { OwnedFd::from_raw_fd(p[0]) };
+        let pw = unsafe { OwnedFd::from_raw_fd(p[1]) };
+        // Send payload larger than recv_seqpacket's 8-byte buffer alongside the pipe write end.
+        linux::send_seqpacket(s0.as_raw_fd(), b"0123456789abcdef", &[pw.as_raw_fd()]).unwrap();
+        drop(pw);
+        match linux::recv_seqpacket(s1.as_raw_fd(), 8, false) {
+            linux::RecvFrame::Err(e) => assert!(e.contains("truncated"), "got: {e}"),
+            _ => panic!("expected truncated RecvFrame::Err"),
         }
-        assert_eq!(count_fds(), base_fds, "FD leaked on truncated service recv_frame");
+        // If recv_seqpacket closed the received write end, reading pr immediately observes EOF (0).
+        // If it leaked the FD, non-blocking read returns -1 (EAGAIN).
+        let mut b = [0u8; 1];
+        let n = unsafe { libc::read(pr.as_raw_fd(), b.as_mut_ptr().cast(), 1) };
+        assert_eq!(n, 0, "FD leaked on truncated service recv_frame");
     }
 }
