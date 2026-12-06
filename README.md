@@ -13,7 +13,7 @@
 [![Rootless](https://img.shields.io/badge/Privileges-Rootless%20(Zero%20Sudo)-16A34A?style=flat-square)](#how-it-works)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB?style=flat-square)](LICENSE)
 
-[Quickstart](#30-second-quickstart) · [Why netsim](#how-netsim-compares) · [Examples](#ready-to-run-examples) · [Benchmarks](#benchmarks) · [CLI & TOML Reference](#reference) · [Architecture](ARCHITECTURE.md)
+[Quickstart](#30-second-quickstart) · [Why netsim](#how-netsim-compares) · [Examples](#ready-to-run-examples) · [Benchmarks](#benchmarks) · [Docs](docs/README.md) · [Architecture](ARCHITECTURE.md)
 
 </div>
 
@@ -265,8 +265,15 @@ See **[ARCHITECTURE.md](ARCHITECTURE.md)** for full internals, syscall ordering,
 
 ## Reference
 
+Full guides live in **[`docs/`](docs/README.md)**:
+- **[Getting Started](docs/getting-started.md)** — Install, `doctor --fix --bench`, real daemons, `subuid`, `--no-cgroup`, SSH GUI tunnel
+- **[Topology Reference](docs/topology-reference.md)** — Complete TOML schema, defaults, `[limits]`, multi-NIC routers, NAT gateways, `[[service]]`
+- **[Faults & Chaos Scenarios](docs/faults-and-chaos.md)** — Every `netsim fault` subcommand, composition rules, and `netsim scenario` TOML
+- **[Services & Observability](docs/services-and-observability.md)** — `[[service]]` supervision, `stats --watch`, `pcap`, Prometheus `/metrics`, JSONL/SSE events, GUI
+- **[Benchmarks & Scaling](docs/benchmarks.md)** — Full GCP `c3`/`n2` + v2 benchmark tables and reproduction guide
+
 <details>
-<summary><strong>Complete CLI Reference</strong> (click to expand)</summary>
+<summary><strong>Quick CLI Cheat Sheet</strong> (click to expand)</summary>
 
 Pass `--sim <name>` when multiple simulations are running concurrently.
 
@@ -330,7 +337,7 @@ max_active_faults = 4096
 max_pcap_taps = 16
 max_clients = 64
 max_http_conns = 64
-max_sse_clients = 16
+max_sse_clients = 32
 
 [profile.dc]
 bandwidth = "10Gbps"
@@ -407,7 +414,7 @@ ready_timeout = "10s"
 [[event]]
 at = "2s"
 action = "down"
-target = ["dc1.spine-1", "dc1.leaf-1"]
+between = ["dc1.spine-1", "dc1.leaf-1"]
 duration = "5s"
 
 [[event]]
