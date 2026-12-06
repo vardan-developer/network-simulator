@@ -119,6 +119,20 @@ pub struct ServiceExecPayload {
     pub cmd: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub service_name: String,
+    #[serde(default)]
+    pub use_pidns: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InitMsg {
+    Exited { exit_code: i32 },
+    Error { error: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HelperInitReply {
+    pub init_pid: i32,
 }
 
 /// Parse `/proc/<pid>/net/tcp` or `/proc/<pid>/net/tcp6` contents and check if
@@ -250,8 +264,8 @@ pub mod linux {
     use serde_json::json;
 
     use super::{
-        MAX_CONCURRENT_LAUNCHES, ServiceExecPayload, ServiceRuntimeInfo, ServiceSharedState,
-        ServiceState, proc_net_tcp_has_listen_port,
+        HelperInitReply, InitMsg, MAX_CONCURRENT_LAUNCHES, ServiceExecPayload, ServiceRuntimeInfo,
+        ServiceSharedState, ServiceState, proc_net_tcp_has_listen_port,
     };
     use crate::control::{CtrlMsg, enter_private_mounts_and_cwd};
     use crate::events::{EventBus, mono_now};
@@ -259,6 +273,9 @@ pub mod linux {
     use crate::sim::MachineState;
     use crate::topo::{RestartPolicy, ServiceSpec};
     use crate::{Res, io_err, write_all};
+
+    const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+    const PIDNS_FORCE_EXTRA: Duration = Duration::from_millis(250);
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct MachineWatchInfo {
@@ -286,26 +303,70 @@ pub mod linux {
     }
 
     #[repr(C, align(8))]
-    struct CmsgBuf([u8; 64]);
+    struct CmsgBuf([u8; 128]);
 
-    fn fail_helper(fd: i32, msg: &str) -> ! {
-        let txt = format!("ERR:{msg}");
-        let _ = write_all(fd, txt.as_bytes());
-        unsafe { libc::close(fd) };
-        std::process::exit(1);
+    fn set_cloexec(fd: i32) -> bool {
+        let fl = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        fl >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFD, fl | libc::FD_CLOEXEC) } == 0
     }
 
-    pub fn service_exec_helper(fd: i32) -> ! {
-        if fd < 0 {
-            std::process::exit(1);
+    fn send_seqpacket(fd: i32, bytes: &[u8], fds: &[i32]) -> Res<()> {
+        let mut iov = libc::iovec {
+            iov_base: bytes.as_ptr().cast::<std::ffi::c_void>() as *mut std::ffi::c_void,
+            iov_len: bytes.len(),
+        };
+        let mut cbuf = CmsgBuf([0u8; 128]);
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        if !fds.is_empty() {
+            let payload_len = std::mem::size_of_val(fds);
+            let space = unsafe { libc::CMSG_SPACE(payload_len as _) } as usize;
+            assert!(space <= cbuf.0.len());
+            msg.msg_control = cbuf.0.as_mut_ptr().cast::<std::ffi::c_void>();
+            msg.msg_controllen = space as _;
+            unsafe {
+                let cmsg = libc::CMSG_FIRSTHDR(&msg);
+                (*cmsg).cmsg_level = libc::SOL_SOCKET;
+                (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+                (*cmsg).cmsg_len = libc::CMSG_LEN(payload_len as _) as _;
+                std::ptr::copy_nonoverlapping(
+                    fds.as_ptr().cast::<u8>(),
+                    libc::CMSG_DATA(cmsg),
+                    payload_len,
+                );
+            }
         }
-        let fl = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        if fl < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, fl | libc::FD_CLOEXEC) } != 0 {
-            fail_helper(fd, "cannot set FD_CLOEXEC on helper socket");
+        loop {
+            let n = unsafe { libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL) };
+            if n < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(format!("sendmsg: {e}"));
+            }
+            if n as usize != bytes.len() {
+                return Err("short sendmsg".into());
+            }
+            return Ok(());
         }
+    }
 
-        let mut buf = vec![0u8; 1024 * 1024];
-        let mut cbuf = CmsgBuf([0u8; 64]);
+    enum RecvFrame {
+        Data {
+            bytes: Vec<u8>,
+            fds: Vec<OwnedFd>,
+            peer_pid: Option<i32>,
+        },
+        Eof,
+        WouldBlock,
+        Err(String),
+    }
+
+    fn recv_seqpacket(fd: i32, max_len: usize, nonblock: bool) -> RecvFrame {
+        let mut buf = vec![0u8; max_len];
+        let mut cbuf = CmsgBuf([0u8; 128]);
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         let mut iov = libc::iovec {
             iov_base: buf.as_mut_ptr().cast::<std::ffi::c_void>(),
@@ -316,26 +377,31 @@ pub mod linux {
         msg.msg_control = cbuf.0.as_mut_ptr().cast::<std::ffi::c_void>();
         msg.msg_controllen = cbuf.0.len();
 
+        let flags = libc::MSG_CMSG_CLOEXEC | if nonblock { libc::MSG_DONTWAIT } else { 0 };
         let r = loop {
-            let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_CMSG_CLOEXEC) };
-            if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
+            let n = unsafe { libc::recvmsg(fd, &mut msg, flags) };
+            if n < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                if nonblock && e.raw_os_error() == Some(libc::EAGAIN) {
+                    return RecvFrame::WouldBlock;
+                }
+                return RecvFrame::Err(format!("recvmsg: {}", io_err(&e)));
             }
             break n;
         };
-        if r < 0 {
-            fail_helper(fd, &format!("recvmsg: {}", io_err(&std::io::Error::last_os_error())));
-        }
         if r == 0 {
-            // Supervisor aborted/cancelled before attach completed.
-            unsafe { libc::close(fd) };
-            std::process::exit(1);
+            return RecvFrame::Eof;
         }
         if msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
-            fail_helper(fd, "truncated helper launch message");
+            return RecvFrame::Err("truncated seqpacket message".into());
         }
+        buf.truncate(r as usize);
 
-        let mut fds: Vec<OwnedFd> = Vec::with_capacity(2);
+        let mut fds = Vec::new();
+        let mut peer_pid = None;
         unsafe {
             let mut hc = libc::CMSG_FIRSTHDR(&msg);
             while !hc.is_null() {
@@ -353,43 +419,90 @@ pub mod linux {
                         );
                         fds.push(OwnedFd::from_raw_fd(raw));
                     }
-                } else {
-                    fail_helper(fd, "unexpected control message");
+                } else if (*hc).cmsg_level == libc::SOL_SOCKET
+                    && (*hc).cmsg_type == libc::SCM_CREDENTIALS
+                {
+                    let hdr_len = libc::CMSG_LEN(0) as usize;
+                    let data_bytes = ((*hc).cmsg_len as usize).saturating_sub(hdr_len);
+                    if data_bytes >= std::mem::size_of::<libc::ucred>() {
+                        let mut cred: libc::ucred = std::mem::zeroed();
+                        std::ptr::copy_nonoverlapping(
+                            libc::CMSG_DATA(hc),
+                            (&mut cred as *mut libc::ucred).cast::<u8>(),
+                            std::mem::size_of::<libc::ucred>(),
+                        );
+                        if cred.pid > 0 {
+                            peer_pid = Some(cred.pid);
+                        }
+                    }
                 }
                 hc = libc::CMSG_NXTHDR(&msg, hc);
             }
         }
-        if fds.len() != 2 {
-            fail_helper(fd, &format!("expected 2 namespace fds, got {}", fds.len()));
+        RecvFrame::Data {
+            bytes: buf,
+            fds,
+            peer_pid,
         }
+    }
 
-        let payload: ServiceExecPayload = match serde_json::from_slice(&buf[..r as usize]) {
-            Ok(p) => p,
-            Err(e) => fail_helper(fd, &format!("bad launch payload: {e}")),
-        };
-        if payload.cmd.is_empty() {
-            fail_helper(fd, "empty service command");
+    fn try_pidfd_open(pid: i32) -> Option<OwnedFd> {
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) };
+        if fd >= 0 {
+            let fd = fd as i32;
+            let _ = set_cloexec(fd);
+            Some(unsafe { OwnedFd::from_raw_fd(fd) })
+        } else {
+            None
         }
+    }
 
-        if unsafe { libc::setns(fds[0].as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
-            fail_helper(fd, &format!("setns(net): {}", io_err(&std::io::Error::last_os_error())));
+    fn send_sigkill_init(init_pidfd: Option<&OwnedFd>, init_pid: i32) {
+        if let Some(pfd) = init_pidfd {
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    pfd.as_raw_fd(),
+                    libc::SIGKILL,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0 as libc::c_uint,
+                )
+            };
+            if rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                return;
+            }
         }
-        if unsafe { libc::setns(fds[1].as_raw_fd(), libc::CLONE_NEWUTS) } != 0 {
-            fail_helper(fd, &format!("setns(uts): {}", io_err(&std::io::Error::last_os_error())));
+        if init_pid > 0 {
+            unsafe { libc::kill(init_pid, libc::SIGKILL) };
         }
-        drop(fds);
+    }
 
-        if let Err(e) = enter_private_mounts_and_cwd(
-            &payload.hosts_path,
-            &payload.resolv_path,
-            payload.private_tmp_path.as_deref(),
-            payload.private_run_path.as_deref(),
-            payload.orig_cwd.as_deref().map(Path::new),
-            payload.workdir.as_deref(),
-        ) {
-            fail_helper(fd, &e);
-        }
+    fn fail_helper(fd: i32, msg: &str) -> ! {
+        let txt = format!("ERR:{msg}");
+        let _ = send_seqpacket(fd, txt.as_bytes(), &[]);
+        unsafe { libc::close(fd) };
+        unsafe { libc::_exit(1) };
+    }
 
+    fn send_init_msg(ctrl_fd: i32, msg: &InitMsg) {
+        if let Ok(bytes) = serde_json::to_vec(msg) {
+            let _ = send_seqpacket(ctrl_fd, &bytes, &[]);
+        }
+    }
+
+    fn reset_signals_for_payload() {
+        unsafe {
+            let mut mask: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut mask);
+            libc::sigprocmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut());
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+        }
+    }
+
+    fn apply_env_and_exec(payload: &ServiceExecPayload, err_fd: i32) -> ! {
         unsafe {
             std::env::remove_var("NETSIM_EXEC_SCOPED");
             std::env::set_var("NETSIM_SERVICE", &payload.service_name);
@@ -405,15 +518,353 @@ pub mod linux {
             .collect()
         {
             Ok(v) => v,
-            Err(_) => fail_helper(fd, "cmd contains NUL byte"),
+            Err(_) => {
+                let _ = send_seqpacket(err_fd, b"ERR:cmd contains NUL byte", &[]);
+                unsafe { libc::close(err_fd) };
+                unsafe { libc::_exit(127) };
+            }
         };
         let mut ptrs: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
         ptrs.push(std::ptr::null());
         unsafe { libc::execvp(c_args[0].as_ptr(), ptrs.as_ptr()) };
-        fail_helper(
-            fd,
-            &format!("execvp {}: {}", payload.cmd[0], io_err(&std::io::Error::last_os_error())),
+        let msg = format!(
+            "ERR:execvp {}: {}",
+            payload.cmd[0],
+            io_err(&std::io::Error::last_os_error())
         );
+        let _ = send_seqpacket(err_fd, msg.as_bytes(), &[]);
+        unsafe { libc::close(err_fd) };
+        unsafe { libc::_exit(127) };
+    }
+
+    fn run_pidns_init(payload: ServiceExecPayload, init_ctrl: OwnedFd, pay_cred: OwnedFd) -> ! {
+        let ctrl_fd = init_ctrl.as_raw_fd();
+        let cred_fd = pay_cred.as_raw_fd();
+
+        if let Err(e) = enter_private_mounts_and_cwd(
+            &payload.hosts_path,
+            &payload.resolv_path,
+            payload.private_tmp_path.as_deref(),
+            payload.private_run_path.as_deref(),
+            payload.orig_cwd.as_deref().map(Path::new),
+            payload.workdir.as_deref(),
+            true,
+        ) {
+            send_init_msg(ctrl_fd, &InitMsg::Error { error: e });
+            drop(pay_cred);
+            drop(init_ctrl);
+            unsafe { libc::_exit(1) };
+        }
+
+        // Check exclusive supervisor control channel before launching payload (catches setup-time STOP or supervisor death).
+        let mut pre_pfd = libc::pollfd {
+            fd: ctrl_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let pre_rc = unsafe { libc::poll(&mut pre_pfd, 1, 0) };
+        if pre_rc > 0 && (pre_pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            drop(pay_cred);
+            drop(init_ctrl);
+            unsafe { libc::_exit(0) };
+        }
+
+        // Block SIGCHLD/SIGTERM/SIGINT and route them cleanly through signalfd so PID 1 never misses signals.
+        let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut mask);
+            libc::sigaddset(&mut mask, libc::SIGCHLD);
+            libc::sigaddset(&mut mask, libc::SIGTERM);
+            libc::sigaddset(&mut mask, libc::SIGINT);
+            libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut());
+        }
+        let sfd_raw = unsafe { libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC) };
+        if sfd_raw < 0 {
+            let e = format!("signalfd: {}", io_err(&std::io::Error::last_os_error()));
+            send_init_msg(ctrl_fd, &InitMsg::Error { error: e });
+            drop(pay_cred);
+            drop(init_ctrl);
+            unsafe { libc::_exit(1) };
+        }
+        let sig_fd = unsafe { OwnedFd::from_raw_fd(sfd_raw) };
+
+        let pay_pid = unsafe { libc::fork() };
+        if pay_pid < 0 {
+            let e = format!("fork payload: {}", io_err(&std::io::Error::last_os_error()));
+            send_init_msg(ctrl_fd, &InitMsg::Error { error: e });
+            drop(pay_cred);
+            drop(sig_fd);
+            drop(init_ctrl);
+            unsafe { libc::_exit(1) };
+        }
+        if pay_pid == 0 {
+            // Payload process (PID 2 in service PID namespace): sole writer of pay_cred.
+            drop(init_ctrl);
+            drop(sig_fd);
+            unsafe { libc::setpgid(0, 0) };
+            reset_signals_for_payload();
+            // Send ready marker on pay_cred so supervisor receives outer-visible payload PID via SCM_CREDENTIALS.
+            if let Err(e) = send_seqpacket(cred_fd, b"R", &[]) {
+                let _ = send_seqpacket(cred_fd, format!("ERR:{e}").as_bytes(), &[]);
+                unsafe { libc::close(cred_fd) };
+                unsafe { libc::_exit(127) };
+            }
+            // pay_cred is FD_CLOEXEC: successful execvp closes it atomically (EOF confirms launch).
+            apply_env_and_exec(&payload, cred_fd);
+        }
+
+        // PID 1 init: immediately drop pay_cred so payload is the sole writer.
+        drop(pay_cred);
+
+        let mut stopping_deadline: Option<Instant> = None;
+        let mut main_exited: Option<i32> = None;
+        let mut ctrl_open = true;
+
+        let begin_stop = |stopping_deadline: &mut Option<Instant>| {
+            if stopping_deadline.is_none() {
+                *stopping_deadline = Some(Instant::now() + SHUTDOWN_GRACE);
+                // Signal payload group AND all processes in this PID namespace except PID 1.
+                unsafe {
+                    libc::kill(-pay_pid, libc::SIGTERM);
+                    libc::kill(-1, libc::SIGTERM);
+                }
+            }
+        };
+
+        let reap_children = |main_exited: &mut Option<i32>| {
+            loop {
+                let mut st: libc::c_int = 0;
+                let rc = unsafe { libc::waitpid(-1, &mut st, libc::__WALL | libc::WNOHANG) };
+                if rc < 0 {
+                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+                if rc == 0 {
+                    break;
+                }
+                if rc == pay_pid && main_exited.is_none() {
+                    *main_exited = Some(decode_wait_status(st));
+                }
+            }
+        };
+
+        loop {
+            reap_children(&mut main_exited);
+            if let Some(code) = main_exited {
+                if ctrl_open {
+                    send_init_msg(ctrl_fd, &InitMsg::Exited { exit_code: code });
+                }
+                drop(sig_fd);
+                drop(init_ctrl);
+                // PID 1 exit triggers kernel SIGKILL of every remaining process in this PID namespace.
+                unsafe { libc::_exit(0) };
+            }
+
+            let timeout_ms: libc::c_int = match stopping_deadline {
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        reap_children(&mut main_exited);
+                        if let Some(code) = main_exited {
+                            if ctrl_open {
+                                send_init_msg(ctrl_fd, &InitMsg::Exited { exit_code: code });
+                            }
+                        }
+                        drop(sig_fd);
+                        drop(init_ctrl);
+                        unsafe { libc::_exit(0) };
+                    }
+                    let rem = dl.saturating_duration_since(now).as_millis();
+                    (rem.clamp(1, 100)) as libc::c_int
+                }
+                None => 250,
+            };
+
+            let mut pfds = [
+                libc::pollfd {
+                    fd: if ctrl_open { ctrl_fd } else { -1 },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: sig_fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+
+            let prc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+            if prc < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                begin_stop(&mut stopping_deadline);
+                continue;
+            }
+
+            if ctrl_open && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                match recv_seqpacket(ctrl_fd, 256, true) {
+                    RecvFrame::Data { bytes, .. } => {
+                        if bytes == b"STOP" {
+                            begin_stop(&mut stopping_deadline);
+                        }
+                    }
+                    RecvFrame::Eof | RecvFrame::Err(_) => {
+                        // Exclusive supervisor handle closed (e.g. SIGKILL on netsim up): tear down immediately.
+                        ctrl_open = false;
+                        begin_stop(&mut stopping_deadline);
+                    }
+                    RecvFrame::WouldBlock => {
+                        if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
+                            ctrl_open = false;
+                            begin_stop(&mut stopping_deadline);
+                        }
+                    }
+                }
+            }
+
+            if (pfds[1].revents & libc::POLLIN) != 0 {
+                let mut si: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
+                loop {
+                    let n = unsafe {
+                        libc::read(
+                            sig_fd.as_raw_fd(),
+                            (&mut si as *mut libc::signalfd_siginfo).cast::<std::ffi::c_void>(),
+                            std::mem::size_of::<libc::signalfd_siginfo>(),
+                        )
+                    };
+                    if n != std::mem::size_of::<libc::signalfd_siginfo>() as isize {
+                        break;
+                    }
+                    let signo = si.ssi_signo as i32;
+                    if signo == libc::SIGTERM || signo == libc::SIGINT {
+                        begin_stop(&mut stopping_deadline);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn service_exec_helper(fd: i32) -> ! {
+        if fd < 0 {
+            unsafe { libc::_exit(1) };
+        }
+        if !set_cloexec(fd) {
+            fail_helper(fd, "cannot set FD_CLOEXEC on helper socket");
+        }
+
+        let (bytes, mut fds) = match recv_seqpacket(fd, 1024 * 1024, false) {
+            RecvFrame::Data { bytes, fds, .. } => (bytes, fds),
+            RecvFrame::Eof => {
+                unsafe { libc::close(fd) };
+                unsafe { libc::_exit(1) };
+            }
+            RecvFrame::WouldBlock => fail_helper(fd, "unexpected EAGAIN"),
+            RecvFrame::Err(e) => fail_helper(fd, &e),
+        };
+
+        let payload: ServiceExecPayload = match serde_json::from_slice(&bytes) {
+            Ok(p) => p,
+            Err(e) => fail_helper(fd, &format!("bad launch payload: {e}")),
+        };
+        if payload.cmd.is_empty() {
+            fail_helper(fd, "empty service command");
+        }
+
+        let expected_fds = if payload.use_pidns { 4 } else { 2 };
+        if fds.len() != expected_fds {
+            fail_helper(
+                fd,
+                &format!("expected {expected_fds} launch fds, got {}", fds.len()),
+            );
+        }
+
+        let net_fd = fds.remove(0);
+        let uts_fd = fds.remove(0);
+
+        if unsafe { libc::setns(net_fd.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+            fail_helper(
+                fd,
+                &format!("setns(net): {}", io_err(&std::io::Error::last_os_error())),
+            );
+        }
+        if unsafe { libc::setns(uts_fd.as_raw_fd(), libc::CLONE_NEWUTS) } != 0 {
+            fail_helper(
+                fd,
+                &format!("setns(uts): {}", io_err(&std::io::Error::last_os_error())),
+            );
+        }
+        drop(net_fd);
+        drop(uts_fd);
+
+        if !payload.use_pidns {
+            // Direct cgroup v2 path: cgroup.kill provides kernel containment without extra init process.
+            if let Err(e) = enter_private_mounts_and_cwd(
+                &payload.hosts_path,
+                &payload.resolv_path,
+                payload.private_tmp_path.as_deref(),
+                payload.private_run_path.as_deref(),
+                payload.orig_cwd.as_deref().map(Path::new),
+                payload.workdir.as_deref(),
+                false,
+            ) {
+                fail_helper(fd, &e);
+            }
+            apply_env_and_exec(&payload, fd);
+        }
+
+        // Strict --no-cgroup path: create a dedicated per-service PID namespace + PID 1 init shim.
+        let init_ctrl = fds.remove(0);
+        let pay_cred = fds.remove(0);
+
+        if unsafe { libc::unshare(libc::CLONE_NEWPID) } != 0 {
+            fail_helper(
+                fd,
+                &format!(
+                    "strict --no-cgroup containment failed: unshare(CLONE_NEWPID): {}",
+                    io_err(&std::io::Error::last_os_error())
+                ),
+            );
+        }
+
+        let init_outer_pid = unsafe { libc::fork() };
+        if init_outer_pid < 0 {
+            fail_helper(
+                fd,
+                &format!("fork pidns init: {}", io_err(&std::io::Error::last_os_error())),
+            );
+        }
+        if init_outer_pid == 0 {
+            unsafe { libc::close(fd) };
+            run_pidns_init(payload, init_ctrl, pay_cred);
+        }
+
+        // Outer helper process: close child endpoints immediately, hand init handle to supervisor,
+        // and block waiting for init to exit (pinning init_outer_pid until fully reaped).
+        drop(init_ctrl);
+        drop(pay_cred);
+
+        let init_pidfd = try_pidfd_open(init_outer_pid);
+        let reply = serde_json::to_vec(&HelperInitReply {
+            init_pid: init_outer_pid,
+        })
+        .unwrap_or_default();
+        let reply_fds: Vec<i32> = init_pidfd.iter().map(|f| f.as_raw_fd()).collect();
+        let _ = send_seqpacket(fd, &reply, &reply_fds);
+        drop(init_pidfd);
+        unsafe { libc::close(fd) };
+
+        let mut st: libc::c_int = 0;
+        loop {
+            let rc = unsafe { libc::waitpid(init_outer_pid, &mut st, 0) };
+            if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+        unsafe { libc::_exit(0) };
     }
 
     pub struct SupervisorWake {
@@ -471,6 +922,94 @@ pub mod linux {
         }
     }
 
+    enum Containment {
+        Direct {
+            wait_pid: i32,
+            pgid: i32,
+        },
+        PidNs {
+            wait_pid: i32,
+            init_pid: i32,
+            init_pidfd: Option<OwnedFd>,
+            payload_pid: i32,
+            ctrl_sock: OwnedFd,
+            reported_exit: Option<i32>,
+        },
+    }
+
+    impl Containment {
+        fn wait_pid(&self) -> i32 {
+            match self {
+                Containment::Direct { wait_pid, .. } => *wait_pid,
+                Containment::PidNs { wait_pid, .. } => *wait_pid,
+            }
+        }
+
+        fn payload_pid(&self) -> i32 {
+            match self {
+                Containment::Direct { wait_pid, .. } => *wait_pid,
+                Containment::PidNs { payload_pid, .. } => *payload_pid,
+            }
+        }
+
+        fn send_stop(&self) {
+            match self {
+                Containment::Direct { pgid, .. } => {
+                    unsafe { libc::kill(-*pgid, libc::SIGTERM) };
+                }
+                Containment::PidNs { ctrl_sock, .. } => {
+                    let _ = send_seqpacket(ctrl_sock.as_raw_fd(), b"STOP", &[]);
+                }
+            }
+        }
+
+        fn force_kill(&self) {
+            match self {
+                Containment::Direct { pgid, .. } => {
+                    unsafe { libc::kill(-*pgid, libc::SIGKILL) };
+                }
+                Containment::PidNs {
+                    init_pidfd,
+                    init_pid,
+                    wait_pid,
+                    ..
+                } => {
+                    if *init_pid > 0 {
+                        send_sigkill_init(init_pidfd.as_ref(), *init_pid);
+                    } else {
+                        unsafe { libc::kill(*wait_pid, libc::SIGKILL) };
+                    }
+                }
+            }
+        }
+    }
+
+    enum LaunchChannel {
+        Direct {
+            wait_pid: i32,
+            pgid: i32,
+            sup_sock: OwnedFd,
+            err_buf: Vec<u8>,
+        },
+        PidNs {
+            wait_pid: i32,
+            sup_sock: OwnedFd,
+            ctrl_sock: OwnedFd,
+            cred_sock: OwnedFd,
+            init_pid: Option<i32>,
+            init_pidfd: Option<OwnedFd>,
+            payload_pid: Option<i32>,
+            cred_eof: bool,
+            early_exit: Option<i32>,
+        },
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum StopAfter {
+        ApplyPolicy,
+        EpochReplaced,
+    }
+
     enum Phase {
         WaitingStart {
             at: Instant,
@@ -480,23 +1019,28 @@ pub mod linux {
             at: Instant,
         },
         Launching {
-            pid: i32,
-            pgid: i32,
             epoch: u64,
             netns_dev: u64,
             netns_ino: u64,
-            sup_sock: OwnedFd,
-            err_buf: Vec<u8>,
+            chan: LaunchChannel,
             deadline: Instant,
         },
         Alive {
-            pid: i32,
-            pgid: i32,
+            containment: Containment,
             epoch: u64,
             netns_dev: u64,
             netns_ino: u64,
             probe_deadline: Option<Instant>,
             next_probe: Option<Instant>,
+        },
+        Stopping {
+            containment: Containment,
+            wait_reaped: bool,
+            grace_deadline: Instant,
+            force_deadline: Instant,
+            force_sent: bool,
+            final_exit: Option<i32>,
+            after: StopAfter,
         },
         Done,
     }
@@ -525,7 +1069,11 @@ pub mod linux {
             )
         };
         if fd < 0 {
-            return Err(format!("open {}: {}", dir.display(), io_err(&std::io::Error::last_os_error())));
+            return Err(format!(
+                "open {}: {}",
+                dir.display(),
+                io_err(&std::io::Error::last_os_error())
+            ));
         }
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(fd, &mut st) } != 0 {
@@ -543,7 +1091,8 @@ pub mod linux {
 
     fn open_service_log_fd(services_dir_fd: i32, name: &str, log_path: &Path) -> Res<OwnedFd> {
         let fname = format!("{name}.log");
-        let c = CString::new(fname.as_str()).map_err(|_| format!("invalid service log name {fname}"))?;
+        let c =
+            CString::new(fname.as_str()).map_err(|_| format!("invalid service log name {fname}"))?;
         let flags = libc::O_CREAT | libc::O_APPEND | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         let fd = unsafe { libc::openat(services_dir_fd, c.as_ptr(), flags, 0o600 as libc::c_int) };
         if fd < 0 {
@@ -561,55 +1110,25 @@ pub mod linux {
         }
         if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
             unsafe { libc::close(fd) };
-            return Err(format!("service log must be a regular file: {}", log_path.display()));
+            return Err(format!(
+                "service log must be a regular file: {}",
+                log_path.display()
+            ));
         }
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    fn send_launch_frame(fd: i32, payload: &ServiceExecPayload, net_fd: i32, uts_fd: i32) -> Res<()> {
-        let json_bytes = serde_json::to_vec(payload).map_err(|e| format!("serialize payload: {e}"))?;
-        let mut iov = libc::iovec {
-            iov_base: json_bytes.as_ptr().cast::<std::ffi::c_void>() as *mut std::ffi::c_void,
-            iov_len: json_bytes.len(),
-        };
-        let mut cbuf = CmsgBuf([0u8; 64]);
-        let fds_raw = [net_fd, uts_fd];
-        let payload_len = std::mem::size_of_val(&fds_raw);
-        let space = unsafe { libc::CMSG_SPACE(payload_len as _) } as usize;
-        assert!(space <= cbuf.0.len());
-        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cbuf.0.as_mut_ptr().cast::<std::ffi::c_void>();
-        msg.msg_controllen = space as _;
-        unsafe {
-            let cmsg = libc::CMSG_FIRSTHDR(&msg);
-            (*cmsg).cmsg_level = libc::SOL_SOCKET;
-            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-            (*cmsg).cmsg_len = libc::CMSG_LEN(payload_len as _) as _;
-            std::ptr::copy_nonoverlapping(
-                fds_raw.as_ptr().cast::<u8>(),
-                libc::CMSG_DATA(cmsg),
-                payload_len,
-            );
-        }
-        loop {
-            let n = unsafe { libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL) };
-            if n < 0 {
-                let e = std::io::Error::last_os_error();
-                if e.raw_os_error() == Some(libc::EINTR) {
-                    continue;
-                }
-                return Err(format!("sendmsg: {e}"));
-            }
-            if n as usize != json_bytes.len() {
-                return Err("short sendmsg to service helper".into());
-            }
-            return Ok(());
-        }
+    fn append_service_log(log_path: &Path, line: &str) {
+        let _ = std::fs::OpenOptions::new()
+            .append(true)
+            .open(log_path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
     }
 
     fn stat_proc_netns(pid: i32) -> Option<(u64, u64)> {
+        if pid <= 0 {
+            return None;
+        }
         let path = format!("/proc/{pid}/ns/net");
         let c = CString::new(path).ok()?;
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -621,6 +1140,9 @@ pub mod linux {
     }
 
     fn check_tcp_listen(pid: i32, port: u16) -> bool {
+        if pid <= 0 {
+            return false;
+        }
         if let Ok(s) = std::fs::read_to_string(format!("/proc/{pid}/net/tcp")) {
             if proc_net_tcp_has_listen_port(&s, port) {
                 return true;
@@ -644,31 +1166,48 @@ pub mod linux {
         }
     }
 
-    fn reap_nonblock(pid: i32) -> Option<i32> {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ReapStatus {
+        Running,
+        Exited(i32),
+        NoChild,
+        Err(i32),
+    }
+
+    fn reap_nonblock(pid: i32) -> ReapStatus {
         let mut status: libc::c_int = 0;
         loop {
             let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
             if rc < 0 {
-                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if errno == libc::EINTR {
                     continue;
                 }
-                return Some(1);
+                return if errno == libc::ECHILD {
+                    ReapStatus::NoChild
+                } else {
+                    ReapStatus::Err(errno)
+                };
             }
             if rc == 0 {
-                return None;
+                return ReapStatus::Running;
             }
-            return Some(decode_wait_status(status));
+            return ReapStatus::Exited(decode_wait_status(status));
         }
     }
 
-    fn reap_blocking(pid: i32) -> i32 {
+    fn reap_blocking(pid: i32) -> Option<i32> {
         let mut status: libc::c_int = 0;
         loop {
             let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
             if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
-            return if rc > 0 { decode_wait_status(status) } else { 1 };
+            return if rc > 0 {
+                Some(decode_wait_status(status))
+            } else {
+                None
+            };
         }
     }
 
@@ -697,12 +1236,41 @@ pub mod linux {
         }
     }
 
+    fn drain_ctrl_msgs(ctrl_fd: i32) -> (Option<i32>, Option<String>, bool) {
+        let mut exit_code = None;
+        let mut err_msg = None;
+        let mut eof = false;
+        loop {
+            match recv_seqpacket(ctrl_fd, 4096, true) {
+                RecvFrame::Data { bytes, .. } => {
+                    if let Ok(msg) = serde_json::from_slice::<InitMsg>(&bytes) {
+                        match msg {
+                            InitMsg::Exited { exit_code: c } => exit_code = Some(c),
+                            InitMsg::Error { error } => err_msg = Some(error),
+                        }
+                    }
+                }
+                RecvFrame::Eof => {
+                    eof = true;
+                    break;
+                }
+                RecvFrame::WouldBlock => break,
+                RecvFrame::Err(_) => {
+                    eof = true;
+                    break;
+                }
+            }
+        }
+        (exit_code, err_msg, eof)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_service_supervisor(
         specs: Vec<ServiceSpec>,
         run_id: String,
         run_dir: PathBuf,
         orig_cwd: Option<PathBuf>,
+        use_pidns: bool,
         req_tx: Sender<CtrlMsg>,
         ctrl_efd: i32,
         watch_rx: tokio::sync::watch::Receiver<Vec<MachineWatchInfo>>,
@@ -726,6 +1294,7 @@ pub mod linux {
                     services_dir_fd,
                     exe,
                     orig_cwd_str,
+                    use_pidns,
                     req_tx,
                     ctrl_efd,
                     watch_rx,
@@ -737,7 +1306,10 @@ pub mod linux {
             })
             .map_err(|e| format!("spawn service-sup: {e}"))?;
 
-        Ok(ServiceSupervisorHandle { wake, join: Some(jh) })
+        Ok(ServiceSupervisorHandle {
+            wake,
+            join: Some(jh),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -748,6 +1320,7 @@ pub mod linux {
         services_dir_fd: OwnedFd,
         exe: PathBuf,
         orig_cwd_str: Option<String>,
+        use_pidns: bool,
         req_tx: Sender<CtrlMsg>,
         ctrl_efd: i32,
         mut watch_rx: tokio::sync::watch::Receiver<Vec<MachineWatchInfo>>,
@@ -800,92 +1373,222 @@ pub mod linux {
             let now = Instant::now();
             let watch_snapshot = watch_rx.borrow_and_update().clone();
 
-            // 1. Poll Launching helper sockets for execvp EOF or ERR:...
+            // 1. Poll Launching channels (Direct or PidNs) without blocking the supervisor loop.
             for svc in &mut svcs {
                 if wake.is_shutdown() {
                     break;
                 }
-                let done_launch = match &mut svc.phase {
-                    Phase::Launching {
-                        pid,
-                        pgid,
-                        epoch,
-                        netns_dev,
-                        netns_ino,
-                        sup_sock,
-                        err_buf,
-                        deadline,
-                    } => {
-                        let mut tmp = [0u8; 1024];
-                        let mut got_eof = false;
-                        let mut io_err_msg: Option<String> = None;
-                        loop {
-                            let n = unsafe {
-                                libc::recv(
-                                    sup_sock.as_raw_fd(),
-                                    tmp.as_mut_ptr().cast::<std::ffi::c_void>(),
-                                    tmp.len(),
-                                    libc::MSG_DONTWAIT,
-                                )
-                            };
-                            if n < 0 {
-                                let e = std::io::Error::last_os_error();
-                                match e.raw_os_error() {
-                                    Some(libc::EINTR) => continue,
-                                    Some(libc::EAGAIN) => break,
-                                    _ => {
-                                        io_err_msg = Some(e.to_string());
+                let mut transition: Option<Result<(), String>> = None;
+                if let Phase::Launching { chan, deadline, .. } = &mut svc.phase {
+                    match chan {
+                        LaunchChannel::Direct {
+                            sup_sock, err_buf, ..
+                        } => {
+                            let mut got_eof = false;
+                            let mut io_err_msg = None;
+                            loop {
+                                match recv_seqpacket(sup_sock.as_raw_fd(), 4096, true) {
+                                    RecvFrame::Data { bytes, .. } => {
+                                        if err_buf.len() < 4096 {
+                                            let take = (4096 - err_buf.len()).min(bytes.len());
+                                            err_buf.extend_from_slice(&bytes[..take]);
+                                        }
+                                    }
+                                    RecvFrame::Eof => {
+                                        got_eof = true;
+                                        break;
+                                    }
+                                    RecvFrame::WouldBlock => break,
+                                    RecvFrame::Err(e) => {
+                                        io_err_msg = Some(e);
                                         break;
                                     }
                                 }
-                            } else if n == 0 {
-                                got_eof = true;
-                                break;
-                            } else if err_buf.len() < 4096 {
-                                let take = (4096 - err_buf.len()).min(n as usize);
-                                err_buf.extend_from_slice(&tmp[..take]);
+                            }
+                            if got_eof && err_buf.is_empty() {
+                                transition = Some(Ok(()));
+                            } else if !err_buf.is_empty()
+                                && (got_eof || err_buf.starts_with(b"ERR:"))
+                            {
+                                transition =
+                                    Some(Err(String::from_utf8_lossy(err_buf).to_string()));
+                            } else if let Some(emsg) = io_err_msg {
+                                transition = Some(Err(emsg));
+                            } else if now >= *deadline {
+                                transition = Some(Err("launch timed out".into()));
                             }
                         }
+                        LaunchChannel::PidNs {
+                            sup_sock,
+                            ctrl_sock,
+                            cred_sock,
+                            init_pid,
+                            init_pidfd,
+                            payload_pid,
+                            cred_eof,
+                            early_exit,
+                            ..
+                        } => {
+                            let mut launch_err: Option<String> = None;
 
-                        if got_eof && err_buf.is_empty() {
-                            Some(Ok((*pid, *pgid, *epoch, *netns_dev, *netns_ino)))
-                        } else if !err_buf.is_empty() && (got_eof || err_buf.starts_with(b"ERR:")) {
-                            let msg = String::from_utf8_lossy(err_buf).to_string();
-                            Some(Err((*pid, *pgid, msg)))
-                        } else if let Some(emsg) = io_err_msg {
-                            Some(Err((*pid, *pgid, emsg)))
-                        } else if now >= *deadline {
-                            unsafe { libc::kill(-*pgid, libc::SIGKILL) };
-                            Some(Err((*pid, *pgid, "launch timed out".into())))
-                        } else {
-                            None
+                            // 1a. Poll helper reply socket for init_pid + optional init_pidfd (or ERR:...).
+                            if init_pid.is_none() {
+                                match recv_seqpacket(sup_sock.as_raw_fd(), 4096, true) {
+                                    RecvFrame::Data { bytes, mut fds, .. } => {
+                                        if bytes.starts_with(b"ERR:") {
+                                            launch_err =
+                                                Some(String::from_utf8_lossy(&bytes).to_string());
+                                        } else if let Ok(r) =
+                                            serde_json::from_slice::<HelperInitReply>(&bytes)
+                                        {
+                                            *init_pid = Some(r.init_pid);
+                                            if !fds.is_empty() {
+                                                *init_pidfd = Some(fds.remove(0));
+                                            }
+                                        } else {
+                                            launch_err =
+                                                Some("invalid helper init reply".into());
+                                        }
+                                    }
+                                    RecvFrame::Eof => {
+                                        launch_err =
+                                            Some("helper exited before starting pidns init".into());
+                                    }
+                                    RecvFrame::WouldBlock => {}
+                                    RecvFrame::Err(e) => launch_err = Some(e),
+                                }
+                            }
+
+                            // 1b. Poll init control socket for setup errors or fast payload exit.
+                            if launch_err.is_none() {
+                                let (ec, em, ctrl_eof) = drain_ctrl_msgs(ctrl_sock.as_raw_fd());
+                                if let Some(e) = em {
+                                    launch_err = Some(e);
+                                }
+                                if let Some(c) = ec {
+                                    *early_exit = Some(c);
+                                }
+                                if ctrl_eof && early_exit.is_none() && payload_pid.is_none() {
+                                    launch_err = Some("pidns init closed control socket unexpectedly".into());
+                                }
+                            }
+
+                            // 1c. Poll payload credential/exec socket for b"R" + SCM_CREDENTIALS then EOF.
+                            if launch_err.is_none() && !*cred_eof {
+                                loop {
+                                    match recv_seqpacket(cred_sock.as_raw_fd(), 4096, true) {
+                                        RecvFrame::Data {
+                                            bytes, peer_pid, ..
+                                        } => {
+                                            if bytes == b"R" {
+                                                if let Some(pp) = peer_pid {
+                                                    *payload_pid = Some(pp);
+                                                } else {
+                                                    launch_err = Some(
+                                                        "missing SCM_CREDENTIALS payload PID".into(),
+                                                    );
+                                                    break;
+                                                }
+                                            } else if bytes.starts_with(b"ERR:") {
+                                                launch_err = Some(
+                                                    String::from_utf8_lossy(&bytes).to_string(),
+                                                );
+                                                break;
+                                            } else {
+                                                launch_err =
+                                                    Some("unexpected payload handshake frame".into());
+                                                break;
+                                            }
+                                        }
+                                        RecvFrame::Eof => {
+                                            *cred_eof = true;
+                                            if payload_pid.is_none() {
+                                                launch_err = Some(
+                                                    "payload closed handshake before exec".into(),
+                                                );
+                                            }
+                                            break;
+                                        }
+                                        RecvFrame::WouldBlock => break,
+                                        RecvFrame::Err(e) => {
+                                            launch_err = Some(e);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if let Some(err) = launch_err {
+                                transition = Some(Err(err));
+                            } else if init_pid.is_some() && payload_pid.is_some() && *cred_eof {
+                                transition = Some(Ok(()));
+                            } else if now >= *deadline {
+                                transition = Some(Err("launch timed out".into()));
+                            }
                         }
                     }
-                    _ => None,
-                };
+                }
 
-                if let Some(res) = done_launch {
+                if let Some(res) = transition {
                     in_flight_launches = in_flight_launches.saturating_sub(1);
+                    let old_phase = std::mem::replace(&mut svc.phase, Phase::Done);
+                    let Phase::Launching {
+                        epoch,
+                        netns_dev,
+                        netns_ino,
+                        chan,
+                        ..
+                    } = old_phase
+                    else {
+                        unreachable!();
+                    };
+
                     match res {
-                        Ok((pid, pgid, epoch, netns_dev, netns_ino)) => {
+                        Ok(()) => {
+                            let containment = match chan {
+                                LaunchChannel::Direct { wait_pid, pgid, .. } => {
+                                    Containment::Direct { wait_pid, pgid }
+                                }
+                                LaunchChannel::PidNs {
+                                    wait_pid,
+                                    ctrl_sock,
+                                    init_pid,
+                                    init_pidfd,
+                                    payload_pid,
+                                    early_exit,
+                                    ..
+                                } => Containment::PidNs {
+                                    wait_pid,
+                                    init_pid: init_pid.unwrap_or(0),
+                                    init_pidfd,
+                                    payload_pid: payload_pid.unwrap_or(0),
+                                    ctrl_sock,
+                                    reported_exit: early_exit,
+                                },
+                            };
+                            let pub_pid = containment.payload_pid();
                             svc.ever_launched = true;
                             svc.has_attempted_launch = true;
+
                             if svc.spec.ready_tcp.is_some() {
                                 let dl = now + Duration::from_nanos(svc.spec.ready_timeout_ns);
                                 svc.phase = Phase::Alive {
-                                    pid,
-                                    pgid,
+                                    containment,
                                     epoch,
                                     netns_dev,
                                     netns_ino,
                                     probe_deadline: Some(dl),
                                     next_probe: Some(now),
                                 };
-                                // Already in Starting with pid=Some(pid) from attach; probe will emit Ready/Unready.
+                                // Publish outer-visible payload PID (may differ from helper wait_pid in pidns mode).
+                                update_and_emit(&shared, &event_bus, svc.idx, |info| {
+                                    info.state = ServiceState::Starting;
+                                    info.ready = false;
+                                    info.pid = (pub_pid > 0).then_some(pub_pid as u32);
+                                });
                             } else {
                                 svc.phase = Phase::Alive {
-                                    pid,
-                                    pgid,
+                                    containment,
                                     epoch,
                                     netns_dev,
                                     netns_ino,
@@ -895,35 +1598,242 @@ pub mod linux {
                                 update_and_emit(&shared, &event_bus, svc.idx, |info| {
                                     info.state = ServiceState::Running;
                                     info.ready = true;
-                                    info.pid = Some(pid as u32);
+                                    info.pid = (pub_pid > 0).then_some(pub_pid as u32);
                                 });
                             }
                         }
-                        Err((pid, _pgid, msg)) => {
-                            let code = reap_blocking(pid);
-                            let _ = std::fs::OpenOptions::new()
-                                .append(true)
-                                .open(&svc.log_path)
-                                .and_then(|mut f| std::io::Write::write_all(&mut f, format!("netsim service launch error: {msg}\n").as_bytes()));
+                        Err(msg) => {
+                            append_service_log(
+                                &svc.log_path,
+                                &format!("netsim service launch error: {msg}\n"),
+                            );
                             svc.has_attempted_launch = true;
-                            handle_child_exit(svc, code, now, &shared, &event_bus);
+                            let containment = match chan {
+                                LaunchChannel::Direct { wait_pid, pgid, .. } => {
+                                    Containment::Direct { wait_pid, pgid }
+                                }
+                                LaunchChannel::PidNs {
+                                    wait_pid,
+                                    ctrl_sock,
+                                    init_pid,
+                                    init_pidfd,
+                                    payload_pid,
+                                    early_exit,
+                                    ..
+                                } => Containment::PidNs {
+                                    wait_pid,
+                                    init_pid: init_pid.unwrap_or(0),
+                                    init_pidfd,
+                                    payload_pid: payload_pid.unwrap_or(0),
+                                    ctrl_sock,
+                                    reported_exit: early_exit,
+                                },
+                            };
+                            containment.send_stop();
+                            let gd = now + SHUTDOWN_GRACE;
+                            svc.phase = Phase::Stopping {
+                                containment,
+                                wait_reaped: false,
+                                grace_deadline: gd,
+                                force_deadline: gd + PIDNS_FORCE_EXTRA,
+                                force_sent: false,
+                                final_exit: Some(1),
+                                after: StopAfter::ApplyPolicy,
+                            };
                         }
                     }
                 }
             }
 
-            // 2. Reap exited Alive children (Launching children drain sup_sock in step 1 first).
+            // 2. Poll Alive services for payload exit, init disconnect, or stale machine epoch.
             for svc in &mut svcs {
                 if wake.is_shutdown() {
                     break;
                 }
-                let exited = match &svc.phase {
-                    Phase::Alive { pid, .. } => reap_nonblock(*pid),
-                    _ => None,
-                };
-                if let Some(code) = exited {
+                let mid = svc.spec.machine_id;
+                let watch_info = watch_snapshot.get(mid);
+
+                let mut stop_reason: Option<(Option<i32>, bool, StopAfter)> = None;
+                if let Phase::Alive {
+                    containment, epoch, ..
+                } = &mut svc.phase
+                {
+                    if watch_info.is_some_and(|w| w.epoch != *epoch) {
+                        stop_reason = Some((None, false, StopAfter::EpochReplaced));
+                    } else {
+                        match containment {
+                            Containment::Direct { wait_pid, .. } => match reap_nonblock(*wait_pid) {
+                                ReapStatus::Running => {}
+                                ReapStatus::Exited(code) => {
+                                    stop_reason = Some((Some(code), true, StopAfter::ApplyPolicy));
+                                }
+                                ReapStatus::NoChild | ReapStatus::Err(_) => {
+                                    stop_reason = Some((None, true, StopAfter::ApplyPolicy));
+                                }
+                            },
+                            Containment::PidNs {
+                                wait_pid,
+                                ctrl_sock,
+                                reported_exit,
+                                ..
+                            } => {
+                                let (ec, _em, _eof) = drain_ctrl_msgs(ctrl_sock.as_raw_fd());
+                                if let Some(c) = ec {
+                                    *reported_exit = Some(c);
+                                }
+                                if let Some(code) = *reported_exit {
+                                    // Main payload exited: clear pid/ready immediately and wait for PID 1 teardown to finish.
+                                    let wr = matches!(
+                                        reap_nonblock(*wait_pid),
+                                        ReapStatus::Exited(_) | ReapStatus::NoChild
+                                    );
+                                    stop_reason = Some((Some(code), wr, StopAfter::ApplyPolicy));
+                                } else {
+                                    match reap_nonblock(*wait_pid) {
+                                        ReapStatus::Running => {}
+                                        ReapStatus::Exited(_)
+                                        | ReapStatus::NoChild
+                                        | ReapStatus::Err(_) => {
+                                            // Drain one last time in case exited msg raced with exit.
+                                            let (ec2, _, _) =
+                                                drain_ctrl_msgs(ctrl_sock.as_raw_fd());
+                                            let final_ec = ec2.or(*reported_exit);
+                                            stop_reason =
+                                                Some((final_ec, true, StopAfter::ApplyPolicy));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some((exit_code, wait_reaped, after)) = stop_reason {
+                    let old_phase = std::mem::replace(&mut svc.phase, Phase::Done);
+                    let Phase::Alive { containment, .. } = old_phase else {
+                        unreachable!();
+                    };
                     svc.has_attempted_launch = true;
-                    handle_child_exit(svc, code, now, &shared, &event_bus);
+
+                    // Clear pid and ready immediately on main exit / epoch stop so status never looks live during cleanup.
+                    if after == StopAfter::EpochReplaced {
+                        containment.send_stop();
+                    } else if let Containment::Direct { pgid, .. } = &containment {
+                        // Even after leader exits in Direct mode, signal any remaining process-group children cleanly.
+                        unsafe { libc::kill(-*pgid, libc::SIGTERM) };
+                    }
+                    let gd = now + SHUTDOWN_GRACE;
+                    let fd = match containment {
+                        Containment::Direct { .. } => gd,
+                        Containment::PidNs { .. } => gd + PIDNS_FORCE_EXTRA,
+                    };
+                    let direct_done = matches!(containment, Containment::Direct { .. })
+                        && wait_reaped
+                        && after == StopAfter::ApplyPolicy;
+                    if (matches!(containment, Containment::PidNs { .. }) && wait_reaped)
+                        || direct_done
+                    {
+                        if let Containment::Direct { pgid, .. } = &containment {
+                            unsafe { libc::kill(-*pgid, libc::SIGKILL) };
+                        }
+                        finish_stopped_service(svc, exit_code, after, now, &shared, &event_bus);
+                    } else {
+                        update_and_emit(&shared, &event_bus, svc.idx, |info| {
+                            info.pid = None;
+                            info.ready = false;
+                            if exit_code.is_some() {
+                                info.last_exit_code = exit_code;
+                            }
+                        });
+                        svc.phase = Phase::Stopping {
+                            containment,
+                            wait_reaped,
+                            grace_deadline: gd,
+                            force_deadline: fd,
+                            force_sent: false,
+                            final_exit: exit_code,
+                            after,
+                        };
+                    }
+                }
+            }
+
+            // 2b. Advance asynchronous Stopping services (never blocks supervisor loop).
+            for svc in &mut svcs {
+                if wake.is_shutdown() {
+                    break;
+                }
+                let mut done_stop: Option<(Option<i32>, StopAfter)> = None;
+                if let Phase::Stopping {
+                    containment,
+                    wait_reaped,
+                    grace_deadline,
+                    force_deadline,
+                    force_sent,
+                    final_exit,
+                    after,
+                } = &mut svc.phase
+                {
+                    if let Containment::PidNs {
+                        ctrl_sock,
+                        reported_exit,
+                        ..
+                    } = containment
+                    {
+                        let (ec, _, _) = drain_ctrl_msgs(ctrl_sock.as_raw_fd());
+                        if let Some(c) = ec {
+                            *reported_exit = Some(c);
+                            if final_exit.is_none() {
+                                *final_exit = Some(c);
+                            }
+                        }
+                    }
+
+                    if !*wait_reaped {
+                        match reap_nonblock(containment.wait_pid()) {
+                            ReapStatus::Running => {}
+                            ReapStatus::Exited(code) => {
+                                *wait_reaped = true;
+                                if matches!(containment, Containment::Direct { .. })
+                                    && final_exit.is_none()
+                                {
+                                    *final_exit = Some(code);
+                                }
+                            }
+                            ReapStatus::NoChild | ReapStatus::Err(_) => {
+                                *wait_reaped = true;
+                            }
+                        }
+                    }
+
+                    let kill_at = match containment {
+                        Containment::Direct { .. } => *grace_deadline,
+                        Containment::PidNs { .. } => *force_deadline,
+                    };
+                    if !*force_sent && now >= kill_at {
+                        // In Direct mode, send SIGKILL to -pgid even if leader was already reaped (kills surviving group children).
+                        containment.force_kill();
+                        *force_sent = true;
+                    }
+
+                    let cleaned = match containment {
+                        Containment::Direct { .. } => {
+                            *wait_reaped && (*force_sent || now >= *grace_deadline)
+                        }
+                        Containment::PidNs { .. } => *wait_reaped,
+                    };
+                    if cleaned {
+                        if let Containment::Direct { pgid, .. } = containment {
+                            if !*force_sent {
+                                unsafe { libc::kill(-*pgid, libc::SIGKILL) };
+                            }
+                        }
+                        done_stop = Some((*final_exit, *after));
+                    }
+                }
+
+                if let Some((exit_code, after)) = done_stop {
+                    finish_stopped_service(svc, exit_code, after, now, &shared, &event_bus);
                 }
             }
 
@@ -932,17 +1842,18 @@ pub mod linux {
                 if wake.is_shutdown() {
                     break;
                 }
-                let Some(port) = svc.spec.ready_tcp else { continue };
+                let Some(port) = svc.spec.ready_tcp else {
+                    continue;
+                };
                 let mid = svc.spec.machine_id;
                 let watch_info = watch_snapshot.get(mid);
                 if let Phase::Alive {
-                    pid,
+                    ref containment,
                     epoch,
                     netns_dev,
                     netns_ino,
                     ref mut probe_deadline,
                     ref mut next_probe,
-                    ..
                 } = svc.phase
                 {
                     let Some(np) = *next_probe else { continue };
@@ -952,15 +1863,12 @@ pub mod linux {
                     let same_gen = watch_info
                         .is_some_and(|w| w.epoch == epoch && w.state == MachineState::Running);
                     if !same_gen {
-                        if watch_info.is_some_and(|w| w.epoch != epoch) {
-                            *next_probe = None;
-                        } else {
-                            *next_probe = Some(now + Duration::from_millis(50));
-                        }
+                        *next_probe = Some(now + Duration::from_millis(50));
                         continue;
                     }
-                    let ns_ok = stat_proc_netns(pid) == Some((netns_dev, netns_ino));
-                    if ns_ok && check_tcp_listen(pid, port) {
+                    let probe_pid = containment.payload_pid();
+                    let ns_ok = stat_proc_netns(probe_pid) == Some((netns_dev, netns_ino));
+                    if ns_ok && check_tcp_listen(probe_pid, port) {
                         *probe_deadline = None;
                         *next_probe = None;
                         update_and_emit(&shared, &event_bus, svc.idx, |info| {
@@ -977,7 +1885,10 @@ pub mod linux {
                             }
                         });
                     } else {
-                        let is_unready = shared.snapshot().get(svc.idx).is_some_and(|i| i.state == ServiceState::Unready);
+                        let is_unready = shared
+                            .snapshot()
+                            .get(svc.idx)
+                            .is_some_and(|i| i.state == ServiceState::Unready);
                         let cadence = if is_unready { 250 } else { 25 };
                         *next_probe = Some(now + Duration::from_millis(cadence));
                     }
@@ -1002,7 +1913,9 @@ pub mod linux {
                     svc.phase = Phase::Done;
                     continue;
                 }
-                let Some(w) = watch_snapshot.get(svc.spec.machine_id) else { continue };
+                let Some(w) = watch_snapshot.get(svc.spec.machine_id) else {
+                    continue;
+                };
                 if w.state != MachineState::Running {
                     continue;
                 }
@@ -1017,27 +1930,27 @@ pub mod linux {
                     services_dir_fd.as_raw_fd(),
                     &exe,
                     orig_cwd_str.as_deref(),
+                    use_pidns,
                     &req_tx,
                     ctrl_efd,
                 ) {
                     Ok(LaunchOutcome::Attached {
-                        pid,
-                        pgid,
                         epoch,
                         netns_dev,
                         netns_ino,
-                        sup_sock,
+                        chan,
                     }) => {
                         in_flight_launches += 1;
                         let is_restart = svc.has_attempted_launch;
+                        let init_pub_pid = match &chan {
+                            LaunchChannel::Direct { wait_pid, .. } => Some(*wait_pid as u32),
+                            LaunchChannel::PidNs { .. } => None,
+                        };
                         svc.phase = Phase::Launching {
-                            pid,
-                            pgid,
                             epoch,
                             netns_dev,
                             netns_ino,
-                            sup_sock,
-                            err_buf: Vec::new(),
+                            chan,
                             deadline: Instant::now() + Duration::from_secs(10),
                         };
                         update_and_emit(&shared, &event_bus, svc.idx, |info| {
@@ -1046,21 +1959,17 @@ pub mod linux {
                             }
                             info.state = ServiceState::Starting;
                             info.ready = false;
-                            info.pid = Some(pid as u32);
+                            info.pid = init_pub_pid;
                         });
                     }
-                    Ok(LaunchOutcome::Transient(reason)) => {
-                        let _ = reason;
+                    Ok(LaunchOutcome::Transient(_reason)) => {
                         let delay = Duration::from_nanos(svc.spec.restart_delay_ns);
                         svc.phase = Phase::WaitingRestart {
                             at: Instant::now() + delay,
                         };
                     }
                     Err(e) => {
-                        let _ = std::fs::OpenOptions::new()
-                            .append(true)
-                            .open(&svc.log_path)
-                            .and_then(|mut f| std::io::Write::write_all(&mut f, format!("netsim service error: {e}\n").as_bytes()));
+                        append_service_log(&svc.log_path, &format!("netsim service error: {e}\n"));
                         if svc.spec.restart == RestartPolicy::Never {
                             svc.ever_launched = true;
                             svc.phase = Phase::Done;
@@ -1094,8 +2003,13 @@ pub mod linux {
             for svc in &svcs {
                 let t = match svc.phase {
                     Phase::WaitingStart { at } | Phase::WaitingRestart { at } => Some(at),
-                    Phase::Launching { .. } => Some(now2 + Duration::from_millis(5)),
-                    Phase::Alive { next_probe: Some(np), .. } => Some(np),
+                    Phase::Launching { .. } | Phase::Stopping { .. } => {
+                        Some(now2 + Duration::from_millis(5))
+                    }
+                    Phase::Alive {
+                        next_probe: Some(np),
+                        ..
+                    } => Some(np),
                     _ => None,
                 };
                 if let Some(t) = t {
@@ -1103,7 +2017,9 @@ pub mod linux {
                 }
             }
             let wait_dur = match next_wake {
-                Some(t) => t.saturating_duration_since(now2).min(Duration::from_millis(100)),
+                Some(t) => t
+                    .saturating_duration_since(now2)
+                    .min(Duration::from_millis(100)),
                 None => Duration::from_millis(100),
             };
             if !wait_dur.is_zero() {
@@ -1114,59 +2030,190 @@ pub mod linux {
             }
         }
 
-        // Shutdown sequence: cancel timers/probes, SIGTERM -pgid, 500ms shared grace, SIGKILL -pgid + reap, finalize.
-        let mut alive: Vec<(usize, i32, i32)> = Vec::new();
+        // Shutdown sequence: one shared monotonic grace deadline across ALL services.
+        // Preserves Direct -pgid KILL even after early leader exit, and waits for PidNs init teardown.
+        struct ShutdownEntry {
+            sidx: usize,
+            containment: Containment,
+            wait_reaped: bool,
+            exit_code: Option<i32>,
+        }
+
+        let mut entries: Vec<ShutdownEntry> = Vec::new();
         for svc in &mut svcs {
             let phase = std::mem::replace(&mut svc.phase, Phase::Done);
             match phase {
-                Phase::Launching { pid, pgid, sup_sock, .. } => {
-                    drop(sup_sock);
-                    unsafe { libc::kill(-pgid, libc::SIGTERM) };
-                    alive.push((svc.idx, pid, pgid));
+                Phase::Launching { chan, .. } => {
+                    let containment = match chan {
+                        LaunchChannel::Direct { wait_pid, pgid, .. } => {
+                            Containment::Direct { wait_pid, pgid }
+                        }
+                        LaunchChannel::PidNs {
+                            wait_pid,
+                            sup_sock,
+                            ctrl_sock,
+                            mut init_pid,
+                            mut init_pidfd,
+                            payload_pid,
+                            early_exit,
+                            ..
+                        } => {
+                            if init_pid.is_none() {
+                                if let RecvFrame::Data { bytes, mut fds, .. } =
+                                    recv_seqpacket(sup_sock.as_raw_fd(), 4096, true)
+                                {
+                                    if let Ok(r) = serde_json::from_slice::<HelperInitReply>(&bytes) {
+                                        init_pid = Some(r.init_pid);
+                                        if !fds.is_empty() {
+                                            init_pidfd = Some(fds.remove(0));
+                                        }
+                                    }
+                                }
+                            }
+                            Containment::PidNs {
+                                wait_pid,
+                                init_pid: init_pid.unwrap_or(0),
+                                init_pidfd,
+                                payload_pid: payload_pid.unwrap_or(0),
+                                ctrl_sock,
+                                reported_exit: early_exit,
+                            }
+                        }
+                    };
+                    containment.send_stop();
+                    entries.push(ShutdownEntry {
+                        sidx: svc.idx,
+                        containment,
+                        wait_reaped: false,
+                        exit_code: None,
+                    });
                 }
-                Phase::Alive { pid, pgid, .. } => {
-                    unsafe { libc::kill(-pgid, libc::SIGTERM) };
-                    alive.push((svc.idx, pid, pgid));
+                Phase::Alive { containment, .. } => {
+                    containment.send_stop();
+                    entries.push(ShutdownEntry {
+                        sidx: svc.idx,
+                        containment,
+                        wait_reaped: false,
+                        exit_code: None,
+                    });
                 }
-                Phase::WaitingStart { .. } | Phase::WaitingMachine | Phase::WaitingRestart { .. } | Phase::Done => {}
+                Phase::Stopping {
+                    containment,
+                    wait_reaped,
+                    final_exit,
+                    ..
+                } => {
+                    containment.send_stop();
+                    entries.push(ShutdownEntry {
+                        sidx: svc.idx,
+                        containment,
+                        wait_reaped,
+                        exit_code: final_exit,
+                    });
+                }
+                Phase::WaitingStart { .. }
+                | Phase::WaitingMachine
+                | Phase::WaitingRestart { .. }
+                | Phase::Done => {}
             }
         }
 
-        let mut final_exits: Vec<(usize, i32)> = Vec::new();
-        let grace_deadline = Instant::now() + Duration::from_millis(500);
-        while !alive.is_empty() && Instant::now() < grace_deadline {
-            let mut idx = 0;
-            while idx < alive.len() {
-                let (sidx, pid, _pgid) = alive[idx];
-                if let Some(code) = reap_nonblock(pid) {
-                    final_exits.push((sidx, code));
-                    alive.swap_remove(idx);
-                } else {
-                    idx += 1;
+        let grace_deadline = Instant::now() + SHUTDOWN_GRACE;
+        let force_deadline = grace_deadline + PIDNS_FORCE_EXTRA;
+        let mut direct_killed = false;
+
+        loop {
+            let now = Instant::now();
+            let mut any_unreaped = false;
+            for ent in &mut entries {
+                if let Containment::PidNs {
+                    ctrl_sock,
+                    reported_exit,
+                    ..
+                } = &mut ent.containment
+                {
+                    let (ec, _, _) = drain_ctrl_msgs(ctrl_sock.as_raw_fd());
+                    if let Some(c) = ec {
+                        *reported_exit = Some(c);
+                        ent.exit_code = Some(c);
+                    }
+                }
+                if !ent.wait_reaped {
+                    match reap_nonblock(ent.containment.wait_pid()) {
+                        ReapStatus::Running => {
+                            any_unreaped = true;
+                        }
+                        ReapStatus::Exited(code) => {
+                            ent.wait_reaped = true;
+                            if matches!(ent.containment, Containment::Direct { .. })
+                                && ent.exit_code.is_none()
+                            {
+                                ent.exit_code = Some(code);
+                            }
+                        }
+                        ReapStatus::NoChild | ReapStatus::Err(_) => {
+                            ent.wait_reaped = true;
+                        }
+                    }
                 }
             }
-            if !alive.is_empty() {
-                std::thread::sleep(Duration::from_millis(10));
+
+            if !direct_killed && now >= grace_deadline {
+                // Always SIGKILL every Direct -pgid (even if its leader exited early!).
+                for ent in &entries {
+                    if matches!(ent.containment, Containment::Direct { .. }) {
+                        ent.containment.force_kill();
+                    }
+                }
+                direct_killed = true;
             }
+
+            if !any_unreaped {
+                // Ensure any Direct groups whose leaders exited early also receive final SIGKILL.
+                if !direct_killed {
+                    for ent in &entries {
+                        if matches!(ent.containment, Containment::Direct { .. }) {
+                            ent.containment.force_kill();
+                        }
+                    }
+                }
+                break;
+            }
+
+            if now >= force_deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
 
-        for (sidx, pid, pgid) in alive {
-            unsafe { libc::kill(-pgid, libc::SIGKILL) };
-            let code = reap_blocking(pid);
-            final_exits.push((sidx, code));
+        for ent in &mut entries {
+            if !ent.wait_reaped {
+                ent.containment.force_kill();
+                let code = reap_blocking(ent.containment.wait_pid());
+                if matches!(ent.containment, Containment::Direct { .. }) && ent.exit_code.is_none() {
+                    ent.exit_code = code;
+                }
+                ent.wait_reaped = true;
+            }
         }
 
         let changed = shared.finalize_shutdown(|infos| {
             let mut emitted = Vec::new();
-            for (sidx, code) in &final_exits {
-                if let Some(info) = infos.get_mut(*sidx) {
+            for ent in &entries {
+                if let Some(info) = infos.get_mut(ent.sidx) {
                     info.pid = None;
                     info.ready = false;
-                    info.last_exit_code = Some(*code);
-                    info.state = if *code == 0 || *code == 128 + libc::SIGTERM || *code == 128 + libc::SIGKILL {
-                        ServiceState::Exited
-                    } else {
-                        ServiceState::Failed
+                    info.last_exit_code = ent.exit_code;
+                    info.state = match ent.exit_code {
+                        Some(c)
+                            if c == 0
+                                || c == 128 + libc::SIGTERM
+                                || c == 128 + libc::SIGKILL =>
+                        {
+                            ServiceState::Exited
+                        }
+                        None => ServiceState::Exited,
+                        Some(_) => ServiceState::Failed,
                     };
                     emitted.push(info.clone());
                 }
@@ -1186,17 +2233,24 @@ pub mod linux {
         }
     }
 
-    fn handle_child_exit(
+    fn finish_stopped_service(
         svc: &mut TrackedService,
-        code: i32,
+        exit_code: Option<i32>,
+        after: StopAfter,
         now: Instant,
         shared: &ServiceSharedState,
         event_bus: &EventBus,
     ) {
-        let should_restart = match svc.spec.restart {
-            RestartPolicy::Never => false,
-            RestartPolicy::OnFailure => code != 0,
-            RestartPolicy::Always => true,
+        let should_restart = match after {
+            StopAfter::EpochReplaced => match svc.spec.restart {
+                RestartPolicy::Never => false,
+                RestartPolicy::OnFailure | RestartPolicy::Always => true,
+            },
+            StopAfter::ApplyPolicy => match svc.spec.restart {
+                RestartPolicy::Never => false,
+                RestartPolicy::OnFailure => exit_code != Some(0),
+                RestartPolicy::Always => true,
+            },
         };
         if should_restart {
             svc.phase = Phase::WaitingRestart {
@@ -1206,12 +2260,12 @@ pub mod linux {
                 info.state = ServiceState::Restarting;
                 info.ready = false;
                 info.pid = None;
-                info.last_exit_code = Some(code);
+                info.last_exit_code = exit_code;
             });
         } else {
             svc.ever_launched = true;
             svc.phase = Phase::Done;
-            let st = if code == 0 {
+            let st = if exit_code == Some(0) {
                 ServiceState::Exited
             } else {
                 ServiceState::Failed
@@ -1220,21 +2274,38 @@ pub mod linux {
                 info.state = st;
                 info.ready = false;
                 info.pid = None;
-                info.last_exit_code = Some(code);
+                info.last_exit_code = exit_code;
             });
         }
     }
 
     enum LaunchOutcome {
         Attached {
-            pid: i32,
-            pgid: i32,
             epoch: u64,
             netns_dev: u64,
             netns_ino: u64,
-            sup_sock: OwnedFd,
+            chan: LaunchChannel,
         },
         Transient(String),
+    }
+
+    fn make_seqpacket_pair() -> Res<(OwnedFd, OwnedFd)> {
+        let mut pair = [-1i32; 2];
+        if unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                0,
+                pair.as_mut_ptr(),
+            )
+        } != 0
+        {
+            return Err(format!(
+                "socketpair: {}",
+                io_err(&std::io::Error::last_os_error())
+            ));
+        }
+        Ok(unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1245,6 +2316,7 @@ pub mod linux {
         services_dir_fd: i32,
         exe: &Path,
         orig_cwd: Option<&str>,
+        use_pidns: bool,
         req_tx: &Sender<CtrlMsg>,
         ctrl_efd: i32,
     ) -> Res<LaunchOutcome> {
@@ -1252,17 +2324,15 @@ pub mod linux {
         let log_dup = {
             let d = unsafe { libc::fcntl(log_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
             if d < 0 {
-                return Err(format!("dup log fd: {}", io_err(&std::io::Error::last_os_error())));
+                return Err(format!(
+                    "dup log fd: {}",
+                    io_err(&std::io::Error::last_os_error())
+                ));
             }
             unsafe { OwnedFd::from_raw_fd(d) }
         };
 
-        let mut pair = [-1i32; 2];
-        if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()) } != 0 {
-            return Err(format!("socketpair: {}", io_err(&std::io::Error::last_os_error())));
-        }
-        let sup_sock = unsafe { OwnedFd::from_raw_fd(pair[0]) };
-        let helper_sock = unsafe { OwnedFd::from_raw_fd(pair[1]) };
+        let (sup_sock, helper_sock) = make_seqpacket_pair()?;
         let helper_fd = helper_sock.as_raw_fd();
 
         let mut cmd = Command::new(exe);
@@ -1295,12 +2365,15 @@ pub mod linux {
             });
         }
 
-        let child = cmd.spawn().map_err(|e| format!("spawn __service-exec: {e}"))?;
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("spawn __service-exec: {e}"))?;
         let pid = child.id() as i32;
         let pgid = pid;
         drop(helper_sock);
 
-        let (rsp_tx, rsp_rx): (SyncSender<Result<ServiceAttachOk, ServiceAttachErr>>, _) = sync_channel(1);
+        let (rsp_tx, rsp_rx): (SyncSender<Result<ServiceAttachOk, ServiceAttachErr>>, _) =
+            sync_channel(1);
         if req_tx
             .send(CtrlMsg::ServiceAttach {
                 machine_id: svc.spec.machine_id,
@@ -1355,28 +2428,95 @@ pub mod linux {
             cmd: svc.spec.cmd.clone(),
             env: svc.spec.env.clone(),
             service_name: svc.spec.name.clone(),
+            use_pidns,
         };
+        let payload_bytes =
+            serde_json::to_vec(&payload).map_err(|e| format!("serialize payload: {e}"))?;
 
-        if let Err(e) = send_launch_frame(
-            sup_sock.as_raw_fd(),
-            &payload,
-            att.net_fd.as_raw_fd(),
-            att.uts_fd.as_raw_fd(),
-        ) {
-            drop(sup_sock);
-            unsafe { libc::kill(-pgid, libc::SIGKILL) };
-            let _ = reap_blocking(pid);
-            return Err(e);
+        if !use_pidns {
+            if let Err(e) = send_seqpacket(
+                sup_sock.as_raw_fd(),
+                &payload_bytes,
+                &[att.net_fd.as_raw_fd(), att.uts_fd.as_raw_fd()],
+            ) {
+                drop(sup_sock);
+                unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                let _ = reap_blocking(pid);
+                return Err(e);
+            }
+            Ok(LaunchOutcome::Attached {
+                epoch: att.machine_epoch,
+                netns_dev: att.netns_dev,
+                netns_ino: att.netns_ino,
+                chan: LaunchChannel::Direct {
+                    wait_pid: pid,
+                    pgid,
+                    sup_sock,
+                    err_buf: Vec::new(),
+                },
+            })
+        } else {
+            let (sup_ctrl, init_ctrl) = make_seqpacket_pair()?;
+            let (sup_cred, pay_cred) = make_seqpacket_pair()?;
+            let one: libc::c_int = 1;
+            if unsafe {
+                libc::setsockopt(
+                    sup_cred.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_PASSCRED,
+                    (&one as *const libc::c_int).cast::<std::ffi::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            } != 0
+            {
+                let e = format!(
+                    "setsockopt(SO_PASSCRED): {}",
+                    io_err(&std::io::Error::last_os_error())
+                );
+                drop(sup_sock);
+                unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                let _ = reap_blocking(pid);
+                return Err(e);
+            }
+
+            if let Err(e) = send_seqpacket(
+                sup_sock.as_raw_fd(),
+                &payload_bytes,
+                &[
+                    att.net_fd.as_raw_fd(),
+                    att.uts_fd.as_raw_fd(),
+                    init_ctrl.as_raw_fd(),
+                    pay_cred.as_raw_fd(),
+                ],
+            ) {
+                drop(init_ctrl);
+                drop(pay_cred);
+                drop(sup_sock);
+                unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                let _ = reap_blocking(pid);
+                return Err(e);
+            }
+            // Drop child endpoints immediately so supervisor holds sup_ctrl and sup_cred exclusively.
+            drop(init_ctrl);
+            drop(pay_cred);
+
+            Ok(LaunchOutcome::Attached {
+                epoch: att.machine_epoch,
+                netns_dev: att.netns_dev,
+                netns_ino: att.netns_ino,
+                chan: LaunchChannel::PidNs {
+                    wait_pid: pid,
+                    sup_sock,
+                    ctrl_sock: sup_ctrl,
+                    cred_sock: sup_cred,
+                    init_pid: None,
+                    init_pidfd: None,
+                    payload_pid: None,
+                    cred_eof: false,
+                    early_exit: None,
+                },
+            })
         }
-
-        Ok(LaunchOutcome::Attached {
-            pid,
-            pgid,
-            epoch: att.machine_epoch,
-            netns_dev: att.netns_dev,
-            netns_ino: att.netns_ino,
-            sup_sock,
-        })
     }
 }
 
@@ -1389,8 +2529,8 @@ mod tests {
     fn proc_net_tcp_parses_ipv4_and_ipv6_listen_sockets() {
         let tcp4 = "\
   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-   0: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345 1 00000000 100 0 0 10 0
-   1: 0100007F:0CEA 00000000:0000 01 00000000:00000000 00:00000000 00000000  1000        0 12346
+   0: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00:00000000  1000        0 12345 1 00000000 100 0 0 10 0
+   1: 0100007F:0CEA 00000000:0000 01 00000000:00000000 00:00000000 00:00000000  1000        0 12346
    bad line here
    2: ZZZZZZZZ:1F90 00000000:0000 0A 00000000:00000000
 ";

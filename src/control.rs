@@ -1821,6 +1821,7 @@ pub(crate) fn exec_client(
         private_run.as_deref(),
         orig_cwd.as_deref(),
         workdir,
+        false,
     )?;
 
     std::env::remove_var("NETSIM_EXEC_SCOPED");
@@ -1841,6 +1842,7 @@ pub(crate) fn enter_private_mounts_and_cwd(
     private_run: Option<&str>,
     orig_cwd: Option<&Path>,
     workdir: Option<&str>,
+    mount_proc: bool,
 ) -> Res<()> {
     if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
         return Err(format!(
@@ -1878,6 +1880,27 @@ pub(crate) fn enter_private_mounts_and_cwd(
     mount_path(Some(&resolv_name), "/etc/resolv.conf", libc::MS_BIND)?;
 
     drop((hosts_dir_fd, resolv_dir_fd, fd_tmp, fd_run));
+    if mount_proc {
+        let src = CString::new("proc").unwrap();
+        let dst = CString::new("/proc").unwrap();
+        let fstype = CString::new("proc").unwrap();
+        let flags = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+        if unsafe {
+            libc::mount(
+                src.as_ptr(),
+                dst.as_ptr(),
+                fstype.as_ptr(),
+                flags,
+                std::ptr::null(),
+            )
+        } != 0
+        {
+            return Err(format!(
+                "mount procfs /proc: {}",
+                io_err(&Error::last_os_error())
+            ));
+        }
+    }
     if let Some(cwd) = orig_cwd {
         if std::env::set_current_dir(cwd).is_err() {
             let _ = std::env::set_current_dir("/");

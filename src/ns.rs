@@ -1899,6 +1899,7 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
             rid.clone(),
             run_dir.clone(),
             orig_cwd,
+            cgroup.is_none(),
             req_tx_sup,
             ctrl_efd,
             machine_watch_rx,
