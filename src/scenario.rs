@@ -8,8 +8,8 @@ use toml::Spanned;
 
 use crate::port::JitterDist;
 use crate::topo::{
-    LinkDir, MAX_BW_BPS, at_err, line_at, parse_corr, parse_duration, parse_jitter_dist,
-    parse_link_dir, parse_prob, parse_rate,
+    LinkDir, MAX_BW_BPS, at_err, line_at, parse_corr, parse_cpu_quota, parse_duration,
+    parse_jitter_dist, parse_link_dir, parse_memory_limit, parse_prob, parse_rate,
 };
 
 pub const MAX_SCENARIO_EVENTS: usize = 4_096;
@@ -145,6 +145,15 @@ pub enum FaultSpec {
     Crash {
         machine: String,
     },
+    Cpu {
+        machine: String,
+        quota_us: u64,
+        period_us: u64,
+    },
+    Memory {
+        machine: String,
+        limit_bytes: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -271,6 +280,27 @@ pub fn validate_fault_spec(spec: &FaultSpec, duration_ns: Option<u64>) -> Result
                 return Err("machine name must not be empty".into());
             }
         }
+        FaultSpec::Cpu { machine, quota_us, period_us } => {
+            if machine.is_empty() {
+                return Err("machine name must not be empty".into());
+            }
+            if *period_us != 100_000 {
+                return Err(format!("cpu period_us must be 100000, got {period_us}"));
+            }
+            if !(1_000..=102_400_000).contains(quota_us) {
+                return Err(format!("cpu quota_us must be in 1000..=102400000, got {quota_us}"));
+            }
+        }
+        FaultSpec::Memory { machine, limit_bytes } => {
+            if machine.is_empty() {
+                return Err("machine name must not be empty".into());
+            }
+            const MIN_MEM: u64 = 4 * 1024 * 1024;
+            const MAX_MEM: u64 = u64::MAX / 2;
+            if *limit_bytes < MIN_MEM || *limit_bytes > MAX_MEM {
+                return Err(format!("memory limit_bytes must be in {MIN_MEM}..={MAX_MEM}, got {limit_bytes}"));
+            }
+        }
     }
     Ok(())
 }
@@ -358,6 +388,10 @@ struct ScenarioEventRaw {
     mtu: Option<Spanned<i64>>,
     groups: Option<Spanned<Vec<Spanned<Vec<Spanned<String>>>>>>,
     machine: Option<Spanned<String>>,
+    cpu: Option<Spanned<Scalar>>,
+    quota: Option<Spanned<Scalar>>,
+    memory: Option<Spanned<String>>,
+    size: Option<Spanned<String>>,
 }
 
 pub fn parse_scenario_file(path: &Path) -> Result<Vec<ScenarioEvent>, String> {
@@ -408,12 +442,14 @@ pub fn parse_scenario_str(file: &str, src: &str) -> Result<Vec<ScenarioEvent>, S
             "blackhole" => &["between", "a", "b", "index", "dir", "duration"],
             "partition" => &["groups", "duration"],
             "isolate" | "pause" | "crash" => &["machine", "duration"],
+            "cpu" => &["machine", "cpu", "quota", "duration"],
+            "memory" => &["machine", "memory", "size", "duration"],
             "resume" | "restart" => &["machine"],
             "clear" => &[],
             other => return Err(at_err(file, src, act_start, &format!("unknown action '{other}'"))),
         };
 
-        let present: [(&str, Option<usize>); 23] = [
+        let present: [(&str, Option<usize>); 27] = [
             ("duration", ev.duration.as_ref().map(|s| s.span().start)),
             ("between", ev.between.as_ref().map(|s| s.span().start)),
             ("a", ev.a.as_ref().map(|s| s.span().start)),
@@ -437,6 +473,10 @@ pub fn parse_scenario_str(file: &str, src: &str) -> Result<Vec<ScenarioEvent>, S
             ("mtu", ev.mtu.as_ref().map(|s| s.span().start)),
             ("groups", ev.groups.as_ref().map(|s| s.span().start)),
             ("machine", ev.machine.as_ref().map(|s| s.span().start)),
+            ("cpu", ev.cpu.as_ref().map(|s| s.span().start)),
+            ("quota", ev.quota.as_ref().map(|s| s.span().start)),
+            ("memory", ev.memory.as_ref().map(|s| s.span().start)),
+            ("size", ev.size.as_ref().map(|s| s.span().start)),
         ];
         for (fname, span_opt) in present {
             if let Some(off) = span_opt {
@@ -652,6 +692,40 @@ pub fn parse_scenario_str(file: &str, src: &str) -> Result<Vec<ScenarioEvent>, S
             "crash" => {
                 let m = ev.machine.as_ref().ok_or_else(|| at_err(file, src, ev_start, "action 'crash' requires 'machine'"))?;
                 ScenarioAction::Fault { spec: FaultSpec::Crash { machine: m.get_ref().clone() }, duration_ns }
+            }
+            "cpu" => {
+                let m = ev.machine.as_ref().ok_or_else(|| at_err(file, src, ev_start, "action 'cpu' requires 'machine'"))?;
+                if ev.cpu.is_some() && ev.quota.is_some() {
+                    return Err(at_err(file, src, ev.quota.as_ref().unwrap().span().start, "cannot specify both 'cpu' and 'quota'"));
+                }
+                let q_sp = ev.cpu.as_ref().or(ev.quota.as_ref())
+                    .ok_or_else(|| at_err(file, src, ev_start, "action 'cpu' requires 'cpu' or 'quota'"))?;
+                let parsed = parse_cpu_quota(&q_sp.get_ref().as_str())
+                    .map_err(|e| at_err(file, src, q_sp.span().start, &e))?;
+                let Some((quota_us, period_us)) = parsed else {
+                    return Err(at_err(file, src, q_sp.span().start, "'max' is not valid on fault cpu; use action 'clear'"));
+                };
+                ScenarioAction::Fault {
+                    spec: FaultSpec::Cpu { machine: m.get_ref().clone(), quota_us, period_us },
+                    duration_ns,
+                }
+            }
+            "memory" => {
+                let m = ev.machine.as_ref().ok_or_else(|| at_err(file, src, ev_start, "action 'memory' requires 'machine'"))?;
+                if ev.memory.is_some() && ev.size.is_some() {
+                    return Err(at_err(file, src, ev.size.as_ref().unwrap().span().start, "cannot specify both 'memory' and 'size'"));
+                }
+                let s_sp = ev.memory.as_ref().or(ev.size.as_ref())
+                    .ok_or_else(|| at_err(file, src, ev_start, "action 'memory' requires 'memory' or 'size'"))?;
+                let parsed = parse_memory_limit(s_sp.get_ref())
+                    .map_err(|e| at_err(file, src, s_sp.span().start, &e))?;
+                let Some(limit_bytes) = parsed else {
+                    return Err(at_err(file, src, s_sp.span().start, "'max' is not valid on fault memory; use action 'clear'"));
+                };
+                ScenarioAction::Fault {
+                    spec: FaultSpec::Memory { machine: m.get_ref().clone(), limit_bytes },
+                    duration_ns,
+                }
             }
             _ => unreachable!(),
         };
@@ -909,5 +983,34 @@ action = "clear"
         assert!(validate_fault_spec(&FaultSpec::Partition { groups: vec![vec!["a".into()], vec!["a".into()]] }, None).is_err());
         assert!(validate_fault_spec(&FaultSpec::Partition { groups: vec![vec!["a".into()]] }, None).is_err());
         assert!(validate_fault_spec(&FaultSpec::Jitter { a: "a".into(), b: "b".into(), index: None, dir: LinkDir::Both, add_ns: 1, dist: None, corr: Some(1.0) }, None).is_err());
+        assert!(validate_fault_spec(&FaultSpec::Cpu { machine: "a".into(), quota_us: 999, period_us: 100_000 }, None).is_err());
+        assert!(validate_fault_spec(&FaultSpec::Cpu { machine: "a".into(), quota_us: 50_000, period_us: 50_000 }, None).is_err());
+        assert!(validate_fault_spec(&FaultSpec::Memory { machine: "a".into(), limit_bytes: 1024 }, None).is_err());
+
+        let cpu_mem = parse_scenario_str(
+            "cm.toml",
+            "[[event]]\nat = \"1s\"\naction = \"cpu\"\nmachine = \"a\"\nquota = \"25%\"\nduration = \"2s\"\n[[event]]\nat = \"2s\"\naction = \"memory\"\nmachine = \"a\"\nsize = \"32MiB\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            cpu_mem[0].action,
+            ScenarioAction::Fault {
+                spec: FaultSpec::Cpu { quota_us: 25_000, period_us: 100_000, .. },
+                duration_ns: Some(2_000_000_000),
+                ..
+            }
+        ));
+        assert!(matches!(
+            cpu_mem[1].action,
+            ScenarioAction::Fault {
+                spec: FaultSpec::Memory { limit_bytes: 33_554_432, .. },
+                duration_ns: None,
+                ..
+            }
+        ));
+        assert!(parse_scenario_str(
+            "badmax.toml",
+            "[[event]]\nat = \"0\"\naction = \"cpu\"\nmachine = \"a\"\nquota = \"max\"\n",
+        ).is_err());
     }
 }

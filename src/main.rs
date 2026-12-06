@@ -3,6 +3,8 @@ mod control;
 mod doctor;
 #[cfg(target_os = "linux")]
 mod engine;
+#[cfg(any(target_os = "linux", test))]
+mod gateway;
 mod gui;
 #[cfg(any(target_os = "linux", test))]
 mod netlink;
@@ -23,8 +25,9 @@ use clap::{Parser, Subcommand};
 use crate::port::{LossModel, PortConfig};
 use crate::scenario::{FaultSpec, LossSpec, validate_duration_opt, validate_fault_spec};
 use crate::topo::{
-    Topology, parse_corr, parse_duration, parse_framing, parse_jitter_dist, parse_link_dir,
-    parse_loss_model, parse_prob, parse_rate, parse_size, valid_sim,
+    Topology, parse_corr, parse_cpu_quota, parse_duration, parse_framing, parse_jitter_dist,
+    parse_link_dir, parse_loss_model, parse_memory_limit, parse_prob, parse_rate, parse_size,
+    valid_sim,
 };
 
 #[derive(Parser)]
@@ -397,6 +400,22 @@ enum FaultCmd {
     /// Recreate fresh namespaces and tun for a crashed machine.
     Restart {
         machine: String,
+    },
+    /// Throttle a machine's cgroup CPU quota (e.g. "50%", "0.5", "200%").
+    Cpu {
+        machine: String,
+        #[arg(value_name = "quota", allow_hyphen_values = true)]
+        quota: String,
+        #[arg(long, value_name = "dur")]
+        duration: Option<String>,
+    },
+    /// Override a machine's cgroup memory limit (e.g. "64MiB", "128MB").
+    Memory {
+        machine: String,
+        #[arg(value_name = "size", allow_hyphen_values = true)]
+        size: String,
+        #[arg(long, value_name = "dur")]
+        duration: Option<String>,
     },
     /// List active faults.
     Ls,
@@ -890,6 +909,24 @@ fn run(cmd: Cmd) -> Res<()> {
                     PreparedFault::Apply { spec, duration_ns }
                 }
                 FaultCmd::Restart { machine } => PreparedFault::Restart { machine },
+                FaultCmd::Cpu { machine, quota, duration } => {
+                    let duration_ns = opt_dur(duration)?;
+                    let Some((quota_us, period_us)) = parse_cpu_quota(&quota)? else {
+                        return Err("'max' is not valid on live fault cpu; use `netsim fault clear`".into());
+                    };
+                    let spec = FaultSpec::Cpu { machine, quota_us, period_us };
+                    validate_fault_spec(&spec, duration_ns)?;
+                    PreparedFault::Apply { spec, duration_ns }
+                }
+                FaultCmd::Memory { machine, size, duration } => {
+                    let duration_ns = opt_dur(duration)?;
+                    let Some(limit_bytes) = parse_memory_limit(&size)? else {
+                        return Err("'max' is not valid on live fault memory; use `netsim fault clear`".into());
+                    };
+                    let spec = FaultSpec::Memory { machine, limit_bytes };
+                    validate_fault_spec(&spec, duration_ns)?;
+                    PreparedFault::Apply { spec, duration_ns }
+                }
                 FaultCmd::Ls => PreparedFault::Ls,
                 FaultCmd::Clear { id } => PreparedFault::Clear { id },
             };
@@ -1076,11 +1113,16 @@ mod tests {
         assert_eq!(parse_size("1MB").unwrap(), 1_000_000);
         assert_eq!(parse_size("2GB").unwrap(), 2_000_000_000);
         assert_eq!(parse_size("64B").unwrap(), 64);
+        assert_eq!(parse_size("4KiB").unwrap(), 4 * 1024);
+        assert_eq!(parse_size("64MiB").unwrap(), 64 * 1024 * 1024);
+        assert_eq!(parse_size("2GiB").unwrap(), 2 * 1024 * 1024 * 1024);
         assert!(parse_size("0").is_err());
         assert!(parse_size("0B").is_err());
         assert!(parse_size("0KB").is_err());
+        assert!(parse_size("0MiB").is_err());
         assert!(parse_size("-5KB").is_err());
         assert!(parse_size("18446744073709551615GB").is_err());
+        assert!(parse_size("18446744073709551615GiB").is_err());
     }
 
     #[test]

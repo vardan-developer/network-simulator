@@ -80,11 +80,13 @@ pub(crate) fn compute_needed_fds(
     max_clients: usize,
     max_http_conns: usize,
     no_gui: bool,
+    gw_max_flows: Option<usize>,
 ) -> usize {
     let gui_fds = if no_gui { 0 } else { max_http_conns };
+    let gw_fds = gw_max_flows.map_or(0, |mf| 16usize.saturating_add(mf.saturating_mul(2)));
     // Persistent FDs: 2/machine (netns, utsns) + 1/NIC (tun)
     // + 4 fds/control client (1 unix socket + up to 3 temp dup'd ns fds on exec_attach)
-    // + gui_fds (HTTP/SSE sockets)
+    // + gui_fds (HTTP/SSE sockets) + gw_fds (gateway netns, tun_gw, listener, and flow sockets)
     // + 128 runtime reserve: covers fixed startup FDs (listen_fd, gui_listener, lock_fd,
     //   sig_fd, user_ns, cancel_efd = ~6), up to 16 parallel setup workers * 2 transient FDs
     //   each (netlink socket + if_nametoindex/sysctl FD = <= 32, ~38 peak during setup),
@@ -93,13 +95,31 @@ pub(crate) fn compute_needed_fds(
         .saturating_add(total_nics)
         .saturating_add(max_clients.saturating_mul(4))
         .saturating_add(gui_fds)
+        .saturating_add(gw_fds)
         .saturating_add(128)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SubuidMode {
+    #[default]
+    Off,
+    Auto,
+    Require,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GatewayDnsMode {
+    #[default]
+    Auto,
+    Off,
+    Ip([u8; 4]),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeKind {
     Machine(usize),
     Switch(usize),
+    Gateway(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +173,10 @@ pub struct MachineSpec {
     pub nics: Vec<NicSpec>,
     pub ip_forward: bool,
     pub routes: Vec<RouteSpec>,
+    pub private_dirs: bool,
+    pub cpu_max: Option<(u64, u64)>,
+    pub memory_max: Option<u64>,
+    pub pids_max: Option<u64>,
 }
 
 impl MachineSpec {
@@ -174,6 +198,16 @@ pub struct SwitchSpec {
     pub name: String,
     pub infra_ip: [u8; 4],
     pub fwd_delay_ns: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct GatewaySpec {
+    pub name: String,
+    pub ip: [u8; 4],
+    pub allow_host: bool,
+    pub allow_internet: bool,
+    pub dns: GatewayDnsMode,
+    pub max_flows: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -219,12 +253,14 @@ pub struct Topology {
     #[allow(dead_code)]
     pub gui_port: Option<u16>,
     pub dns_machine: Option<usize>,
+    pub subuid: SubuidMode,
     pub legacy_banner: bool,
     pub legacy_router_ip: [u8; 4],
     pub limits: Limits,
     pub nodes: Vec<NodeSpec>,
     pub machines: Vec<MachineSpec>,
     pub switches: Vec<SwitchSpec>,
+    pub gateways: Vec<GatewaySpec>,
     pub ports: Vec<PortSpec>,
     pub links: Vec<LinkSpec>,
     pub link_count: usize,
@@ -233,10 +269,15 @@ pub struct Topology {
     pub node_by_name: HashMap<String, usize>,
     pub machine_by_name: HashMap<String, usize>,
     pub ip_to_nic: HashMap<u32, (usize, usize)>,
+    pub known_topo_ips: HashSet<[u8; 4]>,
     pub broadcast_ips: HashSet<[u8; 4]>,
 }
 
 impl Topology {
+    pub fn is_known_topo_ip(&self, ip: [u8; 4]) -> bool {
+        self.known_topo_ips.contains(&ip)
+    }
+
     pub fn ip_to_machine(&self, ip: [u8; 4]) -> Option<usize> {
         self.ip_to_nic.get(&u32::from_be_bytes(ip)).map(|&(mid, _)| mid)
     }
@@ -275,6 +316,10 @@ impl Topology {
             }],
             ip_forward: false,
             routes: vec![RouteSpec { dst: None, gw: None, onlink: false, nic_idx: 0 }],
+            private_dirs: false,
+            cpu_max: None,
+            memory_max: None,
+            pids_max: None,
         };
         let m1 = MachineSpec {
             name: "b".into(),
@@ -289,6 +334,10 @@ impl Topology {
             }],
             ip_forward: false,
             routes: vec![RouteSpec { dst: None, gw: None, onlink: false, nic_idx: 0 }],
+            private_dirs: false,
+            cpu_max: None,
+            memory_max: None,
+            pids_max: None,
         };
         let [c0, c1] = port_cfgs;
         let ports = vec![
@@ -321,6 +370,7 @@ impl Topology {
             reconverge_ns: 50_000_000,
             gui_port: None,
             dns_machine: None,
+            subuid: SubuidMode::Off,
             legacy_banner: true,
             legacy_router_ip: LEGACY_ROUTER_IP,
             limits: Limits::default(),
@@ -342,6 +392,7 @@ impl Topology {
             ],
             machines: vec![m0, m1],
             switches: Vec::new(),
+            gateways: Vec::new(),
             ports,
             links: vec![LinkSpec {
                 id: 0,
@@ -362,6 +413,7 @@ impl Topology {
                 (u32::from_be_bytes([10, 0, 0, 1]), (0, 0)),
                 (u32::from_be_bytes([10, 0, 0, 2]), (1, 0)),
             ]),
+            known_topo_ips: HashSet::from([[10, 0, 0, 1], [10, 0, 0, 2]]),
             broadcast_ips: HashSet::from([[10, 0, 0, 255]]),
         }
     }
@@ -376,6 +428,7 @@ impl Topology {
         };
         match self.nodes[nid].kind {
             NodeKind::Switch(_) => Err(format!("switch '{node_name}' does not have NICs")),
+            NodeKind::Gateway(_) => Err(format!("gateway '{node_name}' does not have NICs")),
             NodeKind::Machine(mid) => {
                 let m = &self.machines[mid];
                 match m.nic_by_name(nic_name) {
@@ -472,6 +525,7 @@ impl Topology {
             .keys()
             .map(|k| k.to_ascii_lowercase())
             .collect();
+        used_aliases.insert("host.netsim".to_string());
 
         let mut emit_machine = |m: &MachineSpec| {
             let multi = m.nics.len() > 1;
@@ -504,14 +558,21 @@ impl Topology {
             for s in &self.switches {
                 out.push_str(&format!("{} {}\n", fmt_ip(s.infra_ip), s.name));
             }
+            for gw in &self.gateways {
+                out.push_str(&format!("{} {}\n", fmt_ip(gw.ip), gw.name));
+                out.push_str(&format!("{} host.netsim\n", fmt_ip(gw.ip)));
+            }
         }
         out
     }
 
     pub fn resolv_for(&self, _mid: usize) -> String {
-        match self.dns_machine {
-            Some(dns_mid) => format!("nameserver {}\n", fmt_ip(self.machines[dns_mid].primary_ip())),
-            None => "# managed by netsim\n".to_string(),
+        if let Some(dns_mid) = self.dns_machine {
+            format!("nameserver {}\n", fmt_ip(self.machines[dns_mid].primary_ip()))
+        } else if let Some(gw) = self.gateways.first().filter(|g| g.dns != GatewayDnsMode::Off) {
+            format!("nameserver {}\n", fmt_ip(gw.ip))
+        } else {
+            "# managed by netsim\n".to_string()
         }
     }
 }
@@ -546,6 +607,13 @@ enum ScalarOrBool {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum SubuidRaw {
+    Bool(bool),
+    Str(String),
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TopoRaw {
     name: Option<Spanned<String>>,
@@ -557,6 +625,8 @@ struct TopoRaw {
     reconverge: Option<Spanned<Scalar>>,
     gui_port: Option<Spanned<u16>>,
     ips: Option<Spanned<String>>,
+    private_dirs: Option<Spanned<bool>>,
+    subuid: Option<Spanned<SubuidRaw>>,
     limits: Option<Spanned<LimitsRaw>>,
     #[serde(default)]
     profile: BTreeMap<String, Spanned<ProfileRaw>>,
@@ -696,6 +766,14 @@ struct NodeRaw {
     mtu: Option<Spanned<i64>>,
     fwd_delay: Option<Spanned<Scalar>>,
     ip_forward: Option<Spanned<bool>>,
+    private_dirs: Option<Spanned<bool>>,
+    cpu: Option<Spanned<Scalar>>,
+    memory: Option<Spanned<String>>,
+    pids: Option<Spanned<i64>>,
+    allow_host: Option<Spanned<bool>>,
+    allow_internet: Option<Spanned<bool>>,
+    dns: Option<Spanned<String>>,
+    max_flows: Option<Spanned<i64>>,
     nic: Option<Vec<Spanned<NicRaw>>>,
     route: Option<Vec<Spanned<RouteRaw>>>,
 }
@@ -1016,10 +1094,21 @@ enum PendingNodeKind {
         ip_forward: bool,
         explicit_nics: bool,
         routes: Vec<PendingRoute>,
+        private_dirs: bool,
+        cpu_max: Option<(u64, u64)>,
+        memory_max: Option<u64>,
+        pids_max: Option<u64>,
     },
     Switch {
         explicit_ip: Option<[u8; 4]>,
         fwd_delay_ns: u64,
+    },
+    Gateway {
+        explicit_ip: Option<[u8; 4]>,
+        allow_host: bool,
+        allow_internet: bool,
+        dns: GatewayDnsMode,
+        max_flows: usize,
     },
 }
 
@@ -1393,6 +1482,30 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         Some(sp) => parse_ip_mode(file, src, sp)?,
         None => IpMode::Sequential,
     };
+    let default_private_dirs = raw.private_dirs.map(|sp| *sp.get_ref()).unwrap_or(false);
+    let subuid = match raw.subuid {
+        Some(sp) => {
+            let start = sp.span().start;
+            match sp.get_ref() {
+                SubuidRaw::Bool(false) => SubuidMode::Off,
+                SubuidRaw::Bool(true) => SubuidMode::Require,
+                SubuidRaw::Str(s) => match s.as_str() {
+                    "off" => SubuidMode::Off,
+                    "auto" => SubuidMode::Auto,
+                    "require" => SubuidMode::Require,
+                    other => {
+                        return Err(at_err(
+                            file,
+                            src,
+                            start,
+                            &format!("subuid must be false, true, 'off', 'auto', or 'require', got '{other}'"),
+                        ));
+                    }
+                },
+            }
+        }
+        None => SubuidMode::Off,
+    };
 
     let infra: Ipv4Net = match raw.infra {
         Some(sp) => Ipv4Net::from_str(sp.get_ref())
@@ -1666,6 +1779,10 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                         ip_forward: false,
                         explicit_nics: false,
                         routes: Vec::new(),
+                        private_dirs: default_private_dirs,
+                        cpu_max: None,
+                        memory_max: None,
+                        pids_max: None,
                     },
                 });
             }
@@ -1694,6 +1811,7 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         }
     }
 
+    let mut gateway_count = 0usize;
     for sp_node in raw.node {
         let node_start = sp_node.span().start;
         let nr = sp_node.into_inner();
@@ -1709,6 +1827,36 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                 if let Some(fd) = nr.fwd_delay {
                     return Err(at_err(file, src, fd.span().start, "fwd_delay is only valid on switches"));
                 }
+                if let Some(sp) = nr.allow_host {
+                    return Err(at_err(file, src, sp.span().start, "allow_host is only valid on gateways"));
+                }
+                if let Some(sp) = nr.allow_internet {
+                    return Err(at_err(file, src, sp.span().start, "allow_internet is only valid on gateways"));
+                }
+                if let Some(sp) = nr.dns {
+                    return Err(at_err(file, src, sp.span().start, "dns is only valid on gateways"));
+                }
+                if let Some(sp) = nr.max_flows {
+                    return Err(at_err(file, src, sp.span().start, "max_flows is only valid on gateways"));
+                }
+                let private_dirs = nr.private_dirs.map(|sp| *sp.get_ref()).unwrap_or(default_private_dirs);
+                let cpu_max = match nr.cpu {
+                    Some(sp) => parse_cpu_quota(&sp.get_ref().as_str())
+                        .map_err(|e| at_err(file, src, sp.span().start, &e))?,
+                    None => None,
+                };
+                let memory_max = match nr.memory {
+                    Some(sp) => parse_memory_limit(sp.get_ref())
+                        .map_err(|e| at_err(file, src, sp.span().start, &e))?,
+                    None => None,
+                };
+                let pids_max = match nr.pids {
+                    Some(sp) => Some(
+                        parse_pids_limit(*sp.get_ref())
+                            .map_err(|e| at_err(file, src, sp.span().start, &e))?,
+                    ),
+                    None => None,
+                };
                 let ip_forward = nr.ip_forward.map(|sp| *sp.get_ref()).unwrap_or(false);
                 let mut default_route_true_span: Option<usize> = None;
 
@@ -1966,6 +2114,10 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                         ip_forward,
                         explicit_nics,
                         routes: parsed_routes,
+                        private_dirs,
+                        cpu_max,
+                        memory_max,
+                        pids_max,
                     },
                 });
             }
@@ -1981,6 +2133,30 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                 }
                 if let Some(s) = nr.ip_forward {
                     return Err(at_err(file, src, s.span().start, "ip_forward is only valid on machines"));
+                }
+                if let Some(s) = nr.private_dirs {
+                    return Err(at_err(file, src, s.span().start, "private_dirs is only valid on machines"));
+                }
+                if let Some(s) = nr.cpu {
+                    return Err(at_err(file, src, s.span().start, "cpu is only valid on machines"));
+                }
+                if let Some(s) = nr.memory {
+                    return Err(at_err(file, src, s.span().start, "memory is only valid on machines"));
+                }
+                if let Some(s) = nr.pids {
+                    return Err(at_err(file, src, s.span().start, "pids is only valid on machines"));
+                }
+                if let Some(s) = nr.allow_host {
+                    return Err(at_err(file, src, s.span().start, "allow_host is only valid on gateways"));
+                }
+                if let Some(s) = nr.allow_internet {
+                    return Err(at_err(file, src, s.span().start, "allow_internet is only valid on gateways"));
+                }
+                if let Some(s) = nr.dns {
+                    return Err(at_err(file, src, s.span().start, "dns is only valid on gateways"));
+                }
+                if let Some(s) = nr.max_flows {
+                    return Err(at_err(file, src, s.span().start, "max_flows is only valid on gateways"));
                 }
                 if let Some(nics) = nr.nic {
                     let sp = nics.first().map(|s| s.span().start).unwrap_or(node_start);
@@ -2022,12 +2198,149 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                     kind: PendingNodeKind::Switch { explicit_ip, fwd_delay_ns },
                 });
             }
+            "gateway" => {
+                gateway_count += 1;
+                if gateway_count > 1 {
+                    return Err(at_err(
+                        file,
+                        src,
+                        node_start,
+                        "at most one 'gateway' node is allowed per topology",
+                    ));
+                }
+                if let Some(s) = nr.ips {
+                    return Err(at_err(file, src, s.span().start, "ips is only valid on machines"));
+                }
+                if let Some(s) = nr.subnet {
+                    return Err(at_err(file, src, s.span().start, "subnet is only valid on machines"));
+                }
+                if let Some(s) = nr.mtu {
+                    return Err(at_err(file, src, s.span().start, "mtu is only valid on machines (set link mtu instead)"));
+                }
+                if let Some(s) = nr.fwd_delay {
+                    return Err(at_err(file, src, s.span().start, "fwd_delay is only valid on switches"));
+                }
+                if let Some(s) = nr.ip_forward {
+                    return Err(at_err(file, src, s.span().start, "ip_forward is only valid on machines"));
+                }
+                if let Some(s) = nr.private_dirs {
+                    return Err(at_err(file, src, s.span().start, "private_dirs is only valid on machines"));
+                }
+                if let Some(s) = nr.cpu {
+                    return Err(at_err(file, src, s.span().start, "cpu is only valid on machines"));
+                }
+                if let Some(s) = nr.memory {
+                    return Err(at_err(file, src, s.span().start, "memory is only valid on machines"));
+                }
+                if let Some(s) = nr.pids {
+                    return Err(at_err(file, src, s.span().start, "pids is only valid on machines"));
+                }
+                if let Some(nics) = nr.nic {
+                    let sp = nics.first().map(|s| s.span().start).unwrap_or(node_start);
+                    return Err(at_err(file, src, sp, "[[node.nic]] is only valid on machines"));
+                }
+                if let Some(routes) = nr.route {
+                    let sp = routes.first().map(|s| s.span().start).unwrap_or(node_start);
+                    return Err(at_err(file, src, sp, "[[node.route]] is only valid on machines"));
+                }
+
+                let explicit_ip = match nr.ip {
+                    Some(sp) => {
+                        let start = sp.span().start;
+                        let net = parse_gateway_ip(sp.get_ref()).map_err(|e| at_err(file, src, start, &e))?;
+                        let octs = net.addr().octets();
+                        if is_martian(octs) {
+                            return Err(at_err(file, src, start, &format!("martian IP {} is not allowed", net.addr())));
+                        }
+                        if net.prefix_len() <= 30 {
+                            let u = u32::from(net.addr());
+                            if u == u32::from(net.network()) || u == u32::from(net.broadcast()) {
+                                return Err(at_err(
+                                    file,
+                                    src,
+                                    start,
+                                    &format!("IP {} is network or broadcast address of {net}", net.addr()),
+                                ));
+                            }
+                            broadcast_ips.insert(net.broadcast().octets());
+                        }
+                        if let Some(&prev) = reserved_ips.get(&octs) {
+                            return Err(at_err(
+                                file,
+                                src,
+                                start,
+                                &format!("duplicate IP {} (already used at line {})", net.addr(), line_at(src, prev)),
+                            ));
+                        }
+                        reserved_ips.insert(octs, start);
+                        Some(octs)
+                    }
+                    None => None,
+                };
+
+                let allow_host = nr.allow_host.map(|sp| *sp.get_ref()).unwrap_or(false);
+                let allow_internet = nr.allow_internet.map(|sp| *sp.get_ref()).unwrap_or(true);
+                if !allow_host && !allow_internet {
+                    return Err(at_err(
+                        file,
+                        src,
+                        node_start,
+                        &format!("gateway '{name}' cannot set both allow_host = false and allow_internet = false"),
+                    ));
+                }
+
+                let dns = match nr.dns {
+                    Some(sp) => {
+                        let start = sp.span().start;
+                        match sp.get_ref().as_str() {
+                            "auto" => GatewayDnsMode::Auto,
+                            "off" => GatewayDnsMode::Off,
+                            other => {
+                                let ip = Ipv4Addr::from_str(other).map_err(|e| {
+                                    at_err(file, src, start, &format!("gateway dns must be 'auto', 'off', or IPv4 address, got '{other}': {e}"))
+                                })?;
+                                let octs = ip.octets();
+                                if octs[0] == 0 || (octs[0] & 0xf0) == 0xe0 || octs == [255, 255, 255, 255] {
+                                    return Err(at_err(file, src, start, &format!("invalid gateway dns IP {ip}")));
+                                }
+                                GatewayDnsMode::Ip(octs)
+                            }
+                        }
+                    }
+                    None => GatewayDnsMode::Auto,
+                };
+
+                let max_flows = match nr.max_flows {
+                    Some(sp) => {
+                        let start = sp.span().start;
+                        let v = sp.into_inner();
+                        if !(1..=16_384).contains(&v) {
+                            return Err(at_err(file, src, start, &format!("gateway max_flows must be in 1..=16384, got {v}")));
+                        }
+                        v as usize
+                    }
+                    None => 512,
+                };
+
+                pending_nodes.push(PendingNode {
+                    line_start: node_start,
+                    name,
+                    tier: None,
+                    kind: PendingNodeKind::Gateway {
+                        explicit_ip,
+                        allow_host,
+                        allow_internet,
+                        dns,
+                        max_flows,
+                    },
+                });
+            }
             other => {
                 return Err(at_err(
                     file,
                     src,
                     kind_start,
-                    &format!("node kind must be 'machine' or 'switch', got '{other}'"),
+                    &format!("node kind must be 'machine', 'switch', or 'gateway', got '{other}'"),
                 ));
             }
         }
@@ -2052,6 +2365,7 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
     let mut nodes = Vec::with_capacity(pending_nodes.len());
     let mut machines = Vec::new();
     let mut switches = Vec::new();
+    let mut gateways = Vec::new();
     let mut node_by_name = HashMap::with_capacity(pending_nodes.len());
     let mut machine_by_name = HashMap::new();
     let mut nic_explicit_mtu: Vec<Vec<Option<usize>>> = Vec::new();
@@ -2091,7 +2405,54 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                     is_transit: true,
                 });
             }
-            PendingNodeKind::Machine { nics, ip_forward, explicit_nics, routes } => {
+            PendingNodeKind::Gateway {
+                explicit_ip,
+                allow_host,
+                allow_internet,
+                dns,
+                max_flows,
+            } => {
+                let gwid = gateways.len();
+                let gw_ip = match explicit_ip {
+                    Some(ip) => ip,
+                    None => infra_alloc.next_sequential(&reserved_ips, &broadcast_ips).ok_or_else(|| {
+                        at_err(
+                            file,
+                            src,
+                            pn.line_start,
+                            &format!("infra pool {infra} exhausted while allocating IP for gateway '{}'", pn.name),
+                        )
+                    })?,
+                };
+                if explicit_ip.is_none() {
+                    reserved_ips.insert(gw_ip, pn.line_start);
+                }
+                gateways.push(GatewaySpec {
+                    name: pn.name.clone(),
+                    ip: gw_ip,
+                    allow_host,
+                    allow_internet,
+                    dns,
+                    max_flows,
+                });
+                nodes.push(NodeSpec {
+                    name: pn.name,
+                    kind: NodeKind::Gateway(gwid),
+                    ips: vec![gw_ip],
+                    tier: pn.tier,
+                    is_transit: false,
+                });
+            }
+            PendingNodeKind::Machine {
+                nics,
+                ip_forward,
+                explicit_nics,
+                routes,
+                private_dirs,
+                cpu_max,
+                memory_max,
+                pids_max,
+            } => {
                 let mid = machines.len();
                 let mut resolved_nics = Vec::with_capacity(nics.len());
                 let mut explicit_mtus = Vec::with_capacity(nics.len());
@@ -2153,6 +2514,10 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                     nics: resolved_nics,
                     ip_forward,
                     routes: Vec::new(),
+                    private_dirs,
+                    cpu_max,
+                    memory_max,
+                    pids_max,
                 });
                 nodes.push(NodeSpec {
                     name: pn.name,
@@ -2330,6 +2695,9 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                 NodeKind::Switch(_) => {
                     return Err(at_err(file, src, start, &format!("dns target '{target}' must be a machine, not a switch")));
                 }
+                NodeKind::Gateway(_) => {
+                    return Err(at_err(file, src, start, &format!("dns target '{target}' must be a machine, not a gateway")));
+                }
             }
         }
         None => None,
@@ -2495,6 +2863,7 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
     }
 
     let mut ip_to_nic = HashMap::new();
+    let mut known_topo_ips = HashSet::new();
     for (mid, m) in machines.iter_mut().enumerate() {
         for (nic_idx, nic) in m.nics.iter_mut().enumerate() {
             if let Some(mtu) = nic_explicit_mtu[mid][nic_idx] {
@@ -2506,8 +2875,12 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
             }
             for &(ip, _) in &nic.ips {
                 ip_to_nic.insert(u32::from_be_bytes(ip), (mid, nic_idx));
+                known_topo_ips.insert(ip);
             }
         }
+    }
+    for s in &switches {
+        known_topo_ips.insert(s.infra_ip);
     }
     let total_nics = tun_owner.len();
 
@@ -2519,12 +2892,14 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         reconverge_ns,
         gui_port,
         dns_machine,
+        subuid,
         legacy_banner: false,
         legacy_router_ip: LEGACY_ROUTER_IP,
         limits,
         nodes,
         machines,
         switches,
+        gateways,
         ports,
         links,
         link_count,
@@ -2533,6 +2908,7 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         node_by_name,
         machine_by_name,
         ip_to_nic,
+        known_topo_ips,
         broadcast_ips,
     })
 }
@@ -2692,6 +3068,17 @@ fn resolve_toml_link_endpoint(
             }
             Ok((nid, None))
         }
+        NodeKind::Gateway(_) => {
+            if nic_opt.is_some() {
+                return Err(at_err(
+                    file,
+                    src,
+                    span,
+                    &format!("gateway '{node_name}' does not have NICs (got '{raw}')"),
+                ));
+            }
+            Ok((nid, None))
+        }
         NodeKind::Machine(mid) => {
             let m = &machines[mid];
             if m.nics.len() == 1 {
@@ -2845,6 +3232,19 @@ fn alloc_random_with_seed(
     None
 }
 
+fn parse_gateway_ip(s: &str) -> Result<Ipv4Net, String> {
+    if let Ok(ip) = Ipv4Addr::from_str(s) {
+        return Ok(Ipv4Net::new(ip, 32).unwrap());
+    }
+    if let Ok(net) = Ipv4Net::from_str(s) {
+        if net.prefix_len() == 0 {
+            return Err(format!("gateway IP '{s}' prefix length must be 1..=32"));
+        }
+        return Ok(net);
+    }
+    Err(format!("invalid gateway IP '{s}'"))
+}
+
 fn parse_switch_ip(s: &str) -> Result<Ipv4Addr, String> {
     if let Ok(ip) = Ipv4Addr::from_str(s) {
         return Ok(ip);
@@ -2911,6 +3311,7 @@ pub(crate) fn valid_node_name(name: &str) -> bool {
         && !name.starts_with('-')
         && !name.ends_with('-')
         && !name.eq_ignore_ascii_case("localhost")
+        && !name.eq_ignore_ascii_case("host.netsim")
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
@@ -2989,7 +3390,13 @@ pub(crate) fn parse_rate(s: &str) -> Result<Option<u64>, String> {
 }
 
 pub(crate) fn parse_size(s: &str) -> Result<u64, String> {
-    let (digits, mult) = if let Some(d) = s.strip_suffix("GB") {
+    let (digits, mult) = if let Some(d) = s.strip_suffix("GiB") {
+        (d, 1_073_741_824u64)
+    } else if let Some(d) = s.strip_suffix("MiB") {
+        (d, 1_048_576u64)
+    } else if let Some(d) = s.strip_suffix("KiB") {
+        (d, 1_024u64)
+    } else if let Some(d) = s.strip_suffix("GB") {
         (d, 1_000_000_000u64)
     } else if let Some(d) = s.strip_suffix("MB") {
         (d, 1_000_000u64)
@@ -2998,7 +3405,7 @@ pub(crate) fn parse_size(s: &str) -> Result<u64, String> {
     } else if let Some(d) = s.strip_suffix('B') {
         (d, 1u64)
     } else {
-        return Err(format!("expected size with B/KB/MB/GB, got '{s}'"));
+        return Err(format!("expected size with B/KB/MB/GB/KiB/MiB/GiB, got '{s}'"));
     };
     let n: u64 = digits.parse().map_err(|_| format!("size out of range: '{s}'"))?;
     let bytes = n.checked_mul(mult).ok_or_else(|| format!("size overflow: '{s}'"))?;
@@ -3006,6 +3413,55 @@ pub(crate) fn parse_size(s: &str) -> Result<u64, String> {
         return Err(format!("size must be >= 1 byte, got '{s}'"));
     }
     Ok(bytes)
+}
+
+pub(crate) fn parse_cpu_quota(s: &str) -> Result<Option<(u64, u64)>, String> {
+    if s == "max" {
+        return Ok(None);
+    }
+    let cores: f64 = if let Some(num_s) = s.strip_suffix('%') {
+        if num_s.is_empty() || num_s.trim() != num_s || num_s.starts_with('+') {
+            return Err(format!("invalid cpu quota '{s}'"));
+        }
+        let pct: f64 = num_s.parse().map_err(|_| format!("invalid cpu quota '{s}'"))?;
+        pct / 100.0
+    } else {
+        if s.is_empty() || s.trim() != s || s.starts_with('+') {
+            return Err(format!("invalid cpu quota '{s}'"));
+        }
+        s.parse().map_err(|_| format!("invalid cpu quota '{s}'"))?
+    };
+    if !cores.is_finite() || !(0.01..=1024.0).contains(&cores) {
+        return Err(format!("cpu quota must be in 0.01..=1024.0 cores (1%..=102400%) or 'max', got '{s}'"));
+    }
+    let period_us = 100_000u64;
+    let quota_us = (cores * period_us as f64).round() as u64;
+    if !(1_000..=102_400_000).contains(&quota_us) {
+        return Err(format!("cpu quota out of range: '{s}'"));
+    }
+    Ok(Some((quota_us, period_us)))
+}
+
+pub(crate) fn parse_memory_limit(s: &str) -> Result<Option<u64>, String> {
+    if s == "max" {
+        return Ok(None);
+    }
+    let bytes = parse_size(s)?;
+    const MIN_MEM: u64 = 4 * 1024 * 1024;
+    const MAX_MEM: u64 = u64::MAX / 2;
+    if bytes < MIN_MEM || bytes > MAX_MEM {
+        return Err(format!(
+            "memory limit must be >= 4MiB ({MIN_MEM} bytes) and <= {MAX_MEM}, got '{s}' ({bytes} bytes)"
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+pub(crate) fn parse_pids_limit(v: i64) -> Result<u64, String> {
+    if !(1..=1_000_000).contains(&v) {
+        return Err(format!("pids must be in 1..=1000000, got {v}"));
+    }
+    Ok(v as u64)
 }
 
 pub(crate) fn parse_prob(s: &str) -> Result<f64, String> {
@@ -3952,7 +4408,7 @@ between = ["fw:wan", "dc.leaf-1"]
         assert_eq!(fw.nics[2].mtu, 1500);
         assert_eq!(topo.total_nics, 1 + 3);
         assert_eq!(topo.tun_owner.len(), 4);
-        assert_eq!(compute_needed_fds(16, 2, topo.total_nics, 64, 64, false), 16 + 4 + 4 + 256 + 64 + 128);
+        assert_eq!(compute_needed_fds(16, 2, topo.total_nics, 64, 64, false, None), 16 + 4 + 4 + 256 + 64 + 128);
 
         // Scope-link routes (gw == None) sorted BEFORE gateway routes
         let first_gw = fw.routes.iter().position(|r| r.gw.is_some()).unwrap();
@@ -4257,5 +4713,123 @@ kind = "machine"
   default_route = true
 "#,
         ).contains("default_route = true on more than one NIC"));
+    }
+
+    #[test]
+    fn m9_private_dirs_subuid_limits_and_gateway_schema() {
+        // 1. private_dirs inheritance + per-machine override + subuid + cpu/memory/pids
+        let t = parse_ok(
+            r#"
+private_dirs = true
+subuid = "auto"
+
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.0.1/24"
+cpu = "50%"
+memory = "64MiB"
+pids = 16
+
+[[node]]
+name = "b"
+kind = "machine"
+ip = "10.0.0.2/24"
+private_dirs = false
+cpu = 1.5
+memory = "256MB"
+pids = 32
+
+[[node]]
+name = "c"
+kind = "machine"
+ip = "10.0.0.3/24"
+cpu = "max"
+memory = "max"
+
+[[node]]
+name = "sw1"
+kind = "switch"
+
+[[node]]
+name = "gw"
+kind = "gateway"
+ip = "10.0.0.254/24"
+allow_host = true
+allow_internet = true
+dns = "1.1.1.1"
+max_flows = 128
+
+[[link]]
+between = ["a", "sw1"]
+[[link]]
+between = ["b", "sw1"]
+[[link]]
+between = ["c", "sw1"]
+[[link]]
+between = ["sw1", "gw"]
+"#,
+        );
+        assert_eq!(t.subuid, SubuidMode::Auto);
+        assert!(t.machines[0].private_dirs);
+        assert!(!t.machines[1].private_dirs);
+        assert!(t.machines[2].private_dirs);
+        assert_eq!(t.machines[0].cpu_max, Some((50_000, 100_000)));
+        assert_eq!(t.machines[0].memory_max, Some(64 * 1024 * 1024));
+        assert_eq!(t.machines[0].pids_max, Some(16));
+        assert_eq!(t.machines[1].cpu_max, Some((150_000, 100_000)));
+        assert_eq!(t.machines[1].memory_max, Some(256_000_000));
+        assert_eq!(t.machines[2].cpu_max, None);
+        assert_eq!(t.machines[2].memory_max, None);
+
+        assert_eq!(t.gateways.len(), 1);
+        assert_eq!(t.gateways[0].ip, [10, 0, 0, 254]);
+        assert!(t.gateways[0].allow_host);
+        assert!(t.gateways[0].allow_internet);
+        assert_eq!(t.gateways[0].dns, GatewayDnsMode::Ip([1, 1, 1, 1]));
+        assert_eq!(t.gateways[0].max_flows, 128);
+        assert!(t.is_known_topo_ip(t.machines[0].primary_ip()));
+        assert!(t.is_known_topo_ip(t.switches[0].infra_ip));
+        assert!(!t.is_known_topo_ip([10, 0, 0, 254]));
+        assert!(!t.is_known_topo_ip([8, 8, 8, 8]));
+
+        let hosts = t.hosts_for(0);
+        assert!(hosts.contains("10.0.0.254 gw"));
+        assert!(hosts.contains("10.0.0.254 host.netsim"));
+        assert_eq!(t.resolv_for(0), "nameserver 10.0.0.254\n");
+
+        // subuid bool mapping
+        assert_eq!(parse_ok("subuid = true\n[[node]]\nname = \"a\"\nkind = \"machine\"\nip = \"10.0.0.1/24\"\n").subuid, SubuidMode::Require);
+        assert_eq!(parse_ok("subuid = false\n[[node]]\nname = \"a\"\nkind = \"machine\"\nip = \"10.0.0.1/24\"\n").subuid, SubuidMode::Off);
+
+        // Rejections
+        assert!(parse_err("subuid = \"bogus\"\n").contains("subuid"));
+        assert!(parse_err("[[node]]\nname = \"sw\"\nkind = \"switch\"\ncpu = \"50%\"\n").contains("machine"));
+        assert!(parse_err("[[node]]\nname = \"sw\"\nkind = \"switch\"\nprivate_dirs = true\n").contains("machine"));
+        assert!(parse_err("[[node]]\nname = \"gw\"\nkind = \"gateway\"\nallow_host = false\nallow_internet = false\n").contains("allow_host"));
+        assert!(parse_err("[[node]]\nname = \"g1\"\nkind = \"gateway\"\n[[node]]\nname = \"g2\"\nkind = \"gateway\"\n").contains("at most one 'gateway'"));
+        assert!(parse_err("[[node]]\nname = \"Host.Netsim\"\nkind = \"machine\"\nip = \"10.0.0.1/24\"\n").contains("invalid"));
+        let alias_coll = parse_ok(
+            r#"
+[[node]]
+name = "gw"
+kind = "gateway"
+ip = "10.0.0.254/24"
+allow_host = true
+[[node]]
+name = "netsim"
+kind = "machine"
+  [[node.nic]]
+  name = "host"
+  ip = "10.0.0.1/24"
+  [[node.nic]]
+  name = "eth1"
+  ip = "10.0.0.2/24"
+"#,
+        );
+        let coll_hosts = alias_coll.hosts_for(0);
+        assert!(coll_hosts.contains("10.0.0.254 host.netsim"));
+        assert!(!coll_hosts.contains("10.0.0.1 host.netsim"));
+        assert!(parse_err("[[node]]\nname = \"gw\"\nkind = \"gateway\"\n[[node]]\nname = \"a\"\nkind = \"machine\"\nip = \"10.0.0.1/24\"\n[[link]]\nbetween = [\"a\", \"gw:eth0\"]\n").contains("NIC"));
     }
 }

@@ -7,16 +7,21 @@ use serde_json::json;
 
 use crate::Res;
 use crate::control::{CtrlMsg, CtrlReq, CtrlRsp};
+use crate::gateway::linux::{GatewayHandle, ToGatewayMsg};
 use crate::gui::{HistSummaryJson, PcapSummaryJson, RawPortSample, server::GuiSnapshot};
 use crate::io_err;
 use crate::ns::{
-    Machine, cgroup_create_gen, cgroup_kill_and_wait, cgroup_move_pid, cgroup_read_frozen,
-    cgroup_retire_gen, cgroup_wait_frozen, cgroup_write_freeze, pid_in_cgroup, setup_machine,
+    Machine, cgroup_create_gen, cgroup_kill_and_wait, cgroup_move_pid, cgroup_read_cpu_usage_usec,
+    cgroup_read_frozen, cgroup_read_memory_current, cgroup_read_pids_current, cgroup_retire_gen,
+    cgroup_wait_frozen, cgroup_write_cpu_max, cgroup_write_freeze, cgroup_write_memory_max,
+    cgroup_write_pids_max, create_machine_private_dirs, pid_in_cgroup,
+    retire_machine_private_dirs, setup_machine,
 };
 use crate::port::MonoTime;
 use crate::scenario::FaultSpec;
 use crate::sim::{
-    DeliverKind, LifecycleOps, MachineState, Sim, SimEvent, StepOutcome, WriteOutcome,
+    CgroupControllers, DeliverKind, LifecycleOps, MachineState, Sim, SimEvent, StepOutcome,
+    WriteOutcome,
 };
 use crate::topo::{MachineSpec, NodeKind, Topology, fmt_ip};
 
@@ -30,6 +35,8 @@ pub(crate) struct Args {
     pub run_id: String,
     pub gui_port: Option<u16>,
     pub cgroup_dir: Option<PathBuf>,
+    pub cgroup_controllers: CgroupControllers,
+    pub gateways: Vec<GatewayHandle>,
     pub run_dir: PathBuf,
     pub ready_banner: String,
 }
@@ -119,6 +126,7 @@ fn edge(i: usize) -> u64 {
 const TOKEN_SIG: u64 = 0;
 const TOKEN_TIMER: u64 = 1;
 const TOKEN_CTRL: u64 = 2;
+const TOKEN_GW_BASE: u64 = 10;
 const TOKEN_TUN_BASE: u64 = 100;
 const MAX_PACKET: usize = 65_536;
 
@@ -126,6 +134,7 @@ struct Engine {
     args: Args,
     sim: Sim<CtrlMsg>,
     machine_names: Vec<String>,
+    machine_private_dirs: Vec<bool>,
     late: LatenessHist,
     tun_write: LatenessHist,
     reset_gen: u64,
@@ -148,7 +157,10 @@ struct LinuxLifecycleOps<'a> {
     epfd: &'a Option<OwnedFd>,
     machines: &'a mut Vec<Option<Machine>>,
     cgroup_dir: &'a Option<PathBuf>,
+    cgroup_controllers: CgroupControllers,
     machine_names: &'a [String],
+    machine_private_dirs: &'a [bool],
+    run_dir: &'a std::path::Path,
     sig_fd: i32,
 }
 
@@ -164,6 +176,10 @@ impl<'a> LinuxLifecycleOps<'a> {
 impl<'a> LifecycleOps for LinuxLifecycleOps<'a> {
     fn has_cgroups(&self) -> bool {
         self.cgroup_dir.is_some()
+    }
+
+    fn cgroup_controllers(&self) -> CgroupControllers {
+        self.cgroup_controllers
     }
 
     fn cgroup_write_freeze(&mut self, mid: usize, epoch: u64, freeze: bool) -> Res<()> {
@@ -194,6 +210,37 @@ impl<'a> LifecycleOps for LinuxLifecycleOps<'a> {
     fn cgroup_create_gen(&mut self, mid: usize, epoch: u64) -> Res<()> {
         let dir = self.gen_dir(mid, epoch)?;
         cgroup_create_gen(&dir)
+    }
+
+    fn cgroup_set_cpu_max(&mut self, mid: usize, epoch: u64, limit: Option<(u64, u64)>) -> Res<()> {
+        let dir = self.gen_dir(mid, epoch)?;
+        cgroup_write_cpu_max(&dir, limit)
+    }
+
+    fn cgroup_set_memory_max(&mut self, mid: usize, epoch: u64, limit: Option<u64>) -> Res<()> {
+        let dir = self.gen_dir(mid, epoch)?;
+        cgroup_write_memory_max(&dir, limit)
+    }
+
+    fn cgroup_set_pids_max(&mut self, mid: usize, epoch: u64, limit: Option<u64>) -> Res<()> {
+        let dir = self.gen_dir(mid, epoch)?;
+        cgroup_write_pids_max(&dir, limit)
+    }
+
+    fn create_private_dirs(&mut self, mid: usize, epoch: u64) -> Res<()> {
+        if self.machine_private_dirs[mid] {
+            create_machine_private_dirs(self.run_dir, &self.machine_names[mid], epoch).map(|_| ())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn retire_private_dirs(&mut self, mid: usize, epoch: u64) -> Res<()> {
+        if self.machine_private_dirs[mid] {
+            retire_machine_private_dirs(self.run_dir, &self.machine_names[mid], epoch)
+        } else {
+            Ok(())
+        }
     }
 
     fn detach_tun(&mut self, mid: usize) -> Res<()> {
@@ -264,10 +311,12 @@ pub(crate) fn run(mut args: Args, req_rx: Receiver<CtrlMsg>) -> Res<()> {
     );
     let max_inflight = args.max_inflight_bytes;
     let machine_names: Vec<String> = topo.machines.iter().map(|m| m.name.clone()).collect();
+    let machine_private_dirs: Vec<bool> = topo.machines.iter().map(|m| m.private_dirs).collect();
     let mut e = Engine {
         args,
         sim: Sim::new(topo, max_inflight),
         machine_names,
+        machine_private_dirs,
         late: LatenessHist::new(),
         tun_write: LatenessHist::new(),
         reset_gen: 0,
@@ -317,6 +366,9 @@ impl Engine {
                 register_tuns_atomic(epfd.as_raw_fd(), &fds_and_tokens)?;
             }
         }
+        for (gwid, gw) in self.args.gateways.iter().enumerate() {
+            add(epfd.as_raw_fd(), gw.from_gw_efd.as_raw_fd(), TOKEN_GW_BASE + gwid as u64)?;
+        }
         add(epfd.as_raw_fd(), timerfd.as_raw_fd(), TOKEN_TIMER)?;
         add(epfd.as_raw_fd(), self.args.ctrl_efd, TOKEN_CTRL)?;
         add(epfd.as_raw_fd(), self.args.sig_fd, TOKEN_SIG)?;
@@ -335,6 +387,9 @@ impl Engine {
         self.sim.heap.clear();
         self.sim.inflight_bytes = 0;
         self.sim.inflight_pkts = 0;
+        for mut gw in self.args.gateways.drain(..) {
+            gw.shutdown();
+        }
         self.timerfd = None;
         self.epfd = None;
         crate::ns::close_machines_parallel(std::mem::take(&mut self.args.machines));
@@ -364,6 +419,9 @@ impl Engine {
                         }
                     }
                     TOKEN_CTRL => more_work |= self.drain_ctrl(),
+                    t if (TOKEN_GW_BASE..TOKEN_TUN_BASE).contains(&t) => {
+                        more_work |= self.drain_gw_replies((t - TOKEN_GW_BASE) as usize);
+                    }
                     t if t >= TOKEN_TUN_BASE => {
                         let tun_id = (t - TOKEN_TUN_BASE) as usize;
                         if let Some(&(mid, nic_idx)) = self.sim.topo.tun_owner.get(tun_id) {
@@ -375,6 +433,49 @@ impl Engine {
             }
             self.drain();
             etimeout = self.next_wake(more_work);
+        }
+    }
+
+    fn drain_gw_replies(&mut self, gwid: usize) -> bool {
+        let Some(gw) = self.args.gateways.get(gwid) else {
+            return false;
+        };
+        let efd = gw.from_gw_efd.as_raw_fd();
+        let mut b = [0u8; 8];
+        let _ = unsafe { libc::read(efd, b.as_mut_ptr().cast(), 8) };
+        let mut drained = 0usize;
+        let mut to_send_frag = Vec::new();
+        let mut hit_cap = false;
+        while drained < 128 {
+            match gw.try_recv_reply() {
+                Some(msg) => {
+                    drained += 1;
+                    if let Some((_out_port, icmp)) = self.sim.enqueue_gateway_reply(
+                        msg.gwid,
+                        msg.preferred_port,
+                        msg.orig_src,
+                        msg.pkt,
+                        mono_now(),
+                    ) {
+                        to_send_frag.push(icmp);
+                    }
+                }
+                None => break,
+            }
+            if drained == 128 {
+                hit_cap = true;
+            }
+        }
+        if let Some(gw) = self.args.gateways.get(gwid) {
+            for icmp in to_send_frag {
+                gw.send_to_gateway(ToGatewayMsg::ReverseIcmpFragNeeded { pkt: icmp });
+            }
+        }
+        if hit_cap {
+            let _ = crate::write_all(efd, &1u64.to_ne_bytes());
+            true
+        } else {
+            false
         }
     }
 
@@ -422,7 +523,10 @@ impl Engine {
                     epfd: &self.epfd,
                     machines: &mut self.args.machines,
                     cgroup_dir: &self.args.cgroup_dir,
+                    cgroup_controllers: self.args.cgroup_controllers,
                     machine_names: &self.machine_names,
+                    machine_private_dirs: &self.machine_private_dirs,
+                    run_dir: &self.args.run_dir,
                     sig_fd: self.args.sig_fd,
                 };
                 self.sim.process_item_with_ops(item, &mut ops)
@@ -431,6 +535,11 @@ impl Engine {
                 StepOutcome::None => {}
                 StepOutcome::DeliverTun { mid, nic_idx, at, pkt, kind } => {
                     self.write_tun(mid, nic_idx, at, pkt, kind);
+                }
+                StepOutcome::DeliverGateway { gwid, in_port, orig_src, pkt } => {
+                    if let Some(gw) = self.args.gateways.get(gwid) {
+                        gw.send_to_gateway(ToGatewayMsg::Packet { in_port, orig_src, pkt });
+                    }
                 }
                 StepOutcome::Control { req, at } => self.control(req, at),
             }
@@ -475,7 +584,10 @@ impl Engine {
                 epfd: &self.epfd,
                 machines: &mut self.args.machines,
                 cgroup_dir: &self.args.cgroup_dir,
+                cgroup_controllers: self.args.cgroup_controllers,
                 machine_names: &self.machine_names,
+                machine_private_dirs: &self.machine_private_dirs,
+                run_dir: &self.args.run_dir,
                 sig_fd: self.args.sig_fd,
             };
             self.sim.fault_apply_with_ops(spec, duration_ns, at, &mut ops)
@@ -579,7 +691,10 @@ impl Engine {
                         epfd: &self.epfd,
                         machines: &mut self.args.machines,
                         cgroup_dir: &self.args.cgroup_dir,
+                        cgroup_controllers: self.args.cgroup_controllers,
                         machine_names: &self.machine_names,
+                        machine_private_dirs: &self.machine_private_dirs,
+                        run_dir: &self.args.run_dir,
                         sig_fd: self.args.sig_fd,
                     };
                     self.sim.resume_with_ops(&machine, &mut ops)
@@ -604,7 +719,10 @@ impl Engine {
                         epfd: &self.epfd,
                         machines: &mut self.args.machines,
                         cgroup_dir: &self.args.cgroup_dir,
+                        cgroup_controllers: self.args.cgroup_controllers,
                         machine_names: &self.machine_names,
+                        machine_private_dirs: &self.machine_private_dirs,
+                        run_dir: &self.args.run_dir,
                         sig_fd: self.args.sig_fd,
                     };
                     self.sim.restart_with_ops(&machine, &mut ops)
@@ -633,7 +751,10 @@ impl Engine {
                         epfd: &self.epfd,
                         machines: &mut self.args.machines,
                         cgroup_dir: &self.args.cgroup_dir,
+                        cgroup_controllers: self.args.cgroup_controllers,
                         machine_names: &self.machine_names,
+                        machine_private_dirs: &self.machine_private_dirs,
+                        run_dir: &self.args.run_dir,
                         sig_fd: self.args.sig_fd,
                     };
                     self.sim.fault_clear_with_ops(id, at, &mut ops)
@@ -667,7 +788,10 @@ impl Engine {
                         epfd: &self.epfd,
                         machines: &mut self.args.machines,
                         cgroup_dir: &self.args.cgroup_dir,
+                        cgroup_controllers: self.args.cgroup_controllers,
                         machine_names: &self.machine_names,
+                        machine_private_dirs: &self.machine_private_dirs,
+                        run_dir: &self.args.run_dir,
                         sig_fd: self.args.sig_fd,
                     };
                     self.sim.scenario_run_with_ops(events, at, &ops)
@@ -734,6 +858,19 @@ impl Engine {
                 }
                 Err(e) => return CtrlRsp::err(e),
             }
+            if self.args.cgroup_controllers.pids {
+                if let Some(cap) = self.sim.topo.machines[mid].pids_max {
+                    match cgroup_read_pids_current(&gen_dir) {
+                        Ok(cur) if cur >= cap => {
+                            return CtrlRsp::err(format!(
+                                "machine '{machine}' reached pids limit ({cap})"
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(e) => return CtrlRsp::err(e),
+                    }
+                }
+            }
             if let Err(e) = cgroup_move_pid(&gen_dir, pid) {
                 return CtrlRsp::err(e);
             }
@@ -752,18 +889,28 @@ impl Engine {
             self.args.run_dir.join("hosts")
         };
         let resolv_path = self.args.run_dir.join("resolv.conf");
-        CtrlRsp::fds(
-            json!({
-                "ok": true,
-                "hosts_path": hosts_path.display().to_string(),
-                "resolv_path": resolv_path.display().to_string(),
-            }),
-            fds,
-        )
+        let mut obj = serde_json::Map::new();
+        obj.insert("ok".into(), json!(true));
+        obj.insert("hosts_path".into(), json!(hosts_path.display().to_string()));
+        obj.insert("resolv_path".into(), json!(resolv_path.display().to_string()));
+        if self.sim.topo.machines[mid].private_dirs {
+            let ep_dir = self
+                .args
+                .run_dir
+                .join("machines")
+                .join(machine)
+                .join(format!("ep-{machine_epoch}"));
+            obj.insert("private_tmp_path".into(), json!(ep_dir.join("tmp").display().to_string()));
+            obj.insert("private_run_path".into(), json!(ep_dir.join("run").display().to_string()));
+        }
+        CtrlRsp::fds(serde_json::Value::Object(obj), fds)
     }
 
     fn reset(&mut self, at: MonoTime) {
         self.sim.reset_stats_at(at);
+        for gw in &self.args.gateways {
+            gw.reset_counters();
+        }
         self.late = LatenessHist::new();
         self.tun_write = LatenessHist::new();
         self.reset_gen += 1;
@@ -844,11 +991,11 @@ impl Engine {
                 };
                 let src_nic = ps.src_nic.and_then(|nic_idx| match self.sim.topo.nodes[p.src_node].kind {
                     NodeKind::Machine(mid) => Some(self.sim.topo.machines[mid].nics[nic_idx].name.as_str()),
-                    NodeKind::Switch(_) => None,
+                    NodeKind::Switch(_) | NodeKind::Gateway(_) => None,
                 });
                 let dst_nic = ps.dst_nic.and_then(|nic_idx| match self.sim.topo.nodes[p.dst_node].kind {
                     NodeKind::Machine(mid) => Some(self.sim.topo.machines[mid].nics[nic_idx].name.as_str()),
-                    NodeKind::Switch(_) => None,
+                    NodeKind::Switch(_) | NodeKind::Gateway(_) => None,
                 });
                 let mut obj = match json!({
                     "port_id": p.port_id,
@@ -943,11 +1090,35 @@ impl Engine {
                         })
                     })
                     .collect();
+                let epoch = self.sim.machine_epoch[mid];
+                let gen_dir = if self.sim.machine_state[mid] == MachineState::Running {
+                    self.gen_cgroup(&m.name, epoch)
+                } else {
+                    None
+                };
+                let cpu_max = self.sim.effective_cpu_max(mid).map(|(q, p)| [q, p]);
+                let memory_max = self.sim.effective_memory_max(mid);
+                let cpu_usage_usec = if self.args.cgroup_controllers.cpu {
+                    gen_dir.as_deref().and_then(cgroup_read_cpu_usage_usec)
+                } else {
+                    None
+                };
+                let memory_current_bytes = if self.args.cgroup_controllers.memory {
+                    gen_dir.as_deref().and_then(cgroup_read_memory_current)
+                } else {
+                    None
+                };
                 (
                     m.name.clone(),
                     json!({
                         "state": self.sim.machine_state[mid].as_str(),
-                        "machine_epoch": self.sim.machine_epoch[mid],
+                        "machine_epoch": epoch,
+                        "private_dirs": m.private_dirs,
+                        "cpu_max": cpu_max,
+                        "memory_max": memory_max,
+                        "pids_max": m.pids_max,
+                        "cpu_usage_usec": cpu_usage_usec,
+                        "memory_current_bytes": memory_current_bytes,
                         "ips": ips,
                         "mtu": m.nics[0].mtu,
                         "ip_forward": m.ip_forward,
@@ -968,6 +1139,35 @@ impl Engine {
                         "icmp_drop_host": st.icmp_drop_host,
                         "icmp_drop_short_write": st.icmp_drop_short_write,
                         "icmp_drop_overload": st.icmp_drop_overload,
+                    }),
+                )
+            })
+            .collect();
+
+        let gateways: serde_json::Map<String, serde_json::Value> = self
+            .sim
+            .topo
+            .gateways
+            .iter()
+            .enumerate()
+            .map(|(gwid, gw_spec)| {
+                let c = self.args.gateways.get(gwid).map(|h| &h.counters);
+                let sim_gw = &self.sim.gateway_stats[gwid];
+                (
+                    gw_spec.name.clone(),
+                    json!({
+                        "ip": fmt_ip(gw_spec.ip),
+                        "rx_pkts": sim_gw.rx_pkts,
+                        "tx_pkts": sim_gw.tx_pkts,
+                        "active_tcp_flows": c.map_or(0, |c| c.active_tcp_flows.load(std::sync::atomic::Ordering::Relaxed)),
+                        "active_udp_flows": c.map_or(0, |c| c.active_udp_flows.load(std::sync::atomic::Ordering::Relaxed)),
+                        "drop_policy": c.map_or(0, |c| c.drop_policy.load(std::sync::atomic::Ordering::Relaxed)),
+                        "drop_overload": c.map_or(0, |c| c.drop_overload.load(std::sync::atomic::Ordering::Relaxed)),
+                        "drop_no_route": sim_gw.drop_no_route,
+                        "drop_stale_epoch": sim_gw.drop_stale_epoch,
+                        "drop_bad_checksum": sim_gw.drop_bad_checksum,
+                        "drop_ttl": sim_gw.drop_ttl,
+                        "drop_malformed": sim_gw.drop_malformed,
                     }),
                 )
             })
@@ -1013,6 +1213,7 @@ impl Engine {
             "ports": ports,
             "machines": machines,
             "switches": switches,
+            "gateways": gateways,
             "max_heap_len": self.sim.max_heap_len,
             "inflight_bytes": self.sim.inflight_bytes,
             "inflight_pkts": self.sim.inflight_pkts,
@@ -1323,11 +1524,14 @@ mod tests {
                 run_id: "rid-1".into(),
                 gui_port: None,
                 cgroup_dir: None,
+                cgroup_controllers: CgroupControllers::default(),
+                gateways: Vec::new(),
                 run_dir: PathBuf::from("/tmp/none"),
                 ready_banner: String::new(),
             },
             sim: Sim::new(topo, 64 * 1024 * 1024),
             machine_names: vec!["a".into(), "b".into()],
+            machine_private_dirs: vec![false, false],
             late: LatenessHist::new(),
             tun_write: LatenessHist::new(),
             reset_gen: 0,
@@ -1434,11 +1638,16 @@ kind = "machine"
         machines[0] = Some(m_dummy);
         let ep_opt = Some(epfd2);
         let names = vec!["r".to_string()];
+        let privs = vec![false];
+        let run_dir = PathBuf::from("/tmp/none");
         let mut ops = LinuxLifecycleOps {
             epfd: &ep_opt,
             machines: &mut machines,
             cgroup_dir: &None,
+            cgroup_controllers: CgroupControllers::default(),
             machine_names: &names,
+            machine_private_dirs: &privs,
+            run_dir: &run_dir,
             sig_fd: -1,
         };
         ops.detach_tun(0).unwrap();

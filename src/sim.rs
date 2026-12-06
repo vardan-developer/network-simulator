@@ -52,14 +52,27 @@ impl MachineState {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CgroupControllers {
+    pub cpu: bool,
+    pub memory: bool,
+    pub pids: bool,
+}
+
 pub(crate) trait LifecycleOps {
     fn has_cgroups(&self) -> bool;
+    fn cgroup_controllers(&self) -> CgroupControllers;
     fn cgroup_write_freeze(&mut self, mid: usize, epoch: u64, freeze: bool) -> Result<(), String>;
     fn cgroup_wait_frozen(&mut self, mid: usize, epoch: u64, want: bool, timeout_ms: u64) -> Result<(), String>;
     fn cgroup_read_frozen(&mut self, mid: usize, epoch: u64) -> Result<bool, String>;
     fn cgroup_kill_and_wait(&mut self, mid: usize, epoch: u64, timeout_ms: u64) -> Result<(), String>;
     fn cgroup_retire_gen(&mut self, mid: usize, epoch: u64) -> Result<(), String>;
     fn cgroup_create_gen(&mut self, mid: usize, epoch: u64) -> Result<(), String>;
+    fn cgroup_set_cpu_max(&mut self, mid: usize, epoch: u64, limit: Option<(u64, u64)>) -> Result<(), String>;
+    fn cgroup_set_memory_max(&mut self, mid: usize, epoch: u64, limit: Option<u64>) -> Result<(), String>;
+    fn cgroup_set_pids_max(&mut self, mid: usize, epoch: u64, limit: Option<u64>) -> Result<(), String>;
+    fn create_private_dirs(&mut self, mid: usize, epoch: u64) -> Result<(), String>;
+    fn retire_private_dirs(&mut self, mid: usize, epoch: u64) -> Result<(), String>;
     fn detach_tun(&mut self, mid: usize) -> Result<(), String>;
     fn close_machine(&mut self, mid: usize);
     fn create_and_attach_machine(&mut self, mid: usize, spec: &MachineSpec) -> Result<(), String>;
@@ -72,6 +85,9 @@ pub(crate) struct NoopLifecycleOps;
 impl LifecycleOps for NoopLifecycleOps {
     fn has_cgroups(&self) -> bool {
         false
+    }
+    fn cgroup_controllers(&self) -> CgroupControllers {
+        CgroupControllers::default()
     }
     fn cgroup_write_freeze(&mut self, _: usize, _: u64, _: bool) -> Result<(), String> {
         Err("cgroups are disabled".into())
@@ -90,6 +106,21 @@ impl LifecycleOps for NoopLifecycleOps {
     }
     fn cgroup_create_gen(&mut self, _: usize, _: u64) -> Result<(), String> {
         Err("cgroups are disabled".into())
+    }
+    fn cgroup_set_cpu_max(&mut self, _: usize, _: u64, _: Option<(u64, u64)>) -> Result<(), String> {
+        Err("cgroups are disabled".into())
+    }
+    fn cgroup_set_memory_max(&mut self, _: usize, _: u64, _: Option<u64>) -> Result<(), String> {
+        Err("cgroups are disabled".into())
+    }
+    fn cgroup_set_pids_max(&mut self, _: usize, _: u64, _: Option<u64>) -> Result<(), String> {
+        Err("cgroups are disabled".into())
+    }
+    fn create_private_dirs(&mut self, _: usize, _: u64) -> Result<(), String> {
+        Ok(())
+    }
+    fn retire_private_dirs(&mut self, _: usize, _: u64) -> Result<(), String> {
+        Ok(())
     }
     fn detach_tun(&mut self, _: usize) -> Result<(), String> {
         Err("cgroups are disabled".into())
@@ -117,6 +148,8 @@ pub enum ActiveFaultKind {
     Partition { groups: Vec<Option<usize>>, group_names: Vec<Vec<String>> },
     Pause { mid: usize },
     Crash { mid: usize },
+    Cpu { mid: usize, quota_us: u64, period_us: u64 },
+    Memory { mid: usize, limit_bytes: u64 },
 }
 
 impl ActiveFaultKind {
@@ -137,6 +170,8 @@ impl ActiveFaultKind {
             ActiveFaultKind::Partition { .. } => "partition",
             ActiveFaultKind::Pause { .. } => "pause",
             ActiveFaultKind::Crash { .. } => "crash",
+            ActiveFaultKind::Cpu { .. } => "cpu",
+            ActiveFaultKind::Memory { .. } => "memory",
         }
     }
 
@@ -165,7 +200,9 @@ impl ActiveFaultKind {
             | ActiveFaultKind::Reorder { ports, .. } => ports.clone(),
             ActiveFaultKind::Partition { .. }
             | ActiveFaultKind::Pause { .. }
-            | ActiveFaultKind::Crash { .. } => Vec::new(),
+            | ActiveFaultKind::Crash { .. }
+            | ActiveFaultKind::Cpu { .. }
+            | ActiveFaultKind::Memory { .. } => Vec::new(),
         }
     }
 }
@@ -237,6 +274,17 @@ pub struct SwitchStats {
     pub icmp_drop_no_route: u64,
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct GatewayStats {
+    pub rx_pkts: u64,
+    pub tx_pkts: u64,
+    pub drop_bad_checksum: u64,
+    pub drop_ttl: u64,
+    pub drop_malformed: u64,
+    pub drop_no_route: u64,
+    pub drop_stale_epoch: u64,
+}
+
 pub enum SimEvent<C> {
     Ingress { mid: usize, nic_idx: usize, machine_epoch: u64, pkt: Vec<u8> },
     Arrive {
@@ -285,6 +333,12 @@ pub enum DeliverKind {
 pub enum StepOutcome<C> {
     None,
     DeliverTun { mid: usize, nic_idx: usize, at: MonoTime, pkt: Vec<u8>, kind: DeliverKind },
+    DeliverGateway {
+        gwid: usize,
+        in_port: usize,
+        orig_src: Option<(usize, u64)>,
+        pkt: Vec<u8>,
+    },
     Control { req: C, at: MonoTime },
 }
 
@@ -302,6 +356,9 @@ pub struct Sim<C> {
     pub switch_salts: Vec<[u64; 2]>,
     pub machine_stats: Vec<MachineStats>,
     pub switch_stats: Vec<SwitchStats>,
+    pub gateway_stats: Vec<GatewayStats>,
+    pub gateway_nodes: Vec<usize>,
+    pub reverse_ports: Vec<usize>,
     pub machine_state: Vec<MachineState>,
     pub machine_epoch: Vec<u64>,
     pub teardown_gen: Vec<Option<u64>>,
@@ -369,6 +426,17 @@ impl<C> Sim<C> {
         let nports = ports.len();
         let machine_stats = vec![MachineStats::default(); nmachines];
         let switch_stats = vec![SwitchStats::default(); topo.switches.len()];
+        let gateway_stats = vec![GatewayStats::default(); topo.gateways.len()];
+        let gateway_nodes: Vec<usize> = topo
+            .gateways
+            .iter()
+            .map(|gw| topo.node_by_name[&gw.name])
+            .collect();
+        let mut reverse_ports = vec![0usize; nports];
+        for l in &topo.links {
+            reverse_ports[l.port_ab] = l.port_ba;
+            reverse_ports[l.port_ba] = l.port_ab;
+        }
         Sim {
             topo,
             ports,
@@ -377,6 +445,9 @@ impl<C> Sim<C> {
             switch_salts,
             machine_stats,
             switch_stats,
+            gateway_stats,
+            gateway_nodes,
+            reverse_ports,
             machine_state: vec![MachineState::Running; nmachines],
             machine_epoch: vec![0; nmachines],
             teardown_gen: vec![None; nmachines],
@@ -607,6 +678,7 @@ impl<C> Sim<C> {
         }
         self.machine_stats.fill(MachineStats::default());
         self.switch_stats.fill(SwitchStats::default());
+        self.gateway_stats.fill(GatewayStats::default());
         self.max_heap_len = 0;
         self.reconverge_applied = 0;
         self.reconverge_superseded = 0;
@@ -780,6 +852,15 @@ impl<C> Sim<C> {
                     ActiveFaultKind::Pause { mid } | ActiveFaultKind::Crash { mid } => {
                         obj.insert("machine".into(), json!(self.topo.machines[*mid].name));
                     }
+                    ActiveFaultKind::Cpu { mid, quota_us, period_us } => {
+                        obj.insert("machine".into(), json!(self.topo.machines[*mid].name));
+                        obj.insert("quota_us".into(), json!(quota_us));
+                        obj.insert("period_us".into(), json!(period_us));
+                    }
+                    ActiveFaultKind::Memory { mid, limit_bytes } => {
+                        obj.insert("machine".into(), json!(self.topo.machines[*mid].name));
+                        obj.insert("limit_bytes".into(), json!(limit_bytes));
+                    }
                 }
                 serde_json::Value::Object(obj)
             })
@@ -932,6 +1013,12 @@ impl<C> Sim<C> {
             }
             ResolvedFault::Pause { mid } => self.apply_pause(mid, at, expires_at, ops),
             ResolvedFault::Crash { mid } => self.apply_crash(mid, at, expires_at, ops),
+            ResolvedFault::Cpu { mid, quota_us, period_us } => {
+                self.apply_cpu(mid, quota_us, period_us, at, expires_at, ops)
+            }
+            ResolvedFault::Memory { mid, limit_bytes } => {
+                self.apply_memory(mid, limit_bytes, at, expires_at, ops)
+            }
         }
     }
 
@@ -1127,7 +1214,158 @@ impl<C> Sim<C> {
                     .ok_or_else(|| format!("unknown machine '{machine}'"))?;
                 Ok(ResolvedFault::Crash { mid })
             }
+            FaultSpec::Cpu { machine, quota_us, period_us } => {
+                if !ops.has_cgroups() {
+                    return Err("cgroups are disabled; fault cpu requires cgroups".into());
+                }
+                if !ops.cgroup_controllers().cpu {
+                    return Err("cpu cgroup controller is not available".into());
+                }
+                let &mid = self
+                    .topo
+                    .machine_by_name
+                    .get(machine)
+                    .ok_or_else(|| format!("unknown machine '{machine}'"))?;
+                Ok(ResolvedFault::Cpu { mid, quota_us: *quota_us, period_us: *period_us })
+            }
+            FaultSpec::Memory { machine, limit_bytes } => {
+                if !ops.has_cgroups() {
+                    return Err("cgroups are disabled; fault memory requires cgroups".into());
+                }
+                if !ops.cgroup_controllers().memory {
+                    return Err("memory cgroup controller is not available".into());
+                }
+                let &mid = self
+                    .topo
+                    .machine_by_name
+                    .get(machine)
+                    .ok_or_else(|| format!("unknown machine '{machine}'"))?;
+                Ok(ResolvedFault::Memory { mid, limit_bytes: *limit_bytes })
+            }
         }
+    }
+
+    pub fn effective_cpu_max(&self, mid: usize) -> Option<(u64, u64)> {
+        self.effective_cpu_max_excluding(mid, u64::MAX)
+    }
+
+    fn effective_cpu_max_excluding(&self, mid: usize, exclude_id: u64) -> Option<(u64, u64)> {
+        let mut eff = self.topo.machines[mid].cpu_max;
+        for f in &self.active_faults {
+            if f.id == exclude_id {
+                continue;
+            }
+            if let ActiveFaultKind::Cpu { mid: m, quota_us, period_us } = f.kind {
+                if m == mid {
+                    eff = Some(match eff {
+                        Some((q, p)) if q <= quota_us => (q, p),
+                        _ => (quota_us, period_us),
+                    });
+                }
+            }
+        }
+        eff
+    }
+
+    pub fn effective_memory_max(&self, mid: usize) -> Option<u64> {
+        self.effective_memory_max_excluding(mid, u64::MAX)
+    }
+
+    fn effective_memory_max_excluding(&self, mid: usize, exclude_id: u64) -> Option<u64> {
+        let mut eff = self.topo.machines[mid].memory_max;
+        for f in &self.active_faults {
+            if f.id == exclude_id {
+                continue;
+            }
+            if let ActiveFaultKind::Memory { mid: m, limit_bytes } = f.kind {
+                if m == mid {
+                    eff = Some(eff.map_or(limit_bytes, |cur| cur.min(limit_bytes)));
+                }
+            }
+        }
+        eff
+    }
+
+    fn apply_cpu(
+        &mut self,
+        mid: usize,
+        quota_us: u64,
+        period_us: u64,
+        at: MonoTime,
+        expires_at: Option<MonoTime>,
+        ops: &mut dyn LifecycleOps,
+    ) -> Result<FaultApplyResult, String> {
+        let name = &self.topo.machines[mid].name;
+        if matches!(self.machine_state[mid], MachineState::Crashing | MachineState::Crashed) {
+            return Err(format!("machine '{name}' is {}", self.machine_state[mid].as_str()));
+        }
+        let old_eff = self.effective_cpu_max(mid);
+        let new_eff = Some(match old_eff {
+            Some((q, p)) if q <= quota_us => (q, p),
+            _ => (quota_us, period_us),
+        });
+        let epoch = self.machine_epoch[mid];
+        ops.cgroup_set_cpu_max(mid, epoch, new_eff)?;
+        let id = self.alloc_fault_id();
+        self.active_faults.push(ActiveFault {
+            id,
+            kind: ActiveFaultKind::Cpu { mid, quota_us, period_us },
+            created_at: at,
+            expires_at,
+        });
+        if let Some(exp) = expires_at {
+            self.push(SimEvent::FaultExpire { fault_id: id }, exp);
+        }
+        Ok(FaultApplyResult {
+            id,
+            kind: "cpu",
+            link_id: None,
+            link_ids: Vec::new(),
+            port_ids: Vec::new(),
+            machine_id: Some(mid),
+            changed: new_eff != old_eff,
+            route_epoch: self.route_epoch,
+            reconverge_in_ns: None,
+        })
+    }
+
+    fn apply_memory(
+        &mut self,
+        mid: usize,
+        limit_bytes: u64,
+        at: MonoTime,
+        expires_at: Option<MonoTime>,
+        ops: &mut dyn LifecycleOps,
+    ) -> Result<FaultApplyResult, String> {
+        let name = &self.topo.machines[mid].name;
+        if matches!(self.machine_state[mid], MachineState::Crashing | MachineState::Crashed) {
+            return Err(format!("machine '{name}' is {}", self.machine_state[mid].as_str()));
+        }
+        let old_eff = self.effective_memory_max(mid);
+        let new_eff = Some(old_eff.map_or(limit_bytes, |cur| cur.min(limit_bytes)));
+        let epoch = self.machine_epoch[mid];
+        ops.cgroup_set_memory_max(mid, epoch, new_eff)?;
+        let id = self.alloc_fault_id();
+        self.active_faults.push(ActiveFault {
+            id,
+            kind: ActiveFaultKind::Memory { mid, limit_bytes },
+            created_at: at,
+            expires_at,
+        });
+        if let Some(exp) = expires_at {
+            self.push(SimEvent::FaultExpire { fault_id: id }, exp);
+        }
+        Ok(FaultApplyResult {
+            id,
+            kind: "memory",
+            link_id: None,
+            link_ids: Vec::new(),
+            port_ids: Vec::new(),
+            machine_id: Some(mid),
+            changed: new_eff != old_eff,
+            route_epoch: self.route_epoch,
+            reconverge_in_ns: None,
+        })
     }
 
     fn apply_pause(
@@ -1221,8 +1459,9 @@ impl<C> Sim<C> {
         let old_gen = self.teardown_gen[mid].unwrap_or_else(|| self.machine_epoch[mid].saturating_sub(1));
         ops.cgroup_kill_and_wait(mid, old_gen, 5_000)?;
         ops.cgroup_retire_gen(mid, old_gen)?;
-        // Step 3: Close old tun & namespaces.
+        // Step 3: Close old tun & namespaces, then retire private dirs.
         ops.close_machine(mid);
+        ops.retire_private_dirs(mid, old_gen)?;
         // Commit ONLY after Steps 1-3 all succeeded.
         self.teardown_gen[mid] = None;
         self.remove_machine_faults(mid, true, false);
@@ -1300,6 +1539,54 @@ impl<C> Sim<C> {
         self.restart_mid(mid, ops)
     }
 
+    fn prepare_machine_gen(
+        &self,
+        mid: usize,
+        epoch: u64,
+        ops: &mut dyn LifecycleOps,
+    ) -> Result<(), String> {
+        let mut cg_created = false;
+        if ops.has_cgroups() {
+            ops.cgroup_create_gen(mid, epoch)?;
+            cg_created = true;
+            let ctrls = ops.cgroup_controllers();
+            let eff_cpu = self.effective_cpu_max(mid);
+            let eff_mem = self.effective_memory_max(mid);
+            let base_pids = self.topo.machines[mid].pids_max;
+            let apply_res = (|| -> Result<(), String> {
+                if ctrls.cpu || eff_cpu.is_some() {
+                    ops.cgroup_set_cpu_max(mid, epoch, eff_cpu)?;
+                }
+                if ctrls.memory || eff_mem.is_some() {
+                    ops.cgroup_set_memory_max(mid, epoch, eff_mem)?;
+                }
+                if ctrls.pids || base_pids.is_some() {
+                    ops.cgroup_set_pids_max(mid, epoch, base_pids)?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = apply_res {
+                let _ = ops.cgroup_retire_gen(mid, epoch);
+                return Err(e);
+            }
+        }
+        if let Err(e) = ops.create_private_dirs(mid, epoch) {
+            if cg_created {
+                let _ = ops.cgroup_retire_gen(mid, epoch);
+            }
+            return Err(e);
+        }
+        let spec = self.topo.machines[mid].clone();
+        if let Err(e) = ops.create_and_attach_machine(mid, &spec) {
+            let _ = ops.retire_private_dirs(mid, epoch);
+            if cg_created {
+                let _ = ops.cgroup_retire_gen(mid, epoch);
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
     fn restart_mid(&mut self, mid: usize, ops: &mut dyn LifecycleOps) -> Result<bool, String> {
         let name = &self.topo.machines[mid].name;
         if self.machine_state[mid] != MachineState::Crashed {
@@ -1309,16 +1596,7 @@ impl<C> Sim<C> {
             ));
         }
         let epoch = self.machine_epoch[mid];
-        if ops.has_cgroups() {
-            ops.cgroup_create_gen(mid, epoch)?;
-        }
-        let spec = self.topo.machines[mid].clone();
-        if let Err(e) = ops.create_and_attach_machine(mid, &spec) {
-            if ops.has_cgroups() {
-                let _ = ops.cgroup_retire_gen(mid, epoch);
-            }
-            return Err(e);
-        }
+        self.prepare_machine_gen(mid, epoch, ops)?;
         self.remove_machine_faults(mid, false, true);
         self.machine_state[mid] = MachineState::Running;
         Ok(true)
@@ -1396,16 +1674,7 @@ impl<C> Sim<C> {
                             .count();
                         if count == 1 && self.machine_state[mid] == MachineState::Crashed {
                             let epoch = self.machine_epoch[mid];
-                            if ops.has_cgroups() {
-                                ops.cgroup_create_gen(mid, epoch)?;
-                            }
-                            let spec = self.topo.machines[mid].clone();
-                            if let Err(e) = ops.create_and_attach_machine(mid, &spec) {
-                                if ops.has_cgroups() {
-                                    let _ = ops.cgroup_retire_gen(mid, epoch);
-                                }
-                                return Err(e);
-                            }
+                            self.prepare_machine_gen(mid, epoch, ops)?;
                             self.machine_state[mid] = MachineState::Running;
                             state_changed = true;
                         }
@@ -1413,6 +1682,34 @@ impl<C> Sim<C> {
                         if removed.expires_at.is_some() {
                             self.note_stale_timers(1);
                         }
+                        cleared.push(id);
+                    }
+                    ActiveFaultKind::Cpu { mid, .. } => {
+                        let surviving = self.effective_cpu_max_excluding(mid, id);
+                        let old_eff = self.effective_cpu_max(mid);
+                        if !matches!(self.machine_state[mid], MachineState::Crashing | MachineState::Crashed) {
+                            let epoch = self.machine_epoch[mid];
+                            ops.cgroup_set_cpu_max(mid, epoch, surviving)?;
+                        }
+                        let removed = self.active_faults.remove(pos);
+                        if removed.expires_at.is_some() {
+                            self.note_stale_timers(1);
+                        }
+                        state_changed |= surviving != old_eff;
+                        cleared.push(id);
+                    }
+                    ActiveFaultKind::Memory { mid, .. } => {
+                        let surviving = self.effective_memory_max_excluding(mid, id);
+                        let old_eff = self.effective_memory_max(mid);
+                        if !matches!(self.machine_state[mid], MachineState::Crashing | MachineState::Crashed) {
+                            let epoch = self.machine_epoch[mid];
+                            ops.cgroup_set_memory_max(mid, epoch, surviving)?;
+                        }
+                        let removed = self.active_faults.remove(pos);
+                        if removed.expires_at.is_some() {
+                            self.note_stale_timers(1);
+                        }
+                        state_changed |= surviving != old_eff;
                         cleared.push(id);
                     }
                     kind => {
@@ -1439,11 +1736,13 @@ impl<C> Sim<C> {
                 }
             }
             None => {
-                // Step 1: clear all non-lifecycle faults atomically.
+                // Step 1: clear all link/partition faults atomically; keep lifecycle & compute faults for grouped writes.
                 let mut affected_ports = Vec::new();
                 let mut stale = 0usize;
                 let mut pause_mids = Vec::new();
                 let mut crash_mids = Vec::new();
+                let mut cpu_mids = Vec::new();
+                let mut mem_mids = Vec::new();
                 let old = std::mem::take(&mut self.active_faults);
                 let mut kept = Vec::new();
                 for f in old {
@@ -1457,6 +1756,18 @@ impl<C> Sim<C> {
                         ActiveFaultKind::Crash { mid } => {
                             if !crash_mids.contains(&mid) {
                                 crash_mids.push(mid);
+                            }
+                            kept.push(f);
+                        }
+                        ActiveFaultKind::Cpu { mid, .. } => {
+                            if !cpu_mids.contains(&mid) {
+                                cpu_mids.push(mid);
+                            }
+                            kept.push(f);
+                        }
+                        ActiveFaultKind::Memory { mid, .. } => {
+                            if !mem_mids.contains(&mid) {
+                                mem_mids.push(mid);
                             }
                             kept.push(f);
                         }
@@ -1483,11 +1794,85 @@ impl<C> Sim<C> {
                     route_changed |= rc;
                     state_changed |= dc || rc;
                 }
+
+                // Step 2: clear grouped CPU and memory faults per machine before lifecycle restarts.
+                for mid in cpu_mids {
+                    let ids: Vec<u64> = self
+                        .active_faults
+                        .iter()
+                        .filter_map(|f| match f.kind {
+                            ActiveFaultKind::Cpu { mid: m, .. } if m == mid => Some(f.id),
+                            _ => None,
+                        })
+                        .collect();
+                    let write_res = if matches!(self.machine_state[mid], MachineState::Crashing | MachineState::Crashed) {
+                        Ok(())
+                    } else {
+                        let epoch = self.machine_epoch[mid];
+                        ops.cgroup_set_cpu_max(mid, epoch, self.topo.machines[mid].cpu_max)
+                    };
+                    match write_res {
+                        Ok(()) => {
+                            self.active_faults.retain(|f| match f.kind {
+                                ActiveFaultKind::Cpu { mid: m, .. } if m == mid => {
+                                    if f.expires_at.is_some() {
+                                        stale += 1;
+                                    }
+                                    false
+                                }
+                                _ => true,
+                            });
+                            state_changed = true;
+                            cleared.extend(ids);
+                        }
+                        Err(e) => {
+                            for id in ids {
+                                failed.push((id, e.clone()));
+                            }
+                        }
+                    }
+                }
+                for mid in mem_mids {
+                    let ids: Vec<u64> = self
+                        .active_faults
+                        .iter()
+                        .filter_map(|f| match f.kind {
+                            ActiveFaultKind::Memory { mid: m, .. } if m == mid => Some(f.id),
+                            _ => None,
+                        })
+                        .collect();
+                    let write_res = if matches!(self.machine_state[mid], MachineState::Crashing | MachineState::Crashed) {
+                        Ok(())
+                    } else {
+                        let epoch = self.machine_epoch[mid];
+                        ops.cgroup_set_memory_max(mid, epoch, self.topo.machines[mid].memory_max)
+                    };
+                    match write_res {
+                        Ok(()) => {
+                            self.active_faults.retain(|f| match f.kind {
+                                ActiveFaultKind::Memory { mid: m, .. } if m == mid => {
+                                    if f.expires_at.is_some() {
+                                        stale += 1;
+                                    }
+                                    false
+                                }
+                                _ => true,
+                            });
+                            state_changed = true;
+                            cleared.extend(ids);
+                        }
+                        Err(e) => {
+                            for id in ids {
+                                failed.push((id, e.clone()));
+                            }
+                        }
+                    }
+                }
                 if stale > 0 {
                     self.note_stale_timers(stale);
                 }
 
-                // Step 2: recover lifecycle faults, retaining any that fail.
+                // Step 3: recover lifecycle faults, retaining any that fail.
                 for mid in pause_mids {
                     let ids: Vec<u64> = self
                         .active_faults
@@ -1788,7 +2173,9 @@ impl<C> Sim<C> {
                 }
                 ActiveFaultKind::Partition { .. }
                 | ActiveFaultKind::Pause { .. }
-                | ActiveFaultKind::Crash { .. } => {}
+                | ActiveFaultKind::Crash { .. }
+                | ActiveFaultKind::Cpu { .. }
+                | ActiveFaultKind::Memory { .. } => {}
             }
         }
 
@@ -1874,7 +2261,7 @@ impl<C> Sim<C> {
                 };
                 Some((next_mid, epoch))
             }
-            NodeKind::Switch(_) => None,
+            NodeKind::Switch(_) | NodeKind::Gateway(_) => None,
         }
     }
 
@@ -1958,7 +2345,7 @@ impl<C> Sim<C> {
         let peer_nid = self.ports[pid].dst_node;
         let peer_mid = match self.topo.nodes[peer_nid].kind {
             NodeKind::Machine(m) => Some(m),
-            NodeKind::Switch(_) => None,
+            NodeKind::Switch(_) | NodeKind::Gateway(_) => None,
         };
         if self.is_partitioned_mids(Some(mid), dst_mid)
             || self.is_partitioned_mids(src_mid, dst_mid)
@@ -1977,6 +2364,14 @@ impl<C> Sim<C> {
         }
         let router_ip = match self.topo.nodes[peer_nid].kind {
             NodeKind::Switch(sid) => self.topo.switches[sid].infra_ip,
+            NodeKind::Gateway(gwid) => {
+                if self.topo.is_known_topo_ip(meta.dst) {
+                    self.machine_stats[mid].drop_no_route += 1;
+                    self.ports[pid].stats.drop_no_route += 1;
+                    return;
+                }
+                self.topo.gateways[gwid].ip
+            }
             NodeKind::Machine(pm) => {
                 let Some(peer_nic) = self.topo.ports[pid].dst_nic else {
                     debug_assert!(false, "port {pid} to machine {pm} missing dst_nic");
@@ -2192,7 +2587,10 @@ impl<C> Sim<C> {
                     }
                     return StepOutcome::None;
                 }
-                let hops = self.routes.next_hops(node, meta.dst);
+                let mut hops = self.routes.next_hops(node, meta.dst);
+                if hops.is_empty() && !self.topo.is_known_topo_ip(meta.dst) {
+                    hops = self.routes.default_hops(node);
+                }
                 if hops.is_empty() {
                     self.switch_stats[sid].drop_no_route += 1;
                     if let Some(icmp) = build_icmp_error(
@@ -2233,6 +2631,156 @@ impl<C> Sim<C> {
                 }
                 StepOutcome::None
             }
+            NodeKind::Gateway(gwid) => {
+                if let Some((pid, _)) = port_check {
+                    self.ports[pid].stats.delivered_pkts += 1;
+                    self.ports[pid].stats.delivered_bytes += pkt.len() as u64;
+                }
+                self.gateway_stats[gwid].rx_pkts += 1;
+                let Ok(meta) = parse_ipv4(&pkt) else {
+                    self.gateway_stats[gwid].drop_malformed += 1;
+                    return StepOutcome::None;
+                };
+                pkt.truncate(meta.total_len);
+                if checksum(&pkt[..meta.ihl]) != 0 {
+                    self.gateway_stats[gwid].drop_bad_checksum += 1;
+                    return StepOutcome::None;
+                }
+                let gw_ip = self.topo.gateways[gwid].ip;
+                let orig_src = self
+                    .topo
+                    .ip_to_machine(meta.src)
+                    .map(|m| (m, self.machine_epoch[m]));
+                if meta.dst != gw_ip {
+                    if self.topo.is_known_topo_ip(meta.dst)
+                        || is_multicast(meta.dst)
+                        || meta.dst == [255, 255, 255, 255]
+                        || self.topo.broadcast_ips.contains(&meta.dst)
+                    {
+                        self.gateway_stats[gwid].drop_no_route += 1;
+                        return StepOutcome::None;
+                    }
+                    if !decrement_ttl(&mut pkt) {
+                        self.gateway_stats[gwid].drop_ttl += 1;
+                        if let Some(icmp) = build_icmp_error(
+                            &pkt,
+                            11,
+                            0,
+                            [0; 4],
+                            gw_ip,
+                            &self.topo.broadcast_ips,
+                            &mut self.icmp_id,
+                        ) {
+                            let _ = self.enqueue_gateway_reply(
+                                gwid,
+                                port_check.map(|(p, _)| p),
+                                orig_src,
+                                icmp,
+                                at,
+                            );
+                        }
+                        return StepOutcome::None;
+                    }
+                }
+                StepOutcome::DeliverGateway {
+                    gwid,
+                    in_port: port_check.map(|(p, _)| p).unwrap_or(0),
+                    orig_src,
+                    pkt,
+                }
+            }
+        }
+    }
+
+    pub fn enqueue_gateway_reply(
+        &mut self,
+        gwid: usize,
+        preferred_in_port: Option<usize>,
+        orig_src: Option<(usize, u64)>,
+        mut pkt: Vec<u8>,
+        at: MonoTime,
+    ) -> Option<(usize, Vec<u8>)> {
+        if let Some((mid, ep)) = orig_src {
+            if matches!(
+                self.machine_state[mid],
+                MachineState::Crashing | MachineState::Crashed
+            ) || self.machine_epoch[mid] != ep
+            {
+                self.gateway_stats[gwid].drop_stale_epoch += 1;
+                self.machine_stats[mid].drop_crashed += 1;
+                return None;
+            }
+        }
+        let Ok(meta) = parse_ipv4(&pkt) else {
+            self.gateway_stats[gwid].drop_malformed += 1;
+            return None;
+        };
+        let gw_nid = self.gateway_nodes[gwid];
+        let gw_ip = self.topo.gateways[gwid].ip;
+
+        let preferred_out = preferred_in_port
+            .and_then(|in_pid| self.reverse_ports.get(in_pid).copied())
+            .filter(|&out_pid| self.ports[out_pid].src_node == gw_nid && !self.ports[out_pid].is_down());
+
+        let out_port = if let Some(pid) = preferred_out {
+            pid
+        } else {
+            let mut reachable_up: Option<usize> = None;
+            let mut any_up: Option<usize> = None;
+            for p in &self.ports {
+                if p.src_node != gw_nid || p.is_down() {
+                    continue;
+                }
+                if any_up.is_none() {
+                    any_up = Some(p.port_id);
+                }
+                let can_reach = match self.topo.nodes[p.dst_node].kind {
+                    NodeKind::Machine(m) => {
+                        let via_nic = self.topo.ports[p.port_id].dst_nic;
+                        let on_nic = via_nic.is_some_and(|ni| self.topo.machines[m].nics[ni].has_ip(meta.dst));
+                        on_nic || (self.topo.machines[m].ip_forward && self.topo.machines[m].has_ip(meta.dst))
+                    }
+                    NodeKind::Switch(_) => !self.routes.next_hops(p.dst_node, meta.dst).is_empty(),
+                    NodeKind::Gateway(_) => false,
+                };
+                if can_reach {
+                    reachable_up = Some(p.port_id);
+                    break;
+                }
+            }
+            match reachable_up.or(any_up) {
+                Some(pid) => pid,
+                None => {
+                    self.gateway_stats[gwid].drop_no_route += 1;
+                    return None;
+                }
+            }
+        };
+
+        if self.inflight_bytes + pkt.len() as u64 > self.max_inflight_bytes
+            || self.inflight_pkts >= self.topo.limits.max_inflight_pkts
+        {
+            self.ports[out_port].stats.drop_overload += 1;
+            return None;
+        }
+
+        let peer_nid = self.ports[out_port].dst_node;
+        let dst_check = orig_src.or_else(|| self.dst_check_for(meta.dst));
+        let hop_check = self.hop_check_for(peer_nid);
+        match self.ports[out_port].enqueue(
+            &mut pkt,
+            at,
+            &self.topo.broadcast_ips,
+            gw_ip,
+            &mut self.icmp_id,
+        ) {
+            EnqueueOutcome::Deliver { arrive, epoch, dup } => {
+                self.gateway_stats[gwid].tx_pkts += 1;
+                self.push_arrive_with_dup(peer_nid, out_port, arrive, epoch, pkt, dup, dst_check, hop_check);
+                None
+            }
+            EnqueueOutcome::IcmpError(icmp) => Some((out_port, icmp)),
+            EnqueueOutcome::Drop(_) => None,
         }
     }
 
@@ -2293,6 +2841,15 @@ enum ResolvedFault {
     Crash {
         mid: usize,
     },
+    Cpu {
+        mid: usize,
+        quota_us: u64,
+        period_us: u64,
+    },
+    Memory {
+        mid: usize,
+        limit_bytes: u64,
+    },
 }
 
 #[cfg(test)]
@@ -2341,7 +2898,7 @@ mod tests {
         let mut out = Vec::new();
         while let Some(item) = sim.pop_event() {
             match sim.process_item(item) {
-                StepOutcome::None => {}
+                StepOutcome::None | StepOutcome::DeliverGateway { .. } => {}
                 StepOutcome::DeliverTun { mid, nic_idx: _, at, pkt, kind } => {
                     let len = pkt.len();
                     sim.record_tun_write(mid, kind, WriteOutcome::Ok(len));
@@ -3039,32 +3596,48 @@ subnet = "10.0.0.0/16"
 
     struct MockLifecycleOps {
         cgroups: bool,
+        controllers: CgroupControllers,
         frozen: Vec<bool>,
         fail_wait_freeze: Option<bool>, // Some(observed_frozen_after_rollback)
         fail_thaw: bool,
         fail_kill: bool,
         fail_retire: bool,
         fail_setup: bool,
+        fail_cpu_write: bool,
+        fail_memory_write: bool,
         detached: Vec<usize>,
         closed: Vec<usize>,
         created_gens: Vec<(usize, u64)>,
         retired_gens: Vec<(usize, u64)>,
+        cpu_writes: Vec<(usize, u64, Option<(u64, u64)>)>,
+        memory_writes: Vec<(usize, u64, Option<u64>)>,
+        pids_writes: Vec<(usize, u64, Option<u64>)>,
+        created_priv_dirs: Vec<(usize, u64)>,
+        retired_priv_dirs: Vec<(usize, u64)>,
     }
 
     impl MockLifecycleOps {
         fn new(n: usize) -> Self {
             MockLifecycleOps {
                 cgroups: true,
+                controllers: CgroupControllers { cpu: true, memory: true, pids: true },
                 frozen: vec![false; n],
                 fail_wait_freeze: None,
                 fail_thaw: false,
                 fail_kill: false,
                 fail_retire: false,
                 fail_setup: false,
+                fail_cpu_write: false,
+                fail_memory_write: false,
                 detached: Vec::new(),
                 closed: Vec::new(),
                 created_gens: Vec::new(),
                 retired_gens: Vec::new(),
+                cpu_writes: Vec::new(),
+                memory_writes: Vec::new(),
+                pids_writes: Vec::new(),
+                created_priv_dirs: Vec::new(),
+                retired_priv_dirs: Vec::new(),
             }
         }
     }
@@ -3072,6 +3645,9 @@ subnet = "10.0.0.0/16"
     impl LifecycleOps for MockLifecycleOps {
         fn has_cgroups(&self) -> bool {
             self.cgroups
+        }
+        fn cgroup_controllers(&self) -> CgroupControllers {
+            self.controllers
         }
         fn cgroup_write_freeze(&mut self, mid: usize, _epoch: u64, freeze: bool) -> Result<(), String> {
             if self.fail_wait_freeze.is_none() || freeze {
@@ -3111,6 +3687,32 @@ subnet = "10.0.0.0/16"
             self.created_gens.push((mid, epoch));
             Ok(())
         }
+        fn cgroup_set_cpu_max(&mut self, mid: usize, epoch: u64, limit: Option<(u64, u64)>) -> Result<(), String> {
+            if self.fail_cpu_write {
+                return Err("cpu.max write failed".into());
+            }
+            self.cpu_writes.push((mid, epoch, limit));
+            Ok(())
+        }
+        fn cgroup_set_memory_max(&mut self, mid: usize, epoch: u64, limit: Option<u64>) -> Result<(), String> {
+            if self.fail_memory_write {
+                return Err("memory.max write failed".into());
+            }
+            self.memory_writes.push((mid, epoch, limit));
+            Ok(())
+        }
+        fn cgroup_set_pids_max(&mut self, mid: usize, epoch: u64, limit: Option<u64>) -> Result<(), String> {
+            self.pids_writes.push((mid, epoch, limit));
+            Ok(())
+        }
+        fn create_private_dirs(&mut self, mid: usize, epoch: u64) -> Result<(), String> {
+            self.created_priv_dirs.push((mid, epoch));
+            Ok(())
+        }
+        fn retire_private_dirs(&mut self, mid: usize, epoch: u64) -> Result<(), String> {
+            self.retired_priv_dirs.push((mid, epoch));
+            Ok(())
+        }
         fn detach_tun(&mut self, mid: usize) -> Result<(), String> {
             self.detached.push(mid);
             Ok(())
@@ -3130,7 +3732,7 @@ subnet = "10.0.0.0/16"
         let mut out = Vec::new();
         while let Some(item) = sim.pop_event() {
             match sim.process_item_with_ops(item, ops) {
-                StepOutcome::None => {}
+                StepOutcome::None | StepOutcome::DeliverGateway { .. } => {}
                 StepOutcome::DeliverTun { mid, nic_idx: _, at, pkt, kind } => {
                     let len = pkt.len();
                     sim.record_tun_write(mid, kind, WriteOutcome::Ok(len));
@@ -4241,7 +4843,7 @@ between = ["s1", "b"]
         let mut out = Vec::new();
         while let Some(item) = sim.pop_event() {
             match sim.process_item_with_ops(item, ops) {
-                StepOutcome::None => {}
+                StepOutcome::None | StepOutcome::DeliverGateway { .. } => {}
                 StepOutcome::DeliverTun { mid, nic_idx, at, pkt, kind } => {
                     let len = pkt.len();
                     sim.record_tun_write(mid, kind, WriteOutcome::Ok(len));
@@ -4601,5 +5203,216 @@ cost = 1
         let clr_down2 = sim2.fault_clear(Some(down2.id), MonoTime(3_000_000)).unwrap();
         assert!(clr_down2.changed);
         assert!(!sim2.ports[sim2.topo.links[l_eth1].port_ab].is_down());
+    }
+
+    #[test]
+    fn cpu_memory_faults_composition_crash_reapply_and_clear_all() {
+        let topo = Topology::parse_str(
+            "compute_faults.toml",
+            r#"
+private_dirs = true
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.0.1/24"
+cpu = "50%"
+memory = "64MiB"
+pids = 8
+[[node]]
+name = "b"
+kind = "machine"
+ip = "10.0.0.2/24"
+[[link]]
+between = ["a", "b"]
+"#,
+        )
+        .unwrap();
+        let mut sim: Sim<()> = Sim::new(topo, 64 * 1024 * 1024);
+        let mut ops = MockLifecycleOps::new(2);
+
+        // 1. CPU & Memory faults compose by min with base limit and write BEFORE storing fault
+        let r_cpu = sim
+            .fault_apply_with_ops(
+                FaultSpec::Cpu { machine: "a".into(), quota_us: 20_000, period_us: 100_000 },
+                Some(5_000_000),
+                MonoTime(0),
+                &mut ops,
+            )
+            .unwrap();
+        assert_eq!(sim.effective_cpu_max(0), Some((20_000, 100_000)));
+        assert_eq!(ops.cpu_writes.last().copied(), Some((0, 0, Some((20_000, 100_000)))));
+
+        // Larger CPU fault doesn't relax base 50% (50_000)
+        let _r_cpu2 = sim
+            .fault_apply_with_ops(
+                FaultSpec::Cpu { machine: "a".into(), quota_us: 80_000, period_us: 100_000 },
+                None,
+                MonoTime(1),
+                &mut ops,
+            )
+            .unwrap();
+        assert_eq!(sim.effective_cpu_max(0), Some((20_000, 100_000)));
+
+        let r_mem = sim
+            .fault_apply_with_ops(
+                FaultSpec::Memory { machine: "a".into(), limit_bytes: 32 * 1024 * 1024 },
+                None,
+                MonoTime(2),
+                &mut ops,
+            )
+            .unwrap();
+        assert_eq!(sim.effective_memory_max(0), Some(32 * 1024 * 1024));
+
+        // 2. Expiry restores 50% (50_000)
+        sim.process_item_with_ops(
+            HeapItem {
+                at: MonoTime(5_000_000),
+                seq: 99,
+                ev: SimEvent::FaultExpire { fault_id: r_cpu.id },
+            },
+            &mut ops,
+        );
+        assert_eq!(sim.effective_cpu_max(0), Some((50_000, 100_000)));
+        assert_eq!(ops.cpu_writes.last().copied(), Some((0, 0, Some((50_000, 100_000)))));
+
+        // 3. Crash retires private dirs & rejects new cpu/memory faults while crashed
+        let crash_r = sim
+            .fault_apply_with_ops(FaultSpec::Crash { machine: "a".into() }, None, MonoTime(6_000_000), &mut ops)
+            .unwrap();
+        assert_eq!(ops.retired_priv_dirs, vec![(0, 0)]);
+        assert!(
+            sim.fault_apply_with_ops(
+                FaultSpec::Cpu { machine: "a".into(), quota_us: 10_000, period_us: 100_000 },
+                None,
+                MonoTime(6_000_001),
+                &mut ops,
+            )
+            .is_err()
+        );
+
+        // Clear memory fault while crashed -> succeeds cleanly without cgroup write
+        let writes_before = ops.memory_writes.len();
+        sim.fault_clear_with_ops(Some(r_mem.id), MonoTime(6_000_002), &mut ops).unwrap();
+        assert_eq!(ops.memory_writes.len(), writes_before);
+
+        // Re-apply another memory fault after restart; first clear crash (prepare_machine_gen)
+        sim.fault_clear_with_ops(Some(crash_r.id), MonoTime(7_000_000), &mut ops).unwrap();
+        assert_eq!(ops.created_priv_dirs, vec![(0, 1)]);
+        assert_eq!(ops.cpu_writes.last().copied(), Some((0, 1, Some((50_000, 100_000)))));
+        assert_eq!(ops.memory_writes.last().copied(), Some((0, 1, Some(64 * 1024 * 1024))));
+        assert_eq!(ops.pids_writes.last().copied(), Some((0, 1, Some(8))));
+
+        // 4. Clear-all partial failure reports failed group while clearing other faults
+        let r_cpu3 = sim
+            .fault_apply_with_ops(
+                FaultSpec::Cpu { machine: "a".into(), quota_us: 10_000, period_us: 100_000 },
+                None,
+                MonoTime(8_000_000),
+                &mut ops,
+            )
+            .unwrap();
+        ops.fail_cpu_write = true;
+        let clr_all = sim.fault_clear_with_ops(None, MonoTime(9_000_000), &mut ops).unwrap();
+        assert_eq!(clr_all.failed.len(), 2);
+        assert!(clr_all.failed.iter().any(|(fid, _)| *fid == r_cpu3.id));
+        assert_eq!(sim.active_faults.len(), 2);
+    }
+
+    #[test]
+    fn gateway_known_ip_guard_stale_epoch_and_failover() {
+        let topo = Topology::parse_str(
+            "gw_sim.toml",
+            r#"
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.0.1/24"
+[[node]]
+name = "b"
+kind = "machine"
+ip = "10.0.0.2/24"
+[[node]]
+name = "sw1"
+kind = "switch"
+[[node]]
+name = "sw2"
+kind = "switch"
+[[node]]
+name = "gw"
+kind = "gateway"
+ip = "10.0.0.254/24"
+allow_host = true
+allow_internet = true
+
+[[link]]
+between = ["a", "sw1"]
+[[link]]
+between = ["b", "sw2"]
+[[link]]
+between = ["sw1", "gw"]
+[[link]]
+between = ["sw2", "gw"]
+"#,
+        )
+        .unwrap();
+        let mut sim: Sim<()> = Sim::new(topo, 64 * 1024 * 1024);
+        let a_ip = sim.topo.machines[0].primary_ip();
+        let b_ip = sim.topo.machines[1].primary_ip();
+
+        // 1. Internal machine `b` is unreachable (partitioned sw1/sw2): must NOT leak out `gw`!
+        let p_int = make_udp(a_ip, b_ip, 64, b"internal");
+        sim.enqueue_ingress(0, 0, p_int, MonoTime(10));
+        while let Some(item) = sim.pop_event() {
+            match sim.process_item_with_ops(item, &mut NoopLifecycleOps) {
+                StepOutcome::DeliverGateway { .. } => {
+                    panic!("unreachable topology IP must never leak out gateway!");
+                }
+                _ => {}
+            }
+        }
+
+        // 2. External IP routes to DeliverGateway with orig_src=(0, epoch 0)
+        let p_ext = make_udp(a_ip, [8, 8, 8, 8], 64, b"ext");
+        sim.enqueue_ingress(0, 0, p_ext, MonoTime(20));
+        let mut got_gw = None;
+        while let Some(item) = sim.pop_event() {
+            if let StepOutcome::DeliverGateway { gwid, in_port, orig_src, .. } =
+                sim.process_item_with_ops(item, &mut NoopLifecycleOps)
+            {
+                got_gw = Some((gwid, in_port, orig_src));
+            }
+        }
+        let (gwid, in_port, orig_src) = got_gw.expect("expected DeliverGateway");
+        assert_eq!(gwid, 0);
+        assert_eq!(orig_src, Some((0, 0)));
+
+        // 3. Reply while preferred port is up -> delivers to machine a
+        let reply = make_udp([8, 8, 8, 8], a_ip, 64, b"reply");
+        assert!(sim.enqueue_gateway_reply(0, Some(in_port), orig_src, reply.clone(), MonoTime(100)).is_none());
+        let mut delivered = Vec::new();
+        while let Some(item) = sim.pop_event() {
+            if let StepOutcome::DeliverTun { mid, pkt, .. } = sim.process_item_with_ops(item, &mut NoopLifecycleOps) {
+                delivered.push((mid, pkt));
+            }
+        }
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].0, 0);
+
+        // 4. Stale epoch (crash/restart bumps machine_epoch[0] to 1) -> reply with orig_src=(0, 0) dropped!
+        let mut ops = MockLifecycleOps::new(2);
+        let crash_r = sim
+            .fault_apply_with_ops(FaultSpec::Crash { machine: "a".into() }, None, MonoTime(200), &mut ops)
+            .unwrap();
+        sim.fault_clear_with_ops(Some(crash_r.id), MonoTime(300), &mut ops).unwrap();
+        assert_eq!(sim.machine_epoch[0], 1);
+        let _ = sim.enqueue_gateway_reply(0, Some(in_port), orig_src, reply, MonoTime(400));
+        let mut stale_delivered = 0;
+        while let Some(item) = sim.pop_event() {
+            if let StepOutcome::DeliverTun { .. } = sim.process_item_with_ops(item, &mut NoopLifecycleOps) {
+                stale_delivered += 1;
+            }
+        }
+        assert_eq!(stale_delivered, 0);
+        assert_eq!(sim.machine_stats[0].drop_crashed, 1);
     }
 }

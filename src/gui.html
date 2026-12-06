@@ -793,18 +793,20 @@
       const c = coords[n.id];
       const g = svg("g", { transform: "translate(" + (c.x - nodeW / 2) + " " + (c.y - nodeH / 2) + ")" });
       const isSw = n.kind === "switch";
+      const isGw = n.kind === "gateway";
+      const isHost = !isSw && !isGw;
       const rect = svg("rect", {
         width: nodeW,
         height: nodeH,
-        rx: isSw ? 10 : 6,
-        fill: isSw ? "#1d1d22" : "#2d2d33",
-        stroke: isSw ? "rgb(56 189 248 / 0.38)" : "rgb(255 255 255 / 0.18)",
+        rx: (isSw || isGw) ? 10 : 6,
+        fill: (isSw || isGw) ? "#1d1d22" : "#2d2d33",
+        stroke: isGw ? "rgb(34 197 94 / 0.48)" : isSw ? "rgb(56 189 248 / 0.38)" : "rgb(255 255 255 / 0.18)",
         "stroke-width": "1.2",
       });
       g.appendChild(rect);
 
       let stateDot = null;
-      if (!isSw) {
+      if (isHost) {
         stateDot = svg("circle", {
           cx: 12,
           cy: 15,
@@ -812,6 +814,16 @@
           fill: "#22c55e",
         });
         g.appendChild(stateDot);
+      } else if (isGw) {
+        const gwBadge = svg("circle", {
+          cx: 12,
+          cy: 15,
+          r: 4.5,
+          fill: "none",
+          stroke: "#22c55e",
+          "stroke-width": "1.6",
+        });
+        g.appendChild(gwBadge);
       } else {
         const swBadge = svg("rect", {
           x: 8,
@@ -827,14 +839,14 @@
       }
 
       const titleTip = svg("title");
-      const nicTip = (!isSw && n.nics && n.nics.length > 0)
+      const nicTip = (isHost && n.nics && n.nics.length > 0)
         ? "\n" + n.nics.map((nic) => nic.name + ": " + nic.ips.join(", ") + " (mtu " + nic.mtu + ")").join("\n")
         : "";
-      titleTip.textContent = n.name + (!isSw && n.ip_forward ? " [FWD]" : "") + nicTip;
+      titleTip.textContent = n.name + (isGw ? " [GW]" : (isHost && n.ip_forward ? " [FWD]" : "")) + nicTip;
       g.appendChild(titleTip);
 
       const baseChars = maxTierWidth > 16 ? 12 : 16;
-      const maxChars = (!isSw && n.ip_forward) ? Math.max(7, baseChars - 4) : baseChars;
+      const maxChars = ((isHost && n.ip_forward) || isGw) ? Math.max(7, baseChars - 4) : baseChars;
       const shortName =
         n.name.length > maxChars
           ? n.name.slice(0, 4) + "…" + n.name.slice(-(maxChars - 5))
@@ -850,36 +862,41 @@
       label.textContent = shortName;
       g.appendChild(label);
 
-      if (!isSw && n.ip_forward) {
+      if ((isHost && n.ip_forward) || isGw) {
+        const tagColor = isGw ? "#22c55e" : "#38bdf8";
+        const tagFill = isGw ? "rgb(34 197 94 / 0.16)" : "rgb(56 189 248 / 0.16)";
+        const tagStroke = isGw ? "rgb(34 197 94 / 0.5)" : "rgb(56 189 248 / 0.5)";
         const fwdRect = svg("rect", {
           x: nodeW - 31,
           y: 6,
           width: 25,
           height: 13,
           rx: 3,
-          fill: "rgb(56 189 248 / 0.16)",
-          stroke: "rgb(56 189 248 / 0.5)",
+          fill: tagFill,
+          stroke: tagStroke,
           "stroke-width": "0.8",
         });
         const fwdText = svg("text", {
           x: nodeW - 18.5,
           y: 15.5,
-          fill: "#38bdf8",
+          fill: tagColor,
           "font-size": "8.5",
           "font-weight": "700",
           "text-anchor": "middle",
           "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
         });
-        fwdText.textContent = "FWD";
+        fwdText.textContent = isGw ? "GW" : "FWD";
         g.appendChild(fwdRect);
         g.appendChild(fwdText);
       }
 
       const subText = isSw
         ? (n.infra_ip || "switch")
-        : (n.nics && n.nics.length > 1
-            ? n.nics.length + " NICs · " + (n.ips[0] ? n.ips[0].split("/")[0] : "")
-            : (n.ips[0] ? n.ips[0].split("/")[0] : "host"));
+        : isGw
+          ? (n.infra_ip || "gateway")
+          : (n.nics && n.nics.length > 1
+              ? n.nics.length + " NICs · " + (n.ips[0] ? n.ips[0].split("/")[0] : "")
+              : (n.ips[0] ? n.ips[0].split("/")[0] : "host"));
       const sub = svg("text", {
         x: 23,
         y: 33,
@@ -1007,9 +1024,33 @@
 
     inspectorEl.appendChild(faultsCard);
     inspectorEl.appendChild(machCard);
+
+    let gwList = null;
+    const gws = topo ? topo.nodes.filter((n) => n.kind === "gateway") : [];
+    if (gws.length > 0) {
+      const gwCard = el("div", "card");
+      const gh = el("div", "card-head");
+      gh.appendChild(el("span", "card-title", "Gateways"));
+      gh.appendChild(el("span", "badge", gws.length));
+      gwCard.appendChild(gh);
+      gwList = el("div", "list");
+      for (const gw of gws) {
+        const item = el("div", "row-item");
+        const left = el("div", "row-main");
+        left.appendChild(el("span", "row-name", gw.name));
+        left.appendChild(el("span", "row-sub", (gw.infra_ip || "") + " · host.netsim"));
+        item.appendChild(left);
+        const gb = el("span", "badge up", "GW");
+        item.appendChild(gb);
+        gwList.appendChild(item);
+      }
+      gwCard.appendChild(gwList);
+      inspectorEl.appendChild(gwCard);
+    }
+
     inspectorEl.appendChild(topCard);
 
-    overviewRefs = { faultCountBadge, faultsList, machList, topList };
+    overviewRefs = { faultCountBadge, faultsList, machList, gwList, topList };
   }
 
   function buildDirCard(titleText) {

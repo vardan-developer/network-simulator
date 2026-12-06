@@ -1,4 +1,4 @@
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::topo::{Limits, MachineSpec, Topology, compute_needed_fds, fmt_ip};
 use crate::io_err;
+use crate::sim::CgroupControllers;
+use crate::topo::{Limits, MachineSpec, SubuidMode, Topology, compute_needed_fds, fmt_ip};
 
 pub(crate) struct Config {
     pub topo: Topology,
@@ -37,6 +38,10 @@ struct SimCleanup {
     machine_cg: Vec<PathBuf>,
     cg_sim: Option<PathBuf>,
     cg_base: Option<PathBuf>,
+    cg_scope: Option<PathBuf>,
+    engine_cg: Option<PathBuf>,
+    enabled_on_scope: Vec<&'static str>,
+    owned_scope: bool,
     user_ns: Option<File>,
     run_dir: Option<PathBuf>,
     base_dir: Option<PathBuf>,
@@ -53,6 +58,10 @@ impl SimCleanup {
             machine_cg: Vec::new(),
             cg_sim: None,
             cg_base: None,
+            cg_scope: None,
+            engine_cg: None,
+            enabled_on_scope: Vec::new(),
+            owned_scope: false,
             user_ns: None,
             run_dir: None,
             base_dir: None,
@@ -102,6 +111,35 @@ impl Drop for SimCleanup {
         if let Some(d) = self.cg_base.take() {
             let _ = rmdir(&d);
         }
+        if let Some(engine_cg) = self.engine_cg.take() {
+            if let Some(ref scope) = self.cg_scope {
+                if self.owned_scope {
+                    if !self.enabled_on_scope.is_empty() {
+                        let off = self
+                            .enabled_on_scope
+                            .iter()
+                            .map(|c| format!("-{c}"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let _ = write_file(&scope.join("cgroup.subtree_control"), &format!("{off}\n"));
+                    }
+                    let _ = cgroup_move_pid(scope, std::process::id() as i32);
+                    if let Err(e) = rmdir(&engine_cg) {
+                        if e.kind() != ErrorKind::NotFound {
+                            eprintln!("netsim: warning: cannot remove {}: {e}", engine_cg.display());
+                        }
+                    }
+                } else {
+                    let empty_sub = std::fs::read_to_string(scope.join("cgroup.subtree_control"))
+                        .map(|s| s.trim().is_empty())
+                        .unwrap_or(false);
+                    if empty_sub {
+                        let _ = cgroup_move_pid(scope, std::process::id() as i32);
+                        let _ = rmdir(&engine_cg);
+                    }
+                }
+            }
+        }
         self.user_ns = None;
         // Run dir, still holding the lock so no other `up` can start here.
         if self.owns_lock {
@@ -109,7 +147,12 @@ impl Drop for SimCleanup {
                 let _ = std::fs::remove_file(sock);
             }
             if let Some(rd) = self.run_dir.take() {
-                let _ = std::fs::remove_dir_all(rd.join("machines"));
+                let machines_dir = rd.join("machines");
+                if let Err(e) = remove_tree_nofollow(&machines_dir) {
+                    if e.kind() != ErrorKind::NotFound {
+                        eprintln!("netsim: warning: cannot remove {}: {e}", machines_dir.display());
+                    }
+                }
                 let _ = std::fs::remove_file(rd.join("hosts"));
                 let _ = std::fs::remove_file(rd.join("resolv.conf"));
                 let _ = std::fs::remove_file(rd.join("lock"));
@@ -203,13 +246,77 @@ pub(crate) struct OwnedSimCgroup {
     pub cg_sim: PathBuf,
     pub staging_cg: PathBuf,
     pub machine_cg: Vec<PathBuf>,
+    pub engine_cg: Option<PathBuf>,
+    pub enabled_on_scope: Vec<&'static str>,
+    pub controllers: CgroupControllers,
+}
+
+fn has_word(txt: &str, want: &str) -> bool {
+    txt.split_whitespace().any(|w| w == want)
+}
+
+fn write_cgroup_limit_checked(path: &Path, val: &str) -> crate::Res<()> {
+    write_file(path, val).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub(crate) fn cgroup_write_cpu_max(dir: &Path, limit: Option<(u64, u64)>) -> crate::Res<()> {
+    let txt = match limit {
+        Some((q, p)) => format!("{q} {p}\n"),
+        None => "max 100000\n".to_string(),
+    };
+    write_cgroup_limit_checked(&dir.join("cpu.max"), &txt)
+}
+
+pub(crate) fn cgroup_write_memory_max(dir: &Path, limit: Option<u64>) -> crate::Res<()> {
+    let txt = match limit {
+        Some(bytes) => format!("{bytes}\n"),
+        None => "max\n".to_string(),
+    };
+    write_cgroup_limit_checked(&dir.join("memory.max"), &txt)
+}
+
+pub(crate) fn cgroup_write_pids_max(dir: &Path, limit: Option<u64>) -> crate::Res<()> {
+    let txt = match limit {
+        Some(cap) => format!("{cap}\n"),
+        None => "max\n".to_string(),
+    };
+    write_cgroup_limit_checked(&dir.join("pids.max"), &txt)
+}
+
+pub(crate) fn cgroup_read_pids_current(dir: &Path) -> crate::Res<u64> {
+    let p = dir.join("pids.current");
+    let s = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    s.trim()
+        .parse::<u64>()
+        .map_err(|e| format!("{}: invalid pids.current '{}': {e}", p.display(), s.trim()))
+}
+
+pub(crate) fn cgroup_read_cpu_usage_usec(dir: &Path) -> Option<u64> {
+    let s = std::fs::read_to_string(dir.join("cpu.stat")).ok()?;
+    s.lines().find_map(|l| {
+        let mut it = l.split_whitespace();
+        match (it.next(), it.next()) {
+            (Some("usage_usec"), Some(v)) => v.parse::<u64>().ok(),
+            _ => None,
+        }
+    })
+}
+
+pub(crate) fn cgroup_read_memory_current(dir: &Path) -> Option<u64> {
+    let s = std::fs::read_to_string(dir.join("memory.current")).ok()?;
+    s.trim().parse::<u64>().ok()
 }
 
 pub(crate) fn create_sim_cgroup_tree(
     scope: &Path,
     sim_dir_name: &str,
+    engine_dir_name: &str,
+    owned_scope: bool,
     machines: &[MachineSpec],
 ) -> std::io::Result<OwnedSimCgroup> {
+    let scope_avail = std::fs::read_to_string(scope.join("cgroup.controllers")).unwrap_or_default();
+    let scope_sub_init = std::fs::read_to_string(scope.join("cgroup.subtree_control")).unwrap_or_default();
+
     let cg_base = scope.join("netsim");
     let mut created_cg_base = false;
     match DirBuilder::new().mode(0o755).create(&cg_base) {
@@ -224,6 +331,44 @@ pub(crate) fn create_sim_cgroup_tree(
     let mut created_staging = false;
     let mut made_machines = Vec::with_capacity(machines.len());
     let mut made_gens = Vec::with_capacity(machines.len());
+    let mut engine_cg: Option<PathBuf> = None;
+    let mut enabled_on_scope: Vec<&'static str> = Vec::new();
+
+    let cleanup_all = |made_gens: &mut Vec<PathBuf>,
+                       made_machines: &mut Vec<PathBuf>,
+                       created_staging: bool,
+                       created_sim_dir: bool,
+                       created_cg_base: bool,
+                       engine_cg: &mut Option<PathBuf>,
+                       enabled_on_scope: &[&'static str]| {
+        for d in made_gens.drain(..).rev() {
+            let _ = rmdir(&d);
+        }
+        for d in made_machines.drain(..).rev() {
+            let _ = rmdir(&d);
+        }
+        if created_staging {
+            let _ = rmdir(&staging);
+        }
+        if created_sim_dir {
+            let _ = rmdir(&sim_dir);
+        }
+        if created_cg_base {
+            let _ = rmdir(&cg_base);
+        }
+        if let Some(ed) = engine_cg.take() {
+            if owned_scope && !enabled_on_scope.is_empty() {
+                let off = enabled_on_scope
+                    .iter()
+                    .map(|c| format!("-{c}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let _ = write_file(&scope.join("cgroup.subtree_control"), &format!("{off}\n"));
+            }
+            let _ = cgroup_move_pid(scope, std::process::id() as i32);
+            let _ = rmdir(&ed);
+        }
+    };
 
     let res = (|| -> std::io::Result<()> {
         DirBuilder::new().mode(0o755).create(&sim_dir)?;
@@ -242,21 +387,118 @@ pub(crate) fn create_sim_cgroup_tree(
     })();
 
     if let Err(e) = res {
-        for d in made_gens.drain(..).rev() {
-            let _ = rmdir(&d);
+        cleanup_all(
+            &mut made_gens,
+            &mut made_machines,
+            created_staging,
+            created_sim_dir,
+            created_cg_base,
+            &mut engine_cg,
+            &enabled_on_scope,
+        );
+        return Err(e);
+    }
+
+    // Unlock missing controllers on scope when possible.
+    let missing: Vec<&'static str> = ["cpu", "memory", "pids"]
+        .into_iter()
+        .filter(|c| has_word(&scope_avail, c) && !has_word(&scope_sub_init, c))
+        .collect();
+
+    if !missing.is_empty() {
+        let ed = scope.join(engine_dir_name);
+        if DirBuilder::new().mode(0o755).create(&ed).is_ok() {
+            if cgroup_move_pid(&ed, std::process::id() as i32).is_ok() {
+                engine_cg = Some(ed.clone());
+                for &ctrl in &missing {
+                    if write_file(&scope.join("cgroup.subtree_control"), &format!("+{ctrl}\n")).is_ok() {
+                        enabled_on_scope.push(ctrl);
+                    }
+                }
+                if enabled_on_scope.is_empty() {
+                    let _ = cgroup_move_pid(scope, std::process::id() as i32);
+                    let _ = rmdir(&ed);
+                    engine_cg = None;
+                }
+            } else {
+                let _ = rmdir(&ed);
+            }
         }
-        for d in made_machines.drain(..).rev() {
-            let _ = rmdir(&d);
+    }
+
+    let scope_sub_now = std::fs::read_to_string(scope.join("cgroup.subtree_control")).unwrap_or_default();
+    let active_on_scope: Vec<&'static str> = ["cpu", "memory", "pids"]
+        .into_iter()
+        .filter(|c| has_word(&scope_sub_now, c))
+        .collect();
+
+    // Propagate active controllers down cg_base -> sim_dir -> each <machine>.
+    for &ctrl in &active_on_scope {
+        let _ = write_file(&cg_base.join("cgroup.subtree_control"), &format!("+{ctrl}\n"));
+        let _ = write_file(&sim_dir.join("cgroup.subtree_control"), &format!("+{ctrl}\n"));
+        for mdir in &made_machines {
+            let _ = write_file(&mdir.join("cgroup.subtree_control"), &format!("+{ctrl}\n"));
         }
-        if created_staging {
-            let _ = rmdir(&staging);
+    }
+
+    let sim_sub_now = std::fs::read_to_string(sim_dir.join("cgroup.subtree_control")).unwrap_or_default();
+    let check_ctrl = |ctrl: &str, file: &str| -> bool {
+        has_word(&sim_sub_now, ctrl) && made_gens.iter().all(|g| g.join(file).exists())
+    };
+    let controllers = CgroupControllers {
+        cpu: check_ctrl("cpu", "cpu.max"),
+        memory: check_ctrl("memory", "memory.max"),
+        pids: check_ctrl("pids", "pids.max"),
+    };
+
+    // Enforce TOML-required controllers and apply initial limits into gen-0.
+    let limit_res = (|| -> std::io::Result<()> {
+        for (idx, m) in machines.iter().enumerate() {
+            let g0 = &made_gens[idx];
+            if m.cpu_max.is_some() && !controllers.cpu {
+                return Err(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!("machine '{}' requires cpu cgroup controller, which is unavailable in {}", m.name, scope.display()),
+                ));
+            }
+            if m.memory_max.is_some() && !controllers.memory {
+                return Err(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!("machine '{}' requires memory cgroup controller, which is unavailable in {}", m.name, scope.display()),
+                ));
+            }
+            if m.pids_max.is_some() && !controllers.pids {
+                return Err(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!("machine '{}' requires pids cgroup controller, which is unavailable in {}", m.name, scope.display()),
+                ));
+            }
+            if m.cpu_max.is_some() {
+                cgroup_write_cpu_max(g0, m.cpu_max)
+                    .map_err(|e| std::io::Error::new(ErrorKind::Other, e))?;
+            }
+            if m.memory_max.is_some() {
+                cgroup_write_memory_max(g0, m.memory_max)
+                    .map_err(|e| std::io::Error::new(ErrorKind::Other, e))?;
+            }
+            if m.pids_max.is_some() {
+                cgroup_write_pids_max(g0, m.pids_max)
+                    .map_err(|e| std::io::Error::new(ErrorKind::Other, e))?;
+            }
         }
-        if created_sim_dir {
-            let _ = rmdir(&sim_dir);
-        }
-        if created_cg_base {
-            let _ = rmdir(&cg_base);
-        }
+        Ok(())
+    })();
+
+    if let Err(e) = limit_res {
+        cleanup_all(
+            &mut made_gens,
+            &mut made_machines,
+            created_staging,
+            created_sim_dir,
+            created_cg_base,
+            &mut engine_cg,
+            &enabled_on_scope,
+        );
         return Err(e);
     }
 
@@ -265,6 +507,9 @@ pub(crate) fn create_sim_cgroup_tree(
         cg_sim: sim_dir,
         staging_cg: staging,
         machine_cg: made_machines,
+        engine_cg,
+        enabled_on_scope,
+        controllers,
     })
 }
 
@@ -361,6 +606,609 @@ fn rmdir(p: &Path) -> std::io::Result<()> {
     }
 }
 
+fn lstat_path(c: &CStr) -> std::io::Result<libc::stat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::lstat(c.as_ptr(), &mut st) } == 0 {
+        Ok(st)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn remove_dir_fd_contents(dir_fd: i32) -> std::io::Result<()> {
+    let _ = unsafe { libc::fchmod(dir_fd, 0o700) };
+    let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        let e = std::io::Error::last_os_error();
+        unsafe { libc::close(dup_fd) };
+        return Err(e);
+    }
+
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            unsafe { libc::closedir(self.0) };
+        }
+    }
+    let _guard = DirGuard(dirp);
+
+    loop {
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            let err = unsafe { *libc::__errno_location() };
+            if err != 0 {
+                return Err(std::io::Error::from_raw_os_error(err));
+            }
+            break;
+        }
+        let name_c = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let name_b = name_c.to_bytes();
+        if name_b == b"." || name_b == b".." {
+            continue;
+        }
+        let d_type = unsafe { (*ent).d_type };
+        let is_dir = if d_type == libc::DT_DIR {
+            true
+        } else if d_type == libc::DT_UNKNOWN {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstatat(dir_fd, name_c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == ErrorKind::NotFound {
+                    continue;
+                }
+                return Err(e);
+            }
+            (st.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFDIR as u32
+        } else {
+            false
+        };
+
+        if is_dir {
+            let sub_fd = unsafe {
+                libc::openat(
+                    dir_fd,
+                    name_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if sub_fd < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == ErrorKind::NotFound {
+                    continue;
+                }
+                return Err(e);
+            }
+            let res = remove_dir_fd_contents(sub_fd);
+            unsafe { libc::close(sub_fd) };
+            res?;
+            if unsafe { libc::unlinkat(dir_fd, name_c.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != ErrorKind::NotFound {
+                    return Err(e);
+                }
+            }
+        } else if unsafe { libc::unlinkat(dir_fd, name_c.as_ptr(), 0) } != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() != ErrorKind::NotFound {
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Remove a directory tree (or symlink/file) without ever following symlinks,
+/// resetting mode to 0o700 on directories so subordinate-owned 0o555 subdirs delete cleanly.
+pub(crate) fn remove_tree_nofollow(path: &Path) -> std::io::Result<()> {
+    let c = c_path(path)?;
+    let st = match lstat_path(&c) {
+        Ok(s) => s,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(e),
+        Err(e) => return Err(e),
+    };
+    if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFDIR as u32 {
+        if unsafe { libc::unlink(c.as_ptr()) } == 0 {
+            return Ok(());
+        }
+        return Err(std::io::Error::last_os_error());
+    }
+    let dir_fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let res = remove_dir_fd_contents(dir_fd);
+    unsafe { libc::close(dir_fd) };
+    res?;
+    if unsafe { libc::rmdir(c.as_ptr()) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() != ErrorKind::NotFound {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+fn chmod_exact(path: &Path, mode: libc::mode_t) -> std::io::Result<()> {
+    let c = c_path(path)?;
+    if unsafe { libc::chmod(c.as_ptr(), mode) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+pub(crate) fn create_machine_private_dirs(
+    run_dir: &Path,
+    machine: &str,
+    epoch: u64,
+) -> crate::Res<(PathBuf, PathBuf)> {
+    let m_dir = run_dir.join("machines").join(machine);
+    DirBuilder::new()
+        .mode(0o755)
+        .recursive(true)
+        .create(&m_dir)
+        .map_err(|e| format!("{}: {e}", m_dir.display()))?;
+    let ep_dir = m_dir.join(format!("ep-{epoch}"));
+    DirBuilder::new()
+        .mode(0o755)
+        .create(&ep_dir)
+        .map_err(|e| format!("{}: {e}", ep_dir.display()))?;
+    let tmp_dir = ep_dir.join("tmp");
+    let run_sub = ep_dir.join("run");
+    if let Err(e) = DirBuilder::new()
+        .mode(0o755)
+        .create(&tmp_dir)
+        .and_then(|_| chmod_exact(&tmp_dir, 0o1777))
+        .and_then(|_| DirBuilder::new().mode(0o755).create(&run_sub))
+        .and_then(|_| chmod_exact(&run_sub, 0o755))
+    {
+        let _ = remove_tree_nofollow(&ep_dir);
+        return Err(format!("{}: {e}", ep_dir.display()));
+    }
+    Ok((tmp_dir, run_sub))
+}
+
+pub(crate) fn retire_machine_private_dirs(
+    run_dir: &Path,
+    machine: &str,
+    epoch: u64,
+) -> crate::Res<()> {
+    let ep_dir = run_dir.join("machines").join(machine).join(format!("ep-{epoch}"));
+    match remove_tree_nofollow(&ep_dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", ep_dir.display())),
+    }
+}
+
+pub(crate) fn parse_subid_file(
+    contents: &str,
+    user: &str,
+    uid: u32,
+    exclude_id: u32,
+) -> Option<(u32, u32)> {
+    let uid_s = uid.to_string();
+    for raw in contents.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split(':');
+        let Some(name) = parts.next() else { continue };
+        let Some(start_s) = parts.next() else { continue };
+        let Some(count_s) = parts.next() else { continue };
+        if parts.next().is_some() {
+            continue;
+        }
+        if name != user && name != uid_s {
+            continue;
+        }
+        let Ok(start) = start_s.trim().parse::<u32>() else { continue };
+        let Ok(count) = count_s.trim().parse::<u32>() else { continue };
+        if count == 0 {
+            continue;
+        }
+        let end = u64::from(start) + u64::from(count);
+        if end > u64::from(u32::MAX) {
+            continue;
+        }
+        let excl = u64::from(exclude_id);
+        if excl >= u64::from(start) && excl < end {
+            continue;
+        }
+        return Some((start, count.min(65535)));
+    }
+    None
+}
+
+pub(crate) fn lookup_username(uid: u32) -> Option<String> {
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0u8; 4096];
+    let mut res: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            &mut pwd,
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+            &mut res,
+        )
+    };
+    if rc != 0 || res.is_null() || pwd.pw_name.is_null() {
+        return None;
+    }
+    let s = unsafe { CStr::from_ptr(pwd.pw_name) }.to_string_lossy().into_owned();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+pub(crate) fn find_in_path(bin: &str) -> Option<PathBuf> {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join(bin);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    for dir in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+        let cand = Path::new(dir).join(bin);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn pipe2_cloexec() -> crate::Res<(i32, i32)> {
+    let mut fds = [-1i32; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(format!("pipe2: {}", io_err(&std::io::Error::last_os_error())));
+    }
+    Ok((fds[0], fds[1]))
+}
+
+unsafe fn parse_raw_fd(bytes: &[u8]) -> Option<i32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val: i32 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add((b - b'0') as i32)?;
+    }
+    Some(val)
+}
+
+unsafe fn close_inherited_fds_except(keep1: i32, keep2: i32) {
+    let dirp = libc::opendir(b"/proc/self/fd\0".as_ptr().cast());
+    if !dirp.is_null() {
+        let dir_fd = libc::dirfd(dirp);
+        loop {
+            let ent = libc::readdir(dirp);
+            if ent.is_null() {
+                break;
+            }
+            let name = CStr::from_ptr((*ent).d_name.as_ptr()).to_bytes();
+            if let Some(fd) = parse_raw_fd(name) {
+                if fd >= 3 && fd != keep1 && fd != keep2 && fd != dir_fd {
+                    libc::close(fd);
+                }
+            }
+        }
+        libc::closedir(dirp);
+    } else {
+        for fd in 3..4096 {
+            if fd != keep1 && fd != keep2 {
+                libc::close(fd);
+            }
+        }
+    }
+}
+
+unsafe fn exec_map_child(prog: *const libc::c_char, argv: &[*const libc::c_char]) -> bool {
+    let pid = libc::fork();
+    if pid < 0 {
+        return false;
+    }
+    if pid == 0 {
+        let null_fd = libc::open(b"/dev/null\0".as_ptr().cast(), libc::O_RDWR);
+        if null_fd >= 0 {
+            libc::dup2(null_fd, 0);
+            libc::dup2(null_fd, 1);
+            libc::dup2(null_fd, 2);
+            if null_fd > 2 {
+                libc::close(null_fd);
+            }
+        }
+        libc::execv(prog, argv.as_ptr());
+        libc::_exit(127);
+    }
+    let mut status: libc::c_int = 0;
+    loop {
+        let w = libc::waitpid(pid, &mut status, 0);
+        if w < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return false;
+        }
+        return libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
+    }
+}
+
+fn reap_pid(pid: libc::pid_t) {
+    let mut status: libc::c_int = 0;
+    loop {
+        let w = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if w < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break;
+    }
+}
+
+fn unshare_userns_single_map(orig_uid: u32, orig_gid: u32) -> crate::Res<()> {
+    match OpenOptions::new().write(true).open("/proc/self/setgroups") {
+        Ok(mut f) => f.write_all(b"deny").map_err(|e| format!("/proc/self/setgroups: {e}"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("/proc/self/setgroups: {e}")),
+    }
+    write_map("/proc/self/uid_map", &format!("0 {orig_uid} 1\n"))?;
+    write_map("/proc/self/gid_map", &format!("0 {orig_gid} 1\n"))?;
+    Ok(())
+}
+
+fn unshare_userns_diag() -> String {
+    let e = std::io::Error::last_os_error();
+    let errno = e.raw_os_error().unwrap_or(0);
+    let detail = crate::doctor::diagnose_userns_error(
+        errno,
+        read_u64_sysctl("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"),
+        read_u64_sysctl("/proc/sys/kernel/unprivileged_userns_clone"),
+        read_u64_sysctl("/proc/sys/user/max_user_namespaces"),
+    );
+    format!("unshare(CLONE_NEWUSER): {e} ({detail})")
+}
+
+fn setup_userns(mode: SubuidMode, orig_uid: u32, orig_gid: u32, sig_fd: i32) -> crate::Res<()> {
+    let subid_cfg = if mode == SubuidMode::Off {
+        None
+    } else {
+        let user = lookup_username(orig_uid).unwrap_or_default();
+        let subuid_txt = std::fs::read_to_string("/etc/subuid").ok();
+        let subgid_txt = std::fs::read_to_string("/etc/subgid").ok();
+        let su = subuid_txt
+            .as_deref()
+            .and_then(|s| parse_subid_file(s, &user, orig_uid, orig_uid));
+        let sg = subgid_txt
+            .as_deref()
+            .and_then(|s| parse_subid_file(s, &user, orig_gid, orig_gid));
+        let newuidmap = find_in_path("newuidmap");
+        let newgidmap = find_in_path("newgidmap");
+        match (su, sg, newuidmap, newgidmap) {
+            (Some(su), Some(sg), Some(uidmap_bin), Some(gidmap_bin)) => {
+                Some((su, sg, uidmap_bin, gidmap_bin))
+            }
+            _ => {
+                if mode == SubuidMode::Require {
+                    return Err(format!(
+                        "subuid = \"require\" is set, but valid /etc/subuid & /etc/subgid ranges or newuidmap/newgidmap are unavailable for uid {orig_uid} (run `netsim doctor` to inspect)"
+                    ));
+                }
+                None
+            }
+        }
+    };
+
+    let Some(((su, su_len), (sg, sg_len), uidmap_bin, gidmap_bin)) = subid_cfg else {
+        if unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0 {
+            return Err(unshare_userns_diag());
+        }
+        return unshare_userns_single_map(orig_uid, orig_gid);
+    };
+
+    // Prepare CStrings before fork so the helper child performs zero heap allocations.
+    let target_pid_c = CString::new(std::process::id().to_string()).unwrap();
+    let uidmap_c = c_path(&uidmap_bin).map_err(|e| e.to_string())?;
+    let gidmap_c = c_path(&gidmap_bin).map_err(|e| e.to_string())?;
+    let zero_c = CString::new("0").unwrap();
+    let one_c = CString::new("1").unwrap();
+    let orig_uid_c = CString::new(orig_uid.to_string()).unwrap();
+    let orig_gid_c = CString::new(orig_gid.to_string()).unwrap();
+    let su_c = CString::new(su.to_string()).unwrap();
+    let su_len_c = CString::new(su_len.to_string()).unwrap();
+    let sg_c = CString::new(sg.to_string()).unwrap();
+    let sg_len_c = CString::new(sg_len.to_string()).unwrap();
+
+    let uid_argv = [
+        uidmap_c.as_ptr(),
+        target_pid_c.as_ptr(),
+        zero_c.as_ptr(),
+        orig_uid_c.as_ptr(),
+        one_c.as_ptr(),
+        one_c.as_ptr(),
+        su_c.as_ptr(),
+        su_len_c.as_ptr(),
+        std::ptr::null(),
+    ];
+    let gid_argv = [
+        gidmap_c.as_ptr(),
+        target_pid_c.as_ptr(),
+        zero_c.as_ptr(),
+        orig_gid_c.as_ptr(),
+        one_c.as_ptr(),
+        one_c.as_ptr(),
+        sg_c.as_ptr(),
+        sg_len_c.as_ptr(),
+        std::ptr::null(),
+    ];
+
+    let (go_r, go_w) = pipe2_cloexec()?;
+    let (done_r, done_w) = match pipe2_cloexec() {
+        Ok(p) => p,
+        Err(e) => {
+            unsafe {
+                libc::close(go_r);
+                libc::close(go_w);
+            }
+            return Err(e);
+        }
+    };
+
+    let helper_pid = unsafe { libc::fork() };
+    if helper_pid < 0 {
+        let e = io_err(&std::io::Error::last_os_error());
+        unsafe {
+            libc::close(go_r);
+            libc::close(go_w);
+            libc::close(done_r);
+            libc::close(done_w);
+        }
+        return Err(format!("fork subuid helper: {e}"));
+    }
+
+    if helper_pid == 0 {
+        unsafe {
+            libc::setpgid(0, 0);
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut empty);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            close_inherited_fds_except(go_r, done_w);
+            let mut go_byte = 0u8;
+            let r = loop {
+                let n = libc::read(go_r, &mut go_byte as *mut u8 as *mut libc::c_void, 1);
+                if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break n;
+            };
+            libc::close(go_r);
+            if r != 1 || go_byte != 1 {
+                libc::close(done_w);
+                libc::_exit(1);
+            }
+            let ok = exec_map_child(uidmap_c.as_ptr(), &uid_argv)
+                && exec_map_child(gidmap_c.as_ptr(), &gid_argv);
+            let status_byte = if ok { 0u8 } else { 1u8 };
+            let _ = libc::write(done_w, &status_byte as *const u8 as *const libc::c_void, 1);
+            libc::close(done_w);
+            libc::_exit(if ok { 0 } else { 1 });
+        }
+    }
+
+    unsafe {
+        libc::close(go_r);
+        libc::close(done_w);
+    }
+
+    if unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0 {
+        let msg = unshare_userns_diag();
+        unsafe {
+            libc::close(go_w);
+            libc::close(done_r);
+            libc::kill(-helper_pid, libc::SIGKILL);
+        }
+        reap_pid(helper_pid);
+        return Err(msg);
+    }
+
+    let wrote_go = loop {
+        let b = 1u8;
+        let w = unsafe { libc::write(go_w, &b as *const u8 as *const libc::c_void, 1) };
+        if w < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break w == 1;
+    };
+    unsafe { libc::close(go_w) };
+
+    let mut helper_ok = false;
+    let mut interrupted = false;
+    if wrote_go {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let rem_ms = deadline.duration_since(now).as_millis().min(i32::MAX as u128) as i32;
+            let mut pfds = [
+                libc::pollfd { fd: done_r, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: sig_fd, events: libc::POLLIN, revents: 0 },
+            ];
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, rem_ms.max(1)) };
+            if rc < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if rc == 0 {
+                break;
+            }
+            if (pfds[1].revents & libc::POLLIN) != 0 {
+                interrupted = true;
+                break;
+            }
+            if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                let mut status_b = 1u8;
+                let n = unsafe {
+                    libc::read(done_r, &mut status_b as *mut u8 as *mut libc::c_void, 1)
+                };
+                if n == 1 && status_b == 0 {
+                    helper_ok = true;
+                }
+                break;
+            }
+        }
+    }
+    unsafe { libc::close(done_r) };
+    if !helper_ok {
+        unsafe { libc::kill(-helper_pid, libc::SIGKILL) };
+    }
+    reap_pid(helper_pid);
+
+    if interrupted {
+        return Err("interrupted during userns subuid setup".into());
+    }
+
+    let uid_map = std::fs::read_to_string("/proc/self/uid_map").unwrap_or_default();
+    let gid_map = std::fs::read_to_string("/proc/self/gid_map").unwrap_or_default();
+    if helper_ok && !uid_map.trim().is_empty() && !gid_map.trim().is_empty() {
+        return Ok(());
+    }
+
+    if mode == SubuidMode::Auto && uid_map.trim().is_empty() && gid_map.trim().is_empty() {
+        eprintln!("netsim: warning: newuidmap/newgidmap failed or timed out; falling back to single-UID userns mapping");
+        return unshare_userns_single_map(orig_uid, orig_gid);
+    }
+
+    if !uid_map.trim().is_empty() || !gid_map.trim().is_empty() {
+        return Err(
+            "subuid mapping was partially written before failure; cannot fall back safely".into(),
+        );
+    }
+
+    Err(format!(
+        "subuid = \"require\" failed: newuidmap/newgidmap could not map subordinate ranges for uid {orig_uid}"
+    ))
+}
+
 pub(crate) fn c_path(p: &Path) -> std::io::Result<CString> {
     CString::new(p.as_os_str().as_encoded_bytes())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains a NUL byte"))
@@ -408,6 +1256,7 @@ fn needed_fds_for_up(
     machines: usize,
     total_nics: usize,
     no_gui: bool,
+    gw_max_flows: Option<usize>,
 ) -> crate::Res<(usize, libc::rlim_t)> {
     let open = std::fs::read_dir("/proc/self/fd")
         .map_err(|e| format!("/proc/self/fd: {e}"))?
@@ -419,6 +1268,7 @@ fn needed_fds_for_up(
         limits.max_clients,
         limits.max_http_conns,
         no_gui,
+        gw_max_flows,
     );
     let needed_rlim = libc::rlim_t::try_from(needed)
         .map_err(|_| format!("needed fd count {needed} overflows rlim_t"))?;
@@ -430,8 +1280,9 @@ fn check_fd_hard_limit(
     machines: usize,
     total_nics: usize,
     no_gui: bool,
+    gw_max_flows: Option<usize>,
 ) -> crate::Res<()> {
-    let (needed, needed_rlim) = needed_fds_for_up(limits, machines, total_nics, no_gui)?;
+    let (needed, needed_rlim) = needed_fds_for_up(limits, machines, total_nics, no_gui, gw_max_flows)?;
     let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } != 0 {
         return Err(format!("getrlimit(RLIMIT_NOFILE): {}", io_err(&std::io::Error::last_os_error())));
@@ -460,15 +1311,16 @@ fn ensure_fd_limit(
     machines: usize,
     total_nics: usize,
     no_gui: bool,
+    gw_max_flows: Option<usize>,
 ) -> crate::Res<()> {
-    let (_needed, needed_rlim) = needed_fds_for_up(limits, machines, total_nics, no_gui)?;
+    let (_needed, needed_rlim) = needed_fds_for_up(limits, machines, total_nics, no_gui, gw_max_flows)?;
     let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } != 0 {
         return Err(format!("getrlimit(RLIMIT_NOFILE): {}", io_err(&std::io::Error::last_os_error())));
     }
     if needed_rlim > rlim.rlim_cur {
         if rlim.rlim_max != libc::RLIM_INFINITY && needed_rlim > rlim.rlim_max {
-            check_fd_hard_limit(limits, machines, total_nics, no_gui)?;
+            check_fd_hard_limit(limits, machines, total_nics, no_gui, gw_max_flows)?;
         }
         let old_cur = rlim.rlim_cur;
         rlim.rlim_cur = needed_rlim;
@@ -488,24 +1340,25 @@ fn ensure_fd_limit(
     Ok(())
 }
 
-fn check_ns_limits(machines: usize) -> crate::Res<()> {
+fn check_ns_limits(machines: usize, gateways: usize) -> crate::Res<()> {
     if read_u64_sysctl("/proc/sys/user/max_user_namespaces") == Some(0) {
         return Err(
             "user namespaces are disabled (user.max_user_namespaces=0); run `sudo sysctl -w user.max_user_namespaces=32768` or `netsim doctor --fix`"
                 .into(),
         );
     }
-    let m = machines as u64;
+    let total_ns = machines.saturating_add(gateways);
+    let m = total_ns as u64;
     let want = m.saturating_add(1024).max(32_768);
     if let Some(lim) = read_u64_sysctl("/proc/sys/user/max_net_namespaces") {
         if m > lim {
             return Err(format!(
-                "topology needs {machines} network namespaces, exceeding user.max_net_namespaces={lim}; run `sudo sysctl -w user.max_net_namespaces={want}`"
+                "topology needs {total_ns} network namespaces ({machines} machines, {gateways} gateways), exceeding user.max_net_namespaces={lim}; run `sudo sysctl -w user.max_net_namespaces={want}`"
             ));
         }
     }
     if let Some(lim) = read_u64_sysctl("/proc/sys/user/max_uts_namespaces") {
-        if m > lim {
+        if (machines as u64) > lim {
             return Err(format!(
                 "topology needs {machines} UTS namespaces, exceeding user.max_uts_namespaces={lim}; run `sudo sysctl -w user.max_uts_namespaces={want}`"
             ));
@@ -593,13 +1446,26 @@ fn cgroup_scope() -> std::io::Result<PathBuf> {
 
 pub(crate) fn up(cfg: Config) -> crate::Res<()> {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+    let gw_max_flows = cfg.topo.gateways.first().map(|g| g.max_flows);
+    let needs_limits = cfg
+        .topo
+        .machines
+        .iter()
+        .any(|m| m.cpu_max.is_some() || m.memory_max.is_some() || m.pids_max.is_some());
+    if cfg.no_cgroup && needs_limits {
+        return Err(
+            "topology sets cpu/memory/pids machine limits, which cannot be enforced with --no-cgroup"
+                .into(),
+        );
+    }
     check_fd_hard_limit(
         &cfg.topo.limits,
         cfg.topo.machines.len(),
         cfg.topo.total_nics,
         cfg.no_gui,
+        gw_max_flows,
     )?;
-    check_ns_limits(cfg.topo.machines.len())?;
+    check_ns_limits(cfg.topo.machines.len(), cfg.topo.gateways.len())?;
 
     let scoped = std::env::var_os("NETSIM_SCOPED").map(|v| v == "1").unwrap_or(false);
     if !cfg.no_cgroup && !scoped {
@@ -636,6 +1502,7 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
         cfg.topo.machines.len(),
         cfg.topo.total_nics,
         cfg.no_gui,
+        gw_max_flows,
     )?;
 
     let mut cg = SimCleanup::new();
@@ -706,30 +1573,70 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
     if cfg.topo.dns_machine.is_none() {
         write_file(&run_dir.join("hosts"), &cfg.topo.hosts_for(0))
             .map_err(|e| format!("{}/hosts: {e}", run_dir.display()))?;
-    } else {
-        for (mid, m) in cfg.topo.machines.iter().enumerate() {
-            let d = run_dir.join("machines").join(&m.name);
-            DirBuilder::new().mode(0o755).recursive(true).create(&d).map_err(|e| format!("{}: {e}", d.display()))?;
-            write_file(&d.join("hosts"), &cfg.topo.hosts_for(mid)).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    for (mid, m) in cfg.topo.machines.iter().enumerate() {
+        let m_dir = run_dir.join("machines").join(&m.name);
+        if cfg.topo.dns_machine.is_some() || m.private_dirs {
+            DirBuilder::new()
+                .mode(0o755)
+                .recursive(true)
+                .create(&m_dir)
+                .map_err(|e| format!("{}: {e}", m_dir.display()))?;
+        }
+        if cfg.topo.dns_machine.is_some() {
+            write_file(&m_dir.join("hosts"), &cfg.topo.hosts_for(mid))
+                .map_err(|e| format!("{}: {e}", m_dir.display()))?;
+        }
+        if m.private_dirs {
+            if let Ok(entries) = std::fs::read_dir(&m_dir) {
+                for entry in entries.flatten() {
+                    if entry.file_name().to_string_lossy().starts_with("ep-") {
+                        let _ = remove_tree_nofollow(&entry.path());
+                    }
+                }
+            }
+            create_machine_private_dirs(&run_dir, &m.name, 0)?;
         }
     }
 
     let mut cgroup: Option<PathBuf> = None;
+    let mut cgroup_controllers = CgroupControllers::default();
     if !cfg.no_cgroup {
         match cgroup_scope() {
-            Err(e) => eprintln!("netsim: warning: cgroups unavailable: {e}"),
+            Err(e) => {
+                if needs_limits {
+                    return Err(format!("topology specifies cpu/memory/pids machine limits, but cgroups are unavailable: {e}"));
+                }
+                eprintln!("netsim: warning: cgroups unavailable: {e}");
+            }
             Ok(scope) => {
                 let sim_dir_name = format!("{sim_name}-{rid}");
-                match create_sim_cgroup_tree(&scope, &sim_dir_name, &cfg.topo.machines) {
+                let engine_dir_name = format!(".engine-{rid}");
+                let owned_scope = !scoped;
+                match create_sim_cgroup_tree(
+                    &scope,
+                    &sim_dir_name,
+                    &engine_dir_name,
+                    owned_scope,
+                    &cfg.topo.machines,
+                ) {
                     Err(e) => {
+                        if needs_limits {
+                            return Err(format!("topology specifies cpu/memory/pids machine limits, but cannot create cgroups: {e}"));
+                        }
                         eprintln!("netsim: warning: cannot create machine cgroups ({e}), running degraded");
                     }
                     Ok(owned) => {
                         cgroup = Some(owned.cg_sim.clone());
+                        cgroup_controllers = owned.controllers;
                         cg.staging_cg = Some(owned.staging_cg);
                         cg.machine_cg = owned.machine_cg;
                         cg.cg_sim = Some(owned.cg_sim);
                         cg.cg_base = Some(owned.cg_base);
+                        cg.cg_scope = Some(scope);
+                        cg.engine_cg = owned.engine_cg;
+                        cg.enabled_on_scope = owned.enabled_on_scope;
+                        cg.owned_scope = owned_scope;
                     }
                 }
             }
@@ -741,24 +1648,13 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
         return Err("interrupted during startup".into());
     }
 
-    if unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0 {
-        let e = std::io::Error::last_os_error();
-        let errno = e.raw_os_error().unwrap_or(0);
-        let detail = crate::doctor::diagnose_userns_error(
-            errno,
-            read_u64_sysctl("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"),
-            read_u64_sysctl("/proc/sys/kernel/unprivileged_userns_clone"),
-            read_u64_sysctl("/proc/sys/user/max_user_namespaces"),
-        );
-        return Err(format!("unshare(CLONE_NEWUSER): {e} ({detail})"));
-    }
-    match OpenOptions::new().write(true).open("/proc/self/setgroups") {
-        Ok(mut f) => f.write_all(b"deny").map_err(|e| format!("/proc/self/setgroups: {e}"))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("/proc/self/setgroups: {e}")),
-    }
-    write_map("/proc/self/uid_map", &format!("0 {orig_uid} 1\n"))?;
-    write_map("/proc/self/gid_map", &format!("0 {orig_gid} 1\n"))?;
+    let host_local_ips = if cfg.topo.gateways.is_empty() {
+        std::collections::HashSet::new()
+    } else {
+        crate::gateway::linux::collect_host_local_ips()
+    };
+
+    setup_userns(cfg.topo.subuid, orig_uid, orig_gid, sig_fd)?;
     cg.user_ns = Some(
         OpenOptions::new()
             .read(true)
@@ -860,6 +1756,44 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
         return Err("interrupted during startup".into());
     }
 
+    struct GatewayGuard(Vec<crate::gateway::linux::GatewayHandle>);
+    impl Drop for GatewayGuard {
+        fn drop(&mut self) {
+            for mut gw in self.0.drain(..) {
+                gw.shutdown();
+            }
+        }
+    }
+    let mut gw_guard = GatewayGuard(Vec::with_capacity(cfg.topo.gateways.len()));
+    for (gwid, gw_spec) in cfg.topo.gateways.iter().enumerate() {
+        let gw_nid = cfg.topo.node_by_name[&gw_spec.name];
+        let min_mtu = cfg
+            .topo
+            .ports
+            .iter()
+            .filter(|p| p.src_node == gw_nid || p.dst_node == gw_nid)
+            .map(|p| p.cfg.mtu)
+            .min()
+            .unwrap_or(1500);
+        match crate::gateway::linux::spawn_gateway(
+            gwid,
+            gw_spec.clone(),
+            min_mtu,
+            host_local_ips.clone(),
+            sig_fd,
+        ) {
+            Ok(h) => gw_guard.0.push(h),
+            Err(e) => {
+                drop(gw_guard);
+                let _ = shutdown_tx.send(true);
+                let _ = ctrl.join();
+                unsafe { libc::close(ctrl_efd) };
+                return Err(e);
+            }
+        }
+    }
+    let gateways = std::mem::take(&mut gw_guard.0);
+
     let user_fd = cg.user_ns.as_ref().map(|f| f.as_raw_fd()).unwrap_or(-1);
 
     let res = crate::engine::run(
@@ -873,6 +1807,8 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
             run_id: rid,
             gui_port: bound_gui_port,
             cgroup_dir: cgroup,
+            cgroup_controllers,
+            gateways,
             run_dir: run_dir.clone(),
             ready_banner,
         },
@@ -1262,6 +2198,10 @@ mod tests {
             }],
             ip_forward: false,
             routes: vec![RouteSpec { dst: None, gw: None, onlink: false, nic_idx: 0 }],
+            private_dirs: false,
+            cpu_max: None,
+            memory_max: None,
+            pids_max: None,
         }
     }
 
@@ -1275,7 +2215,7 @@ mod tests {
         std::fs::write(&marker, "12345\n").unwrap();
 
         let machines = vec![mk_spec("a"), mk_spec("b")];
-        let err = match create_sim_cgroup_tree(&root, "sim-rid1", &machines) {
+        let err = match create_sim_cgroup_tree(&root, "sim-rid1", ".engine-rid1", true, &machines) {
             Ok(_) => panic!("expected AlreadyExists"),
             Err(e) => e,
         };
@@ -1284,7 +2224,7 @@ mod tests {
 
         // Partial failure (duplicate machine name) rolls back only newly created dirs, leaving sibling untouched.
         let dup = vec![mk_spec("a"), mk_spec("a")];
-        let err2 = match create_sim_cgroup_tree(&root, "sim-rid2", &dup) {
+        let err2 = match create_sim_cgroup_tree(&root, "sim-rid2", ".engine-rid2", true, &dup) {
             Ok(_) => panic!("expected AlreadyExists on duplicate machine"),
             Err(e) => e,
         };
@@ -1293,5 +2233,50 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "12345\n");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_subid_file_matches_user_uid_and_rejects_invalid_or_overlapping() {
+        let txt = "\
+# comment
+other:100000:65536
+alice:200000:65536
+";
+        assert_eq!(parse_subid_file(txt, "alice", 1000, 1000), Some((200000, 65535)));
+        let by_uid = "1000:100000:5000\n";
+        assert_eq!(parse_subid_file(by_uid, "nobody_name", 1000, 1000), Some((100000, 5000)));
+        // Reject range containing exclude_id, zero count, overflow, malformed lines:
+        let bad = "\
+alice:bad:65536
+alice:100000:0
+alice:4294967200:200
+alice:900:200
+alice:300000:1000
+";
+        assert_eq!(parse_subid_file(bad, "alice", 1000, 1000), Some((300000, 1000)));
+        assert_eq!(parse_subid_file("alice:900:200\n", "alice", 1000, 1000), None);
+    }
+
+    #[test]
+    fn remove_tree_nofollow_handles_555_dirs_and_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = std::env::temp_dir().join(format!("netsim-rmtree-{}", std::process::id()));
+        let _ = remove_tree_nofollow(&root);
+        let outside = std::env::temp_dir().join(format!("netsim-rmtree-outside-{}", std::process::id()));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep"), "ok").unwrap();
+
+        let ro_sub = root.join("sub555");
+        std::fs::create_dir_all(&ro_sub).unwrap();
+        std::fs::write(ro_sub.join("inner.txt"), "hello").unwrap();
+        symlink(&outside, root.join("sym_dir")).unwrap();
+        std::fs::set_permissions(&ro_sub, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        remove_tree_nofollow(&root).unwrap();
+        assert!(!root.exists());
+        assert!(outside.join("keep").exists());
+
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

@@ -1,8 +1,8 @@
 use std::ffi::{CString, OsStr};
 use std::io::{Error, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::FileTypeExt;
-use std::path::Path;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::Sender;
@@ -1544,6 +1544,7 @@ pub(crate) fn exec_client(sim: Option<&str>, machine: &str, cmd: Vec<String>) ->
         }
     }
 
+    let orig_cwd = std::env::current_dir().ok();
     send_cmd(
         sock.as_raw_fd(),
         &json!({
@@ -1564,6 +1565,14 @@ pub(crate) fn exec_client(sim: Option<&str>, machine: &str, cmd: Vec<String>) ->
         .and_then(|p| p.as_str())
         .unwrap_or("")
         .to_string();
+    let private_tmp = v
+        .get("private_tmp_path")
+        .and_then(|p| p.as_str())
+        .map(|s| s.to_string());
+    let private_run = v
+        .get("private_run_path")
+        .and_then(|p| p.as_str())
+        .map(|s| s.to_string());
 
     setns_or_err(fds[0].as_raw_fd(), libc::CLONE_NEWUSER, "user")?;
     setns_or_err(fds[1].as_raw_fd(), libc::CLONE_NEWNET, "net")?;
@@ -1577,8 +1586,42 @@ pub(crate) fn exec_client(sim: Option<&str>, machine: &str, cmd: Vec<String>) ->
         ));
     }
     mount_path(None, "/", libc::MS_REC | libc::MS_PRIVATE)?;
-    mount_path(Some(&hosts), "/etc/hosts", libc::MS_BIND)?;
-    mount_path(Some(&resolv), "/etc/resolv.conf", libc::MS_BIND)?;
+
+    // Pin all source directory FDs AFTER unshare(CLONE_NEWNS)+MS_PRIVATE and BEFORE overlaying /tmp or /run.
+    let (hosts_dir_fd, hosts_name) = split_parent_and_name(&hosts)?;
+    let (resolv_dir_fd, resolv_name) = split_parent_and_name(&resolv)?;
+    let fd_tmp = private_tmp.as_deref().map(|p| open_dir_fd(Path::new(p))).transpose()?;
+    let fd_run = private_run.as_deref().map(|p| open_dir_fd(Path::new(p))).transpose()?;
+
+    if let Some(ref fd) = fd_tmp {
+        fchdir_fd(fd.as_raw_fd(), "private /tmp")?;
+        mount_path(Some("."), "/tmp", libc::MS_BIND)?;
+    }
+    if let Some(ref fd) = fd_run {
+        let target = if Path::new("/var/run").exists() {
+            "/var/run"
+        } else {
+            "/run"
+        };
+        fchdir_fd(fd.as_raw_fd(), "private /var/run")?;
+        mount_path(Some("."), target, libc::MS_BIND)?;
+    }
+
+    prepare_bind_file_target("/etc/hosts")?;
+    prepare_bind_file_target("/etc/resolv.conf")?;
+    fchdir_fd(hosts_dir_fd.as_raw_fd(), "hosts parent")?;
+    mount_path(Some(&hosts_name), "/etc/hosts", libc::MS_BIND)?;
+    fchdir_fd(resolv_dir_fd.as_raw_fd(), "resolv parent")?;
+    mount_path(Some(&resolv_name), "/etc/resolv.conf", libc::MS_BIND)?;
+
+    drop((hosts_dir_fd, resolv_dir_fd, fd_tmp, fd_run));
+    if let Some(ref cwd) = orig_cwd {
+        if std::env::set_current_dir(cwd).is_err() {
+            let _ = std::env::set_current_dir("/");
+        }
+    } else {
+        let _ = std::env::set_current_dir("/");
+    }
 
     std::env::remove_var("NETSIM_EXEC_SCOPED");
     let c: Vec<CString> = cmd
@@ -1589,6 +1632,97 @@ pub(crate) fn exec_client(sim: Option<&str>, machine: &str, cmd: Vec<String>) ->
     ptrs.push(std::ptr::null());
     unsafe { libc::execvp(c[0].as_ptr(), ptrs.as_ptr()) };
     Err(format!("execvp {}: {}", cmd[0], io_err(&Error::last_os_error())))
+}
+
+fn open_dir_fd(dir: &Path) -> Res<OwnedFd> {
+    let c = CString::new(dir.as_os_str().as_encoded_bytes())
+        .map_err(|_| format!("bad path {}", dir.display()))?;
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        Err(format!("open dir {}: {}", dir.display(), io_err(&Error::last_os_error())))
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+fn split_parent_and_name(path: &str) -> Res<(OwnedFd, String)> {
+    let p = Path::new(path);
+    let parent = p.parent().ok_or_else(|| format!("path {path} has no parent"))?;
+    let name = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("path {path} has invalid filename"))?
+        .to_string();
+    Ok((open_dir_fd(parent)?, name))
+}
+
+fn fchdir_fd(fd: i32, what: &str) -> Res<()> {
+    if unsafe { libc::fchdir(fd) } == 0 {
+        Ok(())
+    } else {
+        Err(format!("fchdir({what}): {}", io_err(&Error::last_os_error())))
+    }
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    // Do not pop past root.
+                }
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    out
+}
+
+fn prepare_bind_file_target(path: &str) -> Res<()> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if !meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    let raw_target = std::fs::read_link(path)
+        .map_err(|e| format!("readlink {path}: {e}"))?;
+    let joined = if raw_target.is_absolute() {
+        raw_target
+    } else {
+        Path::new(path).parent().unwrap_or_else(|| Path::new("/")).join(raw_target)
+    };
+    let resolved = normalize_lexical(&joined);
+    if !(resolved.starts_with("/run") || resolved.starts_with("/var/run") || resolved.starts_with("/tmp")) {
+        return Ok(());
+    }
+    if let Some(parent) = resolved.parent() {
+        std::fs::DirBuilder::new()
+            .mode(0o755)
+            .recursive(true)
+            .create(parent)
+            .map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o644)
+        .open(&resolved)
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(format!("create {}: {e}", resolved.display())),
+    }
 }
 
 fn setns_or_err(fd: i32, flags: libc::c_int, what: &str) -> Res<()> {

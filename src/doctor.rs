@@ -117,6 +117,7 @@ pub fn compute_capacity(inp: &CapacityInput) -> CapacityEstimate {
         DEFAULT_MAX_CLIENTS,
         DEFAULT_MAX_HTTP_CONNS,
         false,
+        None,
     ) as u64;
     let max_by_nofile_soft = inp.rlimit_nofile_soft.saturating_sub(fixed_fds) / 3;
     let max_by_nofile_hard = inp
@@ -1112,6 +1113,36 @@ mod linux {
                 fix: Some(hints.join("; ")),
             });
         }
+
+        let orig_uid = unsafe { libc::geteuid() };
+        let orig_gid = unsafe { libc::getegid() };
+        let user = crate::ns::lookup_username(orig_uid).unwrap_or_default();
+        let su = std::fs::read_to_string("/etc/subuid")
+            .ok()
+            .and_then(|s| crate::ns::parse_subid_file(&s, &user, orig_uid, orig_uid));
+        let sg = std::fs::read_to_string("/etc/subgid")
+            .ok()
+            .and_then(|s| crate::ns::parse_subid_file(&s, &user, orig_gid, orig_gid));
+        let has_uidmap = crate::ns::find_in_path("newuidmap").is_some();
+        let has_gidmap = crate::ns::find_in_path("newgidmap").is_some();
+        let subuid_summary = match (su, sg, has_uidmap, has_gidmap) {
+            (Some((u0, uc)), Some((g0, gc)), true, true) => format!(
+                "subuid available for '{}' (subuid={u0}:{uc}, subgid={g0}:{gc}, newuidmap/newgidmap present)",
+                if user.is_empty() { orig_uid.to_string() } else { user.clone() }
+            ),
+            _ => format!(
+                "subuid optional & not configured (subuid={}, subgid={}, newuidmap={has_uidmap}, newgidmap={has_gidmap})",
+                su.map_or_else(|| "none".into(), |(a, c)| format!("{a}:{c}")),
+                sg.map_or_else(|| "none".into(), |(a, c)| format!("{a}:{c}")),
+            ),
+        };
+        checks.push(CheckResult {
+            id: "subuid".into(),
+            status: CheckStatus::Ok,
+            summary: subuid_summary,
+            detail: Some("optional: allows multi-UID workloads inside machine userns (subuid = \"auto\" | \"require\")".into()),
+            fix: None,
+        });
 
         (checks, Some(cap), dedup_fixes(fixes))
     }
@@ -2308,13 +2339,15 @@ mod tests {
     #[test]
     fn compute_needed_fds_and_capacity_bottlenecks() {
         // 16 open, 0 machines, 0 nics, 64 clients, 64 http, gui enabled -> 16 + 0 + 256 + 64 + 128 = 464
-        assert_eq!(compute_needed_fds(16, 0, 0, 64, 64, false), 464);
+        assert_eq!(compute_needed_fds(16, 0, 0, 64, 64, false, None), 464);
         // --no-gui drops gui_fds -> 400
-        assert_eq!(compute_needed_fds(16, 0, 0, 64, 64, true), 400);
+        assert_eq!(compute_needed_fds(16, 0, 0, 64, 64, true, None), 400);
         // 1000 single-NIC machines -> 464 + 3000 = 3464
-        assert_eq!(compute_needed_fds(16, 1000, 1000, 64, 64, false), 3464);
+        assert_eq!(compute_needed_fds(16, 1000, 1000, 64, 64, false, None), 3464);
         // 10 multi-NIC machines with 64 NICs each -> 464 + 20 + 640 = 1124
-        assert_eq!(compute_needed_fds(16, 10, 640, 64, 64, false), 1124);
+        assert_eq!(compute_needed_fds(16, 10, 640, 64, 64, false, None), 1124);
+        // With gateway max_flows=512 -> adds 16 + 1024 = 1040
+        assert_eq!(compute_needed_fds(16, 1, 1, 64, 64, false, Some(512)), 464 + 3 + 1040);
 
         let base = CapacityInput {
             open_fds_baseline: 16,

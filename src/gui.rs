@@ -107,7 +107,11 @@ pub fn compute_tiers(topo: &Topology) -> Vec<u32> {
         let mut only_manual_routers = true;
         while let Some(u) = cq.pop_front() {
             comp.push(u);
-            if topo.nodes[u].is_switch() || topo.nodes[u].tier.is_some() || dist[u].is_some() {
+            if topo.nodes[u].is_switch()
+                || matches!(topo.nodes[u].kind, NodeKind::Gateway(_))
+                || topo.nodes[u].tier.is_some()
+                || dist[u].is_some()
+            {
                 only_manual_routers = false;
             }
             for &v in &adj[u] {
@@ -181,6 +185,13 @@ impl TopologyJson {
                     "switch",
                     Vec::new(),
                     Some(fmt_ip(topo.switches[sid].infra_ip)),
+                    false,
+                    Vec::new(),
+                ),
+                NodeKind::Gateway(gwid) => (
+                    "gateway",
+                    Vec::new(),
+                    Some(fmt_ip(topo.gateways[gwid].ip)),
                     false,
                     Vec::new(),
                 ),
@@ -1765,5 +1776,33 @@ between = ["gw:eth0", "dc.spine-1"]
         let json = serde_json::to_string(&frame).unwrap();
         assert!(json.len() > 10_000);
         assert!(t0.elapsed() < Duration::from_millis(250));
+
+        // 6. Gateway tier & TopologyJson
+        let gw_topo = Topology::parse_str(
+            "gw_gui.toml",
+            r#"
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.0.1/24"
+[[node]]
+name = "sw1"
+kind = "switch"
+[[node]]
+name = "gw"
+kind = "gateway"
+ip = "10.0.0.254/24"
+allow_host = true
+[[link]]
+between = ["a", "sw1"]
+[[link]]
+between = ["sw1", "gw"]
+"#,
+        )
+        .unwrap();
+        let tj = TopologyJson::from_topology(&gw_topo, "rid-gw", None);
+        let gw_node = tj.nodes.iter().find(|n| n.name == "gw").unwrap();
+        assert_eq!(gw_node.kind, "gateway");
+        assert_eq!(gw_node.infra_ip.as_deref(), Some("10.0.0.254"));
     }
 }

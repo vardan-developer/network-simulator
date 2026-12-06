@@ -15,6 +15,9 @@ pub enum RouteDestKind {
     /// Non-forwarding host (`ip_forward = false`) NIC IPs — strict per-NIC delivery
     /// strictly via `in_port` (`None` if unlinked -> unreachable from switches).
     HostNic { in_port: Option<usize> },
+    /// Built-in NAT gateway — weighted multi-source shortest paths to `gw_nid`,
+    /// installed as both `gw_ip` route and switch `default_hops`.
+    GatewayDefault(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -26,6 +29,7 @@ pub struct RouteDest {
 #[derive(Debug, Clone)]
 pub struct RoutingTable {
     tables: Vec<HashMap<u32, Vec<usize>>>,
+    default_hops: Vec<Vec<usize>>,
 }
 
 impl RoutingTable {
@@ -35,6 +39,10 @@ impl RoutingTable {
         };
         let key = u32::from_be_bytes(dst_ip);
         tbl.get(&key).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    pub fn default_hops(&self, node: usize) -> &[usize] {
+        self.default_hops.get(node).map(|v| v.as_slice()).unwrap_or(&[])
     }
 }
 
@@ -46,6 +54,12 @@ pub fn build_dests(topo: &Topology) -> Vec<RouteDest> {
                 dests.push(RouteDest {
                     ips: vec![topo.switches[sid].infra_ip],
                     kind: RouteDestKind::SwitchLocal(nid),
+                });
+            }
+            NodeKind::Gateway(gwid) => {
+                dests.push(RouteDest {
+                    ips: vec![topo.gateways[gwid].ip],
+                    kind: RouteDestKind::GatewayDefault(nid),
                 });
             }
             NodeKind::Machine(mid) => {
@@ -92,7 +106,10 @@ pub fn compute(
     let n = nodes.len();
     let switch_nodes: Vec<usize> = (0..n).filter(|&u| nodes[u].is_switch()).collect();
     if switch_nodes.is_empty() {
-        return RoutingTable { tables: vec![HashMap::new(); n] };
+        return RoutingTable {
+            tables: vec![HashMap::new(); n],
+            default_hops: vec![Vec::new(); n],
+        };
     }
     let transit_nodes: Vec<usize> = (0..n).filter(|&u| nodes[u].is_transit).collect();
 
@@ -109,7 +126,9 @@ pub fn compute(
     }
 
     let mut tables = vec![HashMap::new(); n];
+    let mut default_hops = vec![Vec::new(); n];
     let mut anchors: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut gateway_dests: Vec<(usize, usize)> = Vec::new();
 
     for (dest_idx, dest) in dests.iter().enumerate() {
         if dest.ips.is_empty() {
@@ -140,6 +159,9 @@ pub fn compute(
                 }
             }
             RouteDestKind::HostNic { in_port: None } => {}
+            RouteDestKind::GatewayDefault(gw_nid) => {
+                gateway_dests.push((dest_idx, gw_nid));
+            }
         }
     }
 
@@ -196,7 +218,76 @@ pub fn compute(
         }
     }
 
-    RoutingTable { tables }
+    for (dest_idx, gw_nid) in gateway_dests {
+        for &u in &transit_nodes {
+            dist[u] = u64::MAX;
+        }
+        heap.clear();
+        let mut direct_gw_ports: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (in_pid, p) in ports.iter().enumerate() {
+            if !port_down.get(in_pid).copied().unwrap_or(false)
+                && p.dst_node == gw_nid
+                && nodes[p.src_node].is_transit
+            {
+                let src = p.src_node;
+                direct_gw_ports[src].push(in_pid);
+                let cand = p.cost as u64;
+                if cand < dist[src] {
+                    dist[src] = cand;
+                }
+            }
+        }
+        for &u in &transit_nodes {
+            if dist[u] != u64::MAX {
+                heap.push(Reverse((dist[u], u)));
+            }
+        }
+
+        while let Some(Reverse((d, v))) = heap.pop() {
+            if d > dist[v] {
+                continue;
+            }
+            for &pid in &rev_transit_adj[v] {
+                let u = ports[pid].src_node;
+                let cand = d.saturating_add(ports[pid].cost as u64);
+                if cand < dist[u] {
+                    dist[u] = cand;
+                    heap.push(Reverse((cand, u)));
+                }
+            }
+        }
+
+        for &u in &switch_nodes {
+            if dist[u] == u64::MAX {
+                continue;
+            }
+            let mut hops = Vec::new();
+            for &pid in &direct_gw_ports[u] {
+                if (ports[pid].cost as u64) == dist[u] {
+                    hops.push(pid);
+                }
+            }
+            for &pid in &fwd_transit_adj[u] {
+                let v = ports[pid].dst_node;
+                if dist[v] != u64::MAX
+                    && (ports[pid].cost as u64).checked_add(dist[v]) == Some(dist[u])
+                {
+                    hops.push(pid);
+                }
+            }
+            if hops.is_empty() {
+                continue;
+            }
+            hops.sort_unstable();
+            hops.dedup();
+            for &ip in &dests[dest_idx].ips {
+                tables[u].insert(u32::from_be_bytes(ip), hops.clone());
+            }
+            default_hops[u] = hops;
+        }
+    }
+
+    RoutingTable { tables, default_hops }
 }
 
 #[cfg(test)]
@@ -505,6 +596,7 @@ cost = 1
             }
         }
         let mut tables = vec![HashMap::new(); n];
+        let mut default_hops = vec![Vec::new(); n];
         let mut dist = vec![u64::MAX; n + 1];
         let mut heap = BinaryHeap::new();
 
@@ -520,6 +612,7 @@ cost = 1
             // Terminal edges (u -> term):
             // Track direct port if any from u -> term (for HostNic { in_port: Some(pid) }).
             let mut direct_term_port: Option<(usize, usize)> = None;
+            let mut direct_gw_ports: Vec<(usize, usize)> = Vec::new();
             match dest.kind {
                 RouteDestKind::SwitchLocal(sw) | RouteDestKind::RouterLocal(sw) => {
                     if nodes[sw].is_transit {
@@ -539,6 +632,22 @@ cost = 1
                     }
                 }
                 RouteDestKind::HostNic { in_port: None } => continue,
+                RouteDestKind::GatewayDefault(gw_nid) => {
+                    for (in_pid, p) in ports.iter().enumerate() {
+                        if !port_down.get(in_pid).copied().unwrap_or(false)
+                            && p.dst_node == gw_nid
+                            && nodes[p.src_node].is_transit
+                        {
+                            let u = p.src_node;
+                            let c = p.cost as u64;
+                            direct_gw_ports.push((u, in_pid));
+                            if c < dist[u] {
+                                dist[u] = c;
+                                heap.push(Reverse((c, u)));
+                            }
+                        }
+                    }
+                }
             }
 
             while let Some(Reverse((d, v))) = heap.pop() {
@@ -560,7 +669,7 @@ cost = 1
 
             let skip_node = match dest.kind {
                 RouteDestKind::SwitchLocal(nid) | RouteDestKind::RouterLocal(nid) => Some(nid),
-                RouteDestKind::HostNic { .. } => None,
+                RouteDestKind::HostNic { .. } | RouteDestKind::GatewayDefault(_) => None,
             };
 
             for u in 0..n {
@@ -569,6 +678,11 @@ cost = 1
                 }
                 let mut hops = Vec::new();
                 if let Some((du, in_pid)) = direct_term_port {
+                    if u == du && (ports[in_pid].cost as u64) == dist[u] {
+                        hops.push(in_pid);
+                    }
+                }
+                for &(du, in_pid) in &direct_gw_ports {
                     if u == du && (ports[in_pid].cost as u64) == dist[u] {
                         hops.push(in_pid);
                     }
@@ -590,9 +704,12 @@ cost = 1
                 for &ip in &dest.ips {
                     tables[u].insert(u32::from_be_bytes(ip), hops.clone());
                 }
+                if matches!(dest.kind, RouteDestKind::GatewayDefault(_)) {
+                    default_hops[u] = hops;
+                }
             }
         }
-        RoutingTable { tables }
+        RoutingTable { tables, default_hops }
     }
 
     fn assert_tables_match(
@@ -606,6 +723,7 @@ cost = 1
         let mut all_ips: Vec<[u8; 4]> = nodes.iter().flat_map(|n| n.ips.iter().copied()).collect();
         all_ips.push([192, 0, 2, 1]); // unreachable IP
         for (u, node) in nodes.iter().enumerate() {
+            assert_eq!(fast.default_hops(u), naive.default_hops(u), "node {u} default_hops");
             for &ip in &all_ips {
                 if node.is_switch() {
                     assert_eq!(fast.next_hops(u, ip), naive.next_hops(u, ip), "switch {u} ip {ip:?}");
@@ -724,5 +842,76 @@ subnet = "10.0.0.0/16"
             let last_host_ip = topo.machines.last().unwrap().primary_ip();
             assert_eq!(rt.next_hops(leaf0, last_host_ip).len(), spines);
         }
+    }
+
+    #[test]
+    fn gateway_weighted_default_and_failover() {
+        let topo = crate::topo::Topology::parse_str(
+            "gw_route.toml",
+            r#"
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.0.1/24"
+[[node]]
+name = "sw1"
+kind = "switch"
+[[node]]
+name = "sw2"
+kind = "switch"
+[[node]]
+name = "gw"
+kind = "gateway"
+ip = "10.0.0.254/24"
+allow_host = true
+
+[[link]]
+between = ["a", "sw1"]
+[[link]]
+between = ["sw1", "sw2"]
+cost = 1
+[[link]]
+between = ["sw1", "gw"]
+cost = 10
+[[link]]
+between = ["sw2", "gw"]
+cost = 1
+"#,
+        )
+        .unwrap();
+        let dests = build_dests(&topo);
+        let sw1 = topo.node_by_name["sw1"];
+        let sw2 = topo.node_by_name["sw2"];
+        let sw1_sw2 = topo.ports.iter().position(|p| p.name == "sw1->sw2").unwrap();
+        let sw1_gw = topo.ports.iter().position(|p| p.name == "sw1->gw").unwrap();
+        let sw2_gw = topo.ports.iter().position(|p| p.name == "sw2->gw").unwrap();
+
+        let mut down = vec![false; topo.ports.len()];
+        assert_tables_match(&topo.nodes, &topo.ports, &dests, &down);
+        let rt = compute(&topo.nodes, &topo.ports, &dests, &down);
+        // Cost 1+1=2 via sw2 beats direct cost 10 via sw1->gw!
+        assert_eq!(rt.default_hops(sw1), &[sw1_sw2]);
+        assert_eq!(rt.next_hops(sw1, [10, 0, 0, 254]), &[sw1_sw2]);
+        assert_eq!(rt.default_hops(sw2), &[sw2_gw]);
+
+        // Fail sw2<->gw: sw1 fails over to direct sw1->gw, sw2 routes via sw2->sw1
+        let sw2_sw1 = topo.ports.iter().position(|p| p.name == "sw2->sw1").unwrap();
+        let gw_sw2 = topo.ports.iter().position(|p| p.name == "gw->sw2").unwrap();
+        down[sw2_gw] = true;
+        down[gw_sw2] = true;
+        assert_tables_match(&topo.nodes, &topo.ports, &dests, &down);
+        let rt2 = compute(&topo.nodes, &topo.ports, &dests, &down);
+        assert_eq!(rt2.default_hops(sw1), &[sw1_gw]);
+        assert_eq!(rt2.next_hops(sw1, [10, 0, 0, 254]), &[sw1_gw]);
+        assert_eq!(rt2.default_hops(sw2), &[sw2_sw1]);
+
+        // Also fail sw1<->gw: both switches lose gateway reachability
+        let gw_sw1 = topo.ports.iter().position(|p| p.name == "gw->sw1").unwrap();
+        down[sw1_gw] = true;
+        down[gw_sw1] = true;
+        assert_tables_match(&topo.nodes, &topo.ports, &dests, &down);
+        let rt3 = compute(&topo.nodes, &topo.ports, &dests, &down);
+        assert!(rt3.default_hops(sw1).is_empty());
+        assert!(rt3.default_hops(sw2).is_empty());
     }
 }
