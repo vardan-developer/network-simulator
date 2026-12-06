@@ -1,0 +1,68 @@
+# Microservices lab with per-machine private /tmp & /var/run, cgroup v2 resource
+# limits, declarative [[service]] with ready_tcp probe, and built-in rootless NAT.
+#
+# Run:
+#   netsim up examples/microservices_nat.toml --events-log /tmp/ms-events.jsonl
+#   netsim services --sim ms-nat
+#   netsim logs --sim ms-nat api --tail 20
+#   netsim exec --sim ms-nat client -- curl -fsS http://api:8080/
+#   netsim exec --sim ms-nat client -- curl -fsS https://example.com/ | head -n 5
+#   netsim fault crash --sim ms-nat api && netsim fault restart --sim ms-nat api
+
+name = "ms-nat"
+seed = 101
+private_dirs = true
+
+[profile.lan]
+bandwidth = "1Gbps"
+latency = "1ms"
+
+[[node]]
+name = "sw"
+kind = "switch"
+
+[[node]]
+name = "api"
+kind = "machine"
+ip = "10.10.0.10/24"
+cpu = "100%"
+memory = "256MB"
+pids = 64
+
+[[node]]
+name = "client"
+kind = "machine"
+ip = "10.10.0.20/24"
+memory = "256MB"
+pids = 64
+
+[[node]]
+name = "nat"
+kind = "gateway"
+allow_internet = true
+allow_host = false
+max_flows = 256
+
+[[link]]
+between = ["api", "sw"]
+profile = "lan"
+
+[[link]]
+between = ["client", "sw"]
+profile = "lan"
+
+[[link]]
+between = ["sw", "nat"]
+bandwidth = "100Mbps"
+latency = "5ms"
+
+[[service]]
+name = "api"
+machine = "api"
+cmd = ["python3", "-m", "http.server", "--bind", "0.0.0.0", "8080"]
+workdir = "/tmp"
+env = { APP_ENV = "sim" }
+restart = "always"
+restart_delay = "200ms"
+ready_tcp = 8080
+ready_timeout = "10s"

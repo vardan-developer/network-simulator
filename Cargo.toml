@@ -1,7 +1,11 @@
 [package]
 name = "netsim"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+description = "Rootless Linux network simulator with real kernel namespaces, L3 Clos routing, fault injection, NAT gateway, declarative services, Prometheus metrics, and live SVG GUI"
+repository = "https://github.com/vardan-developer/network-simulator"
+readme = "README.md"
+license = "MIT"
 
 [[bin]]
 name = "netsim"

@@ -1,0 +1,39 @@
+# Scalable L3 Clos spine-leaf datacenter fabric with ECMP + declared services.
+#
+# Expands to: 2 spines + 4 leaves + 32 hosts (8 per leaf) with 10 Gbps links,
+# 9000-byte jumbo frames, ECN marking threshold, and automatic ECMP failover.
+#
+# Run:
+#   netsim up examples/spine_leaf_dc.toml
+#   netsim services --sim dc-clos
+#   netsim exec --sim dc-clos dc.leaf-2.host-1 -- curl -fsS http://dc.leaf-1.host-1:8080/
+#   netsim fault down --sim dc-clos dc.spine-1 dc.leaf-1 --duration 5s
+
+name = "dc-clos"
+seed = 42
+reconverge = "50ms"
+
+[profile.fabric]
+bandwidth = "10Gbps"
+latency = "50us"
+mtu = 9000
+buffer = "1MB"
+ecn_k = "100KB"
+
+[[spine_leaf]]
+name = "dc"
+spines = 2
+leaves = 4
+hosts_per_leaf = 8
+subnet = "10.20.0.0/16"
+ips = "sequential"
+uplink = "fabric"
+downlink = "fabric"
+
+[[service]]
+name = "web-rack1"
+machine = "dc.leaf-1.host-1"
+cmd = ["python3", "-m", "http.server", "--bind", "0.0.0.0", "8080"]
+restart = "on-failure"
+ready_tcp = 8080
+ready_timeout = "10s"

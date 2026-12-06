@@ -1,0 +1,34 @@
+# Asymmetric WAN link between an office client and a cloud server.
+#
+# Run:
+#   netsim up examples/wan_two_node.toml
+#   netsim exec --sim wan-demo office -- ping -c 5 server
+#   netsim fault loss --sim wan-demo office server 2% --duration 10s
+
+name = "wan-demo"
+seed = 42
+
+[profile.wan]
+bandwidth = "100Mbps"
+latency = "25ms"
+jitter = "4ms"
+jitter_dist = "exp"
+jitter_corr = 0.4
+loss = "0.1%"
+buffer = "512KB"
+
+[[node]]
+name = "office"
+kind = "machine"
+ip = "10.0.1.10/24"
+
+[[node]]
+name = "server"
+kind = "machine"
+ip = "10.0.1.20/24"
+
+[[link]]
+between = ["office", "server"]
+profile = "wan"
+# Asymmetric residential/branch upload limit (office -> server)
+a_to_b = { bandwidth = "20Mbps" }

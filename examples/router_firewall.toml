@@ -1,0 +1,50 @@
+# Multi-NIC Linux router / firewall topology (`client <-> fw <-> server`).
+#
+# `fw` has two real TUN interfaces (eth0, eth1) with `ip_forward = true`, so real
+# Linux kernel forwarding, iptables/nftables rules, and per-NIC tcpdump all work.
+#
+# Run:
+#   netsim up examples/router_firewall.toml
+#   netsim exec --sim router-fw client -- traceroute -n 10.2.0.10
+#   netsim exec --sim router-fw fw -- iptables -A FORWARD -p icmp -j DROP
+#   netsim exec --sim router-fw client -- ping -c 2 -W 1 10.2.0.10   # blocked!
+#   netsim exec --sim router-fw fw -- iptables -F FORWARD
+
+name = "router-fw"
+seed = 7
+
+[profile.lan]
+bandwidth = "1Gbps"
+latency = "500us"
+mtu = 1500
+
+[[node]]
+name = "client"
+kind = "machine"
+ip = "10.1.0.10/24"
+
+[[node]]
+name = "fw"
+kind = "machine"
+ip_forward = true
+
+[[node.nic]]
+name = "eth0"
+ip = "10.1.0.1/24"
+
+[[node.nic]]
+name = "eth1"
+ip = "10.2.0.1/24"
+
+[[node]]
+name = "server"
+kind = "machine"
+ip = "10.2.0.10/24"
+
+[[link]]
+between = ["client", "fw:eth0"]
+profile = "lan"
+
+[[link]]
+between = ["fw:eth1", "server"]
+profile = "lan"
