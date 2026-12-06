@@ -1,14 +1,26 @@
 # Benchmarks & Scaling
 
-This page records historical verified measurements across three Linux test hosts, paired with exact probes, repetitions, revisions, and reproducible commands.
+Verified measurements for `ferro-netsim` (`netsim`) across three real Linux hosts — paired with exact probes, hardware/commit provenance, practical limits, and reproducible commands.
 
-> **Historical data vs live host estimates:** Tables in Sections 1–5 are historical benchmark runs captured on the exact commits and hardware listed below. Your own Linux host will differ by CPU speed, virtualization layer, and kernel version — run `netsim doctor --bench` to measure your machine directly.
+> **Interactive charts:** Explore these exact datasets with interactive bar charts on the **[Benchmarks Explorer](https://vardan-developer.github.io/network-simulator/benchmarks/)**.
+>
+> **Historical data vs your host:** Tables below record historical runs on the exact commits and hardware listed in Section 1. Run `netsim doctor --bench` to measure your own machine directly.
+
+### Highlights at a Glance
+
+| Dimension | Headline Measurement | Context |
+|---|---|---|
+| **Latency floor** | **`30.5 µs` p50** (`29.7 µs` min · `36.8 µs` p99) | Zero-delay TCP RTT on GCP `c3-standard-8` (`--spin 500us`) |
+| **Delay accuracy** | **`+89.1 µs` (`0.18%`)** at `50 ms` target RTT | Internal engine delivery lateness stays `1.0 / 1.0 µs` (p50/p99) |
+| **Peak TCP throughput** | **`12.11 Gbps`** (1 sim) · **`35.93 Gbps`** (4 sims) | MTU `9000`, zero GSO/GRO, `0` overload drops on 4-core C3 |
+| **Single-host scale** | **`8,000` live machines** in `3.16 GiB` RAM | `0.40 MiB`/node, `42.1 µs` cross-spine RTT, `1,546 Mbps` `iperf3` |
+| **Boot & teardown (v2)** | **`611 ms`** (`250` nodes) · **`1.33 s`** (`500` nodes) | `6.3×` faster boot & `15.9×` faster teardown via parallel `rtnetlink` |
 
 ---
 
-## 1. Test Machines & Provenance
+## 1. Test Machines, Provenance & Practical Limits
 
-All hosts ran release builds (`cargo build --release --bins`), cgroup v2 enabled, with `netsim doctor --fix --yes --bench` applied (`rmem_max`/`wmem_max = 16 MiB`, `tcp_bbr`, `tcp_dctcp`).
+All hosts ran release builds (`cargo build --release --bins`), cgroup v2 enabled, with `netsim doctor --fix --yes --bench` applied (`rmem_max`/`wmem_max = 16 MiB`, `tcp_bbr`, `tcp_dctcp`) and `0` stray processes after every run.
 
 | Label | Provider / Instance | CPU | vCPU / RAM | OS, Kernel & Clock | Commit |
 |---|---|---|---|---|---|
@@ -18,13 +30,18 @@ All hosts ran release builds (`cargo build --release --bins`), cgroup v2 enabled
 
 *(Milestone 7 at `eb24a43` replaced sequential `ip` subprocess boot with parallel pure-Rust `rtnetlink`, accelerating boot **6.3×** and teardown **15.9×** on the 4-vCPU VM while keeping the single-threaded forwarding loop unchanged.)*
 
+**Practical limits to keep in mind:**
+- **Single-core packet loop:** One simulation uses one `epoll` forwarding thread for strict determinism (`~2.91 Gbps` at MTU `1500`, `~12.11 Gbps` at MTU `9000`); run multiple pinned simulations (`--core`) to scale across cores.
+- **Hyperthread saturation:** Multi-sim aggregate throughput peaks on physical cores (`K=4` on 4-core C3, `K=8` on 6-core N2) and dips once hyperthreads saturate.
+- **Per-node kernel memory:** Each simulated node owns a real Linux `netns` + TUN device (`~0.36–0.40 MiB` total system RAM and `3` engine FDs per node).
+
 ---
 
 ## 2. Latency Floor & Sub-Millisecond Delay Fidelity
 
-- **Host & Commit:** GCP `c3-standard-8`, `deacdf4`
-- **Setup:** 2 machines, `--core 0 --spin 500us --bw 0`, MTU `1500`
-- **Probe & Reps:** 200-sample TCP round-trip probe (`__doctor-bench-worker rtt`) + internal engine delivery lateness histogram
+**Takeaway:** A zero-delay link adds **`30.5 µs` median TCP RTT** (`--spin 500us`), and across targets from `100 µs` to `50 ms`, internal engine delivery lateness stays flat at **`1.0 µs` p50 / `1.0 µs` p99**.
+
+- **Host & Setup:** GCP `c3-standard-8` (`deacdf4`) · 2 machines, `--core 0 --spin 500us --bw 0`, MTU `1500` · 200-sample TCP RTT probe (`__doctor-bench-worker rtt`)
 
 Zero-delay baseline (`--delay 0ms`):
 - `--spin 0`: `29.6 µs` min · `30.4 µs` p50 · `99.8 µs` p99 (`ping` avg `35 µs`)
@@ -45,8 +62,9 @@ Zero-delay baseline (`--delay 0ms`):
 
 ## 3. Peak TCP Throughput & Multi-Simulator Scaling
 
-- **Host & Commit:** GCP `c3-standard-8` and `n2-custom-12-65536`, `deacdf4`
-- **Probe & Traffic:** Bundled `loadgen`, 3-second TCP streams, `--delay 0ms --bw 0 --spin 100us`, zero GSO/GRO, `0` overload drops
+**Takeaway:** Single-sim throughput reaches **`2.91 Gbps`** (MTU `1500`) and **`12.11 Gbps`** (MTU `9000`) with `0` overload drops; 4 independent pinned simulations aggregate **`35.93 Gbps`** on 4 physical Sapphire Rapids cores.
+
+- **Host & Probe:** GCP `c3-standard-8` and `n2-custom-12-65536` (`deacdf4`) · Bundled `loadgen`, 3-second TCP streams, `--delay 0ms --bw 0 --spin 100us`, zero GSO/GRO, `0` overload drops
 
 ### Single Simulator (`c3-standard-8`)
 
@@ -70,6 +88,8 @@ Zero-delay baseline (`--delay 0ms`):
 ---
 
 ## 4. Large-Scale Clos Fabric Sweeps (`10 → 8,000` Simulated Machines)
+
+**Takeaway:** Scaling `16×` from `500` to **`8,000` live machines** keeps cross-spine TCP RTT flat at **`41–42 µs` p50** and fault RPC under **`3.7 ms`**, at **`0.40 MiB` total system RAM per node**.
 
 ### GCP `n2-custom-12-65536` (`deacdf4`, 64 GiB RAM, 2-spine Clos, `--core 0 --spin 100us`)
 
@@ -99,6 +119,8 @@ Zero-delay baseline (`--delay 0ms`):
 ---
 
 ## 5. Real Unmodified Applications (`c3-standard-8`, `deacdf4`)
+
+**Takeaway:** Unmodified `iperf3`, `nginx`, `curl`, and `redis-server` match textbook Linux TCP dynamics — including zero-drop DCTCP ECN marking, Little's Law WAN rates, and `200 ms` TCP RTO spikes under `2%` loss.
 
 Hybrid topology: 2-spine / 2-leaf DC (`1 Gbps`, `100 µs`/hop = `0.4 ms` RTT, `256 KB` buffer, `ecn_k = 32 KB`) + WAN (`100 Mbps`, `25 ms` one-way / `50 ms` RTT, `512 KB` buffer).
 

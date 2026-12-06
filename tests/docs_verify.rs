@@ -25,7 +25,11 @@ fn repo_root() -> PathBuf {
 
 fn collect_md_files() -> Vec<PathBuf> {
     let root = repo_root();
-    let mut files = vec![root.join("README.md"), root.join("ARCHITECTURE.md")];
+    let mut files = vec![
+        root.join("README.md"),
+        root.join("ARCHITECTURE.md"),
+        root.join("BENCHMARKS.md"),
+    ];
     let docs_dir = root.join("docs");
     let mut doc_entries: Vec<PathBuf> = fs::read_dir(&docs_dir)
         .expect("read docs/")

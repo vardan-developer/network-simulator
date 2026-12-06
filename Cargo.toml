@@ -21,6 +21,7 @@ include = [
     "/LICENSE",
     "/README.md",
     "/ARCHITECTURE.md",
+    "/BENCHMARKS.md",
     "/CHANGELOG.md",
 ]
 
