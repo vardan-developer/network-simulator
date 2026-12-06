@@ -219,7 +219,10 @@ impl<'a> LifecycleOps for LinuxLifecycleOps<'a> {
         let ips = spec.ips.clone();
         let mtu = spec.mtu;
         let sig_fd = self.sig_fd;
-        let m = std::thread::spawn(move || setup_machine(&name, &ips, mtu, sig_fd))
+        let m = std::thread::Builder::new()
+            .name("machine-restart".into())
+            .spawn(move || setup_machine(&name, &ips, mtu, sig_fd, -1, std::time::Duration::from_secs(5)))
+            .map_err(|e| format!("spawn setup thread for {}: {e}", spec.name))?
             .join()
             .map_err(|_| format!("machine {} setup panicked", spec.name))??;
         if let Some(epfd) = self.epfd.as_ref() {
@@ -322,7 +325,7 @@ impl Engine {
         self.sim.inflight_pkts = 0;
         self.timerfd = None;
         self.epfd = None;
-        self.args.machines.clear();
+        crate::ns::close_machines_parallel(std::mem::take(&mut self.args.machines));
     }
 
     fn loop_(&mut self) -> Res<()> {

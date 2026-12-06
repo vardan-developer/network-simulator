@@ -661,7 +661,7 @@ echo "[4] Machine lifecycle (pause/resume, crash/restart, crash-while-paused, ex
 sed 's/name = "m5part"/name = "m5life"/' "$TMP/line.toml" >"$TMP/life.toml"
 start_topo m5life "$TMP/life.toml" || { cat "$TMP/m5life.log"; exit 1; }
 
-CG_B="$(find /sys/fs/cgroup -path '*/netsim/m5life/b' -type d 2>/dev/null | head -n1)"
+CG_B="$(find /sys/fs/cgroup -path '*/netsim/m5life-*/b' -type d 2>/dev/null | head -n1)"
 [ -n "$CG_B" ] && pass "found cgroup for b: $CG_B" || fail "missing cgroup for b"
 
 # 4a. pause/resume + ticker + small SO_RCVBUF zero-window + duration auto-resume
@@ -993,7 +993,7 @@ for _ in $(seq 1 100); do
     kill -0 "$UP_PID" 2>/dev/null || break
     sleep 0.05
 done
-chk "SIGTERM during restart cleaned up cgroup" "$([ -d /sys/fs/cgroup ] && find /sys/fs/cgroup -path '*/netsim/m5life' 2>/dev/null | wc -l)" "0"
+chk "SIGTERM during restart cleaned up cgroup" "$([ -d /sys/fs/cgroup ] && find /sys/fs/cgroup -path '*/netsim/m5life-*' 2>/dev/null | wc -l)" "0"
 chk "SIGTERM during restart cleaned up run dir" "$([ -d "$BASE/m5life" ] && echo exists || echo gone)" "gone"
 
 # 4f. Degraded --no-cgroup mode

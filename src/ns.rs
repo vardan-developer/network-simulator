@@ -1,11 +1,14 @@
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{DirBuilder, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use crate::topo::{Limits, Topology, compute_needed_fds, fmt_ip};
+use crate::topo::{Limits, MachineSpec, Topology, compute_needed_fds, fmt_ip};
 use crate::io_err;
 
 pub(crate) struct Config {
@@ -66,25 +69,35 @@ impl Drop for SimCleanup {
             unsafe { libc::close(self.sig_fd) };
             self.sig_fd = -1;
         }
-        if let Some(d) = self.staging_cg.take() {
-            kill_cgroup(&d);
-        }
-        // Kill whatever the machine generation cgroups and machine cgroups still hold, then remove them.
-        for dir in self.machine_cg.drain(..) {
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if entry.file_name().to_string_lossy().starts_with("gen-") && p.is_dir() {
-                        kill_cgroup(&p);
-                    }
+        if let Some(cg_sim) = self.cg_sim.take() {
+            let overall_dl = Instant::now() + Duration::from_secs(3);
+            if let Err(e) = write_file(&cg_sim.join("cgroup.kill"), "1\n") {
+                if e.kind() != ErrorKind::NotFound {
+                    eprintln!("netsim: warning: cannot kill {}: {e}", cg_sim.display());
                 }
             }
-            kill_cgroup(&dir);
-        }
-        if let Some(d) = self.cg_sim.take() {
-            if let Err(e) = rmdir(&d) {
-                eprintln!("netsim: warning: cannot remove {}: {e}", d.display());
+            let pop_dl = overall_dl.min(Instant::now() + Duration::from_secs(2));
+            wait_cgroup_event(&cg_sim.join("cgroup.events"), "populated", "0", pop_dl);
+
+            if let Some(staging) = self.staging_cg.take() {
+                remove_staging_cgroup(&staging, overall_dl);
             }
+            // Remove leaf gen-* dirs then machine dirs; direct rmdir first, unfreeze/kill only on EBUSY.
+            for dir in self.machine_cg.drain(..) {
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if entry.file_name().to_string_lossy().starts_with("gen-") && p.is_dir() {
+                            remove_cgroup_leaf(&p, overall_dl);
+                        }
+                    }
+                }
+                remove_cgroup_leaf(&dir, overall_dl);
+            }
+            remove_cgroup_leaf(&cg_sim, overall_dl);
+        } else {
+            self.staging_cg = None;
+            self.machine_cg.clear();
         }
         if let Some(d) = self.cg_base.take() {
             let _ = rmdir(&d);
@@ -112,31 +125,147 @@ impl Drop for SimCleanup {
     }
 }
 
-fn kill_cgroup(dir: &Path) {
-    let _ = write_file(&dir.join("cgroup.kill"), "1\n");
-    let events = dir.join("cgroup.events");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+fn wait_cgroup_event(events: &Path, key: &str, val: &str, deadline: Instant) {
     loop {
-        match std::fs::read_to_string(&events) {
-            Ok(s) if event_eq(&s, "populated", "0") => break,
-            _ if std::time::Instant::now() >= deadline => break,
-            _ => std::thread::sleep(std::time::Duration::from_millis(5)),
+        match std::fs::read_to_string(events) {
+            Ok(s) if event_eq(&s, key, val) => break,
+            Err(e) if e.kind() == ErrorKind::NotFound => break,
+            _ if Instant::now() >= deadline => break,
+            _ => std::thread::sleep(Duration::from_millis(5)),
         }
     }
-    if event_eq(&std::fs::read_to_string(&events).unwrap_or_default(), "frozen", "1") {
-        let _ = write_file(&dir.join("cgroup.freeze"), "0\n");
-        let f_deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        loop {
-            match std::fs::read_to_string(&events) {
-                Ok(s) if event_eq(&s, "frozen", "0") => break,
-                _ if std::time::Instant::now() >= f_deadline => break,
-                _ => std::thread::sleep(std::time::Duration::from_millis(5)),
+}
+
+fn remove_staging_cgroup(staging: &Path, overall_dl: Instant) {
+    loop {
+        match rmdir(staging) {
+            Ok(()) => return,
+            Err(e) if e.kind() == ErrorKind::NotFound => return,
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) && Instant::now() < overall_dl => {
+                let _ = write_file(&staging.join("cgroup.kill"), "1\n");
+                wait_cgroup_event(&staging.join("cgroup.events"), "populated", "0", overall_dl);
+                if matches!(rmdir(staging), Ok(())) {
+                    return;
+                }
+                if Instant::now() >= overall_dl {
+                    if let Err(e2) = rmdir(staging) {
+                        if e2.kind() != ErrorKind::NotFound {
+                            eprintln!("netsim: warning: cannot remove {}: {e2}", staging.display());
+                        }
+                    }
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => {
+                eprintln!("netsim: warning: cannot remove {}: {e}", staging.display());
+                return;
             }
         }
     }
-    if let Err(e) = rmdir(dir) {
-        eprintln!("netsim: warning: cannot remove {}: {e}", dir.display());
+}
+
+fn remove_cgroup_leaf(dir: &Path, overall_dl: Instant) {
+    loop {
+        match rmdir(dir) {
+            Ok(()) => return,
+            Err(e) if e.kind() == ErrorKind::NotFound => return,
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) && Instant::now() < overall_dl => {
+                let events = dir.join("cgroup.events");
+                if event_eq(&std::fs::read_to_string(&events).unwrap_or_default(), "frozen", "1") {
+                    let _ = write_file(&dir.join("cgroup.freeze"), "0\n");
+                    wait_cgroup_event(&events, "frozen", "0", overall_dl);
+                }
+                let _ = write_file(&dir.join("cgroup.kill"), "1\n");
+                wait_cgroup_event(&events, "populated", "0", overall_dl);
+                match rmdir(dir) {
+                    Ok(()) => return,
+                    Err(e2) if e2.kind() == ErrorKind::NotFound => return,
+                    Err(e2) if e2.raw_os_error() == Some(libc::EBUSY) && Instant::now() < overall_dl => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e2) => {
+                        eprintln!("netsim: warning: cannot remove {}: {e2}", dir.display());
+                        return;
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("netsim: warning: cannot remove {}: {e}", dir.display());
+                return;
+            }
+        }
     }
+}
+
+pub(crate) struct OwnedSimCgroup {
+    pub cg_base: PathBuf,
+    pub cg_sim: PathBuf,
+    pub staging_cg: PathBuf,
+    pub machine_cg: Vec<PathBuf>,
+}
+
+pub(crate) fn create_sim_cgroup_tree(
+    scope: &Path,
+    sim_dir_name: &str,
+    machines: &[MachineSpec],
+) -> std::io::Result<OwnedSimCgroup> {
+    let cg_base = scope.join("netsim");
+    let mut created_cg_base = false;
+    match DirBuilder::new().mode(0o755).create(&cg_base) {
+        Ok(()) => created_cg_base = true,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+
+    let sim_dir = cg_base.join(sim_dir_name);
+    let staging = sim_dir.join(".staging");
+    let mut created_sim_dir = false;
+    let mut created_staging = false;
+    let mut made_machines = Vec::with_capacity(machines.len());
+    let mut made_gens = Vec::with_capacity(machines.len());
+
+    let res = (|| -> std::io::Result<()> {
+        DirBuilder::new().mode(0o755).create(&sim_dir)?;
+        created_sim_dir = true;
+        DirBuilder::new().mode(0o755).create(&staging)?;
+        created_staging = true;
+        for m in machines {
+            let mdir = sim_dir.join(&m.name);
+            DirBuilder::new().mode(0o755).create(&mdir)?;
+            made_machines.push(mdir.clone());
+            let g0 = mdir.join("gen-0");
+            DirBuilder::new().mode(0o755).create(&g0)?;
+            made_gens.push(g0);
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = res {
+        for d in made_gens.drain(..).rev() {
+            let _ = rmdir(&d);
+        }
+        for d in made_machines.drain(..).rev() {
+            let _ = rmdir(&d);
+        }
+        if created_staging {
+            let _ = rmdir(&staging);
+        }
+        if created_sim_dir {
+            let _ = rmdir(&sim_dir);
+        }
+        if created_cg_base {
+            let _ = rmdir(&cg_base);
+        }
+        return Err(e);
+    }
+
+    Ok(OwnedSimCgroup {
+        cg_base,
+        cg_sim: sim_dir,
+        staging_cg: staging,
+        machine_cg: made_machines,
+    })
 }
 
 fn event_eq(events_txt: &str, key: &str, val: &str) -> bool {
@@ -558,48 +687,17 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
         match cgroup_scope() {
             Err(e) => eprintln!("netsim: warning: cgroups unavailable: {e}"),
             Ok(scope) => {
-                let sim_dir = scope.join("netsim").join(&sim_name);
-                let staging = sim_dir.join(".staging");
-                let mut made_gens = Vec::new();
-                let mut made_machines = Vec::new();
-                let mut failed = None;
-                if let Err(e) = DirBuilder::new().mode(0o755).recursive(true).create(&staging) {
-                    failed = Some(e);
-                } else {
-                    for m in &cfg.topo.machines {
-                        let mdir = sim_dir.join(&m.name);
-                        let g0 = mdir.join("gen-0");
-                        match DirBuilder::new().mode(0o755).recursive(true).create(&g0) {
-                            Ok(()) => {
-                                made_gens.push(g0);
-                                made_machines.push(mdir);
-                            }
-                            Err(e) => {
-                                failed = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                }
-                match failed {
-                    Some(e) => {
-                        for d in made_gens.drain(..) {
-                            let _ = rmdir(&d);
-                        }
-                        for d in made_machines.drain(..) {
-                            let _ = rmdir(&d);
-                        }
-                        let _ = rmdir(&staging);
-                        let _ = rmdir(&sim_dir);
-                        let _ = rmdir(&scope.join("netsim"));
+                let sim_dir_name = format!("{sim_name}-{rid}");
+                match create_sim_cgroup_tree(&scope, &sim_dir_name, &cfg.topo.machines) {
+                    Err(e) => {
                         eprintln!("netsim: warning: cannot create machine cgroups ({e}), running degraded");
                     }
-                    None => {
-                        cg.staging_cg = Some(staging);
-                        cg.machine_cg = made_machines;
-                        cg.cg_sim = Some(sim_dir.clone());
-                        cg.cg_base = Some(scope.join("netsim"));
-                        cgroup = Some(sim_dir);
+                    Ok(owned) => {
+                        cgroup = Some(owned.cg_sim.clone());
+                        cg.staging_cg = Some(owned.staging_cg);
+                        cg.machine_cg = owned.machine_cg;
+                        cg.cg_sim = Some(owned.cg_sim);
+                        cg.cg_base = Some(owned.cg_base);
                     }
                 }
             }
@@ -640,19 +738,7 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
         return Err("interrupted during startup".into());
     }
 
-    let mut machines: Vec<Option<Machine>> = Vec::with_capacity(cfg.topo.machines.len());
-    for m_spec in &cfg.topo.machines {
-        let m_name = m_spec.name.clone();
-        let m_ips = m_spec.ips.clone();
-        let m_mtu = m_spec.mtu;
-        let m = std::thread::spawn(move || setup_machine(&m_name, &m_ips, m_mtu, sig_fd))
-            .join()
-            .map_err(|_| format!("machine {} setup panicked", m_spec.name))??;
-        machines.push(Some(m));
-        if signal_pending(sig_fd) {
-            return Err("interrupted during startup".into());
-        }
-    }
+    let machines = ParallelMachines(setup_machines_parallel(&cfg.topo.machines, sig_fd)?);
 
     let ctrl_efd = eventfd()?;
     let topo_json = gui_listener.as_ref().map(|_| {
@@ -735,11 +821,18 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
         )
     };
 
+    if signal_pending(sig_fd) {
+        let _ = shutdown_tx.send(true);
+        let _ = ctrl.join();
+        unsafe { libc::close(ctrl_efd) };
+        return Err("interrupted during startup".into());
+    }
+
     let user_fd = cg.user_ns.as_ref().map(|f| f.as_raw_fd()).unwrap_or(-1);
 
     let res = crate::engine::run(
         crate::engine::Args {
-            machines,
+            machines: machines.into_inner(),
             user: user_fd,
             sig_fd,
             ctrl_efd,
@@ -786,7 +879,205 @@ struct IfReq {
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 const TUNSETOFFLOAD: libc::c_ulong = 0x4004_54d0;
 
-pub(crate) fn setup_machine(name: &str, ips: &[([u8; 4], u8)], mtu: usize, sig_fd: i32) -> crate::Res<Machine> {
+struct FdGuard(i32);
+
+impl Drop for FdGuard {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe { libc::close(self.0) };
+            self.0 = -1;
+        }
+    }
+}
+
+struct ParallelMachines(Vec<Option<Machine>>);
+
+impl ParallelMachines {
+    fn into_inner(mut self) -> Vec<Option<Machine>> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for ParallelMachines {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            close_machines_parallel(std::mem::take(&mut self.0));
+        }
+    }
+}
+
+/// Tear down machine TUN/netns/utsns FDs concurrently so the kernel shares RCU grace periods.
+pub(crate) fn close_machines_parallel(machines: Vec<Option<Machine>>) {
+    let mut list: Vec<Machine> = machines.into_iter().flatten().collect();
+    if list.len() < 8 {
+        drop(list);
+        return;
+    }
+    let workers = list.len().min(64);
+    let chunk_size = list.len().div_ceil(workers);
+    let mut handles = Vec::with_capacity(workers);
+    while !list.is_empty() {
+        let take = list.len().min(chunk_size);
+        let chunk: Vec<Machine> = list.drain(..take).collect();
+        match std::thread::Builder::new()
+            .name("teardown".into())
+            .stack_size(256 * 1024)
+            .spawn(move || drop(chunk))
+        {
+            Ok(h) => handles.push(h),
+            Err(_) => {
+                drop(list);
+                break;
+            }
+        }
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+}
+
+struct SetupShared {
+    specs: Vec<MachineSpec>,
+    next_idx: AtomicUsize,
+    cancel: AtomicBool,
+    cancel_efd: i32,
+    sig_fd: i32,
+    first_err: Mutex<Option<String>>,
+}
+
+impl SetupShared {
+    fn trip_cancel(&self, msg: String) {
+        {
+            let mut g = self.first_err.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_none() {
+                *g = Some(msg);
+            }
+        }
+        if !self.cancel.swap(true, Ordering::AcqRel) {
+            let val: u64 = 1;
+            unsafe { libc::write(self.cancel_efd, (&val as *const u64).cast(), 8) };
+        }
+    }
+}
+
+fn setup_machines_parallel(machines: &[MachineSpec], sig_fd: i32) -> crate::Res<Vec<Option<Machine>>> {
+    let n = machines.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let workers = n.min(crate::doctor::affinity_cpu_count().clamp(1, 16));
+    let cancel_efd = eventfd()?;
+    let _efd_guard = FdGuard(cancel_efd);
+    let shared = Arc::new(SetupShared {
+        specs: machines.to_vec(),
+        next_idx: AtomicUsize::new(0),
+        cancel: AtomicBool::new(false),
+        cancel_efd,
+        sig_fd,
+        first_err: Mutex::new(None),
+    });
+
+    let mut handles = Vec::with_capacity(workers);
+    let mut spawn_err: Option<String> = None;
+    for w in 0..workers {
+        let sh = Arc::clone(&shared);
+        match std::thread::Builder::new()
+            .name(format!("setup-{w}"))
+            .spawn(move || {
+                struct UnwindCancel<'a>(&'a SetupShared);
+                impl Drop for UnwindCancel<'_> {
+                    fn drop(&mut self) {
+                        if std::thread::panicking() {
+                            self.0.trip_cancel("machine setup worker panicked".into());
+                        }
+                    }
+                }
+                let _unwind = UnwindCancel(&sh);
+                let mut local = Vec::new();
+                loop {
+                    if sh.cancel.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if signal_pending(sh.sig_fd) {
+                        sh.trip_cancel("interrupted during startup".into());
+                        break;
+                    }
+                    let mid = sh.next_idx.fetch_add(1, Ordering::Relaxed);
+                    if mid >= sh.specs.len() {
+                        break;
+                    }
+                    let spec = &sh.specs[mid];
+                    match setup_machine(
+                        &spec.name,
+                        &spec.ips,
+                        spec.mtu,
+                        sh.sig_fd,
+                        sh.cancel_efd,
+                        Duration::from_secs(5),
+                    ) {
+                        Ok(m) => local.push((mid, m)),
+                        Err(e) => {
+                            sh.trip_cancel(e);
+                            break;
+                        }
+                    }
+                }
+                local
+            }) {
+            Ok(h) => handles.push(h),
+            Err(e) => {
+                spawn_err = Some(format!("spawn setup-{w}: {e}"));
+                break;
+            }
+        }
+    }
+
+    if handles.is_empty() {
+        return Err(spawn_err.unwrap_or_else(|| "failed to spawn setup worker".into()));
+    }
+
+    let mut results: Vec<Option<Machine>> = (0..n).map(|_| None).collect();
+    let mut panicked = false;
+    for h in handles {
+        match h.join() {
+            Ok(chunk) => {
+                for (mid, m) in chunk {
+                    results[mid] = Some(m);
+                }
+            }
+            Err(_) => {
+                panicked = true;
+            }
+        }
+    }
+
+    let sig = signal_pending(sig_fd);
+    let err = shared.first_err.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if err.is_some() || panicked || sig {
+        close_machines_parallel(results);
+        return Err(err.unwrap_or_else(|| {
+            if sig {
+                "interrupted during startup".into()
+            } else {
+                "machine setup worker panicked".into()
+            }
+        }));
+    }
+    if results.iter().any(Option::is_none) {
+        close_machines_parallel(results);
+        return Err("incomplete machine setup".into());
+    }
+    Ok(results)
+}
+
+pub(crate) fn setup_machine(
+    name: &str,
+    ips: &[([u8; 4], u8)],
+    mtu: usize,
+    sig_fd: i32,
+    cancel_fd: i32,
+    timeout: Duration,
+) -> crate::Res<Machine> {
     if unsafe { libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWUTS) } != 0 {
         let e = std::io::Error::last_os_error();
         let hint = if e.raw_os_error() == Some(libc::ENOSPC) {
@@ -824,7 +1115,13 @@ pub(crate) fn setup_machine(name: &str, ips: &[([u8; 4], u8)], mtu: usize, sig_f
         write_file(Path::new(p), "1\n").map_err(|e| format!("{p}: {e}"))?;
     }
     write_file(Path::new("/proc/sys/net/ipv4/ip_forward"), "0\n").map_err(|e| format!("ip_forward: {e}"))?;
-    configure_ip(name, ips, mtu, sig_fd)?;
+    let ctx = crate::netlink::CancelCtx {
+        sig_fd,
+        cancel_fd,
+        deadline: Instant::now() + timeout,
+    };
+    crate::netlink::configure_machine_net(name, "tun0", ips, mtu, &ctx)
+        .map_err(|e| format!("netlink config for {name}: {e}"))?;
     Ok(Machine {
         tun,
         net: open_ns("/proc/thread-self/ns/net")?,
@@ -834,58 +1131,6 @@ pub(crate) fn setup_machine(name: &str, ips: &[([u8; 4], u8)], mtu: usize, sig_f
 
 fn open_ns(p: &str) -> crate::Res<File> {
     OpenOptions::new().read(true).custom_flags(libc::O_CLOEXEC).open(p).map_err(|e| format!("{p}: {e}"))
-}
-
-fn configure_ip(name: &str, ips: &[([u8; 4], u8)], mtu: usize, sig_fd: i32) -> crate::Res<()> {
-    use std::os::unix::process::CommandExt;
-    let mut cmd = std::process::Command::new("ip");
-    cmd.arg("-batch").arg("-")
-        .stdin(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null());
-    unsafe {
-        cmd.pre_exec(|| {
-            let mut m: libc::sigset_t = std::mem::zeroed();
-            libc::sigemptyset(&mut m);
-            libc::sigaddset(&mut m, libc::SIGINT);
-            libc::sigaddset(&mut m, libc::SIGTERM);
-            libc::pthread_sigmask(libc::SIG_UNBLOCK, &m, std::ptr::null_mut());
-            Ok(())
-        });
-    }
-    let mut child = cmd.spawn().map_err(|e| format!("spawn ip for {name}: {e}"))?;
-    let mut script = format!("link set dev lo up\nlink set dev tun0 mtu {mtu} up\n");
-    for (ip, prefix) in ips {
-        script.push_str(&format!("addr add {}/{prefix} dev tun0\n", fmt_ip(*ip)));
-    }
-    script.push_str("route add default dev tun0\n");
-    child.stdin.as_mut().unwrap().write_all(script.as_bytes()).map_err(|e| format!("ip -batch stdin for {name}: {e}"))?;
-    drop(child.stdin.take());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let status = loop {
-        if let Some(s) = child.try_wait().map_err(|e| format!("wait ip for {name}: {e}"))? {
-            break Some(s);
-        }
-        if signal_pending(sig_fd) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("interrupted while configuring {name}"));
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("ip -batch timed out after 5s for {name}"));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    };
-    if !status.is_some_and(|s| s.success()) {
-        let mut err = String::new();
-        if let Some(mut se) = child.stderr.take() {
-            let _ = se.read_to_string(&mut err);
-        }
-        return Err(format!("ip -batch failed for {name} ({status:?}): {}", err.trim()));
-    }
-    Ok(())
 }
 
 fn unix_listen(path: &Path) -> crate::Res<i32> {
@@ -913,4 +1158,47 @@ fn unix_listen(path: &Path) -> crate::Res<i32> {
         return Err(format!("cannot bind {}: {e}", path.display()));
     }
     Ok(fd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_spec(name: &str) -> MachineSpec {
+        MachineSpec {
+            name: name.into(),
+            ips: vec![([10, 0, 0, 1], 24)],
+            mtu: 1500,
+        }
+    }
+
+    #[test]
+    fn create_sim_cgroup_tree_rejects_existing_populated_dir_and_rolls_back_only_own_dirs() {
+        let root = std::env::temp_dir().join(format!("netsim-cg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let existing_leaf = root.join("netsim").join("sim-rid1").join("a").join("gen-0");
+        std::fs::create_dir_all(&existing_leaf).unwrap();
+        let marker = existing_leaf.join("cgroup.procs");
+        std::fs::write(&marker, "12345\n").unwrap();
+
+        let machines = vec![mk_spec("a"), mk_spec("b")];
+        let err = match create_sim_cgroup_tree(&root, "sim-rid1", &machines) {
+            Ok(_) => panic!("expected AlreadyExists"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "12345\n");
+
+        // Partial failure (duplicate machine name) rolls back only newly created dirs, leaving sibling untouched.
+        let dup = vec![mk_spec("a"), mk_spec("a")];
+        let err2 = match create_sim_cgroup_tree(&root, "sim-rid2", &dup) {
+            Ok(_) => panic!("expected AlreadyExists on duplicate machine"),
+            Err(e) => e,
+        };
+        assert_eq!(err2.kind(), ErrorKind::AlreadyExists);
+        assert!(!root.join("netsim").join("sim-rid2").exists());
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "12345\n");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

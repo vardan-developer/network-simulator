@@ -183,13 +183,16 @@ for s in sims:
     if os.path.exists(sdir):
         shutil.rmtree(sdir, ignore_errors=True)
     if cg_scope:
-        cg_sim = os.path.join(cg_scope, "netsim", s)
-        if os.path.exists(cg_sim):
-            try:
-                open(os.path.join(cg_sim, "cgroup.kill"), "wb").write(b"1\n")
-            except OSError:
-                pass
-            shutil.rmtree(cg_sim, ignore_errors=True)
+        netsim_cg = os.path.join(cg_scope, "netsim")
+        if os.path.isdir(netsim_cg):
+            for entry in os.listdir(netsim_cg):
+                if entry == s or entry.startswith(f"{s}-"):
+                    cg_sim = os.path.join(netsim_cg, entry)
+                    try:
+                        open(os.path.join(cg_sim, "cgroup.kill"), "wb").write(b"1\n")
+                    except OSError:
+                        pass
+                    shutil.rmtree(cg_sim, ignore_errors=True)
 PY
     rm -rf "$TMP"
     return "$rc"

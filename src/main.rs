@@ -4,6 +4,8 @@ mod doctor;
 #[cfg(target_os = "linux")]
 mod engine;
 mod gui;
+#[cfg(any(target_os = "linux", test))]
+mod netlink;
 #[cfg(target_os = "linux")]
 mod ns;
 mod packet;

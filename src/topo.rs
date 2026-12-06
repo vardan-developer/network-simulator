@@ -83,8 +83,10 @@ pub(crate) fn compute_needed_fds(
     // 3 persistent fds/machine (tun, netns, utsns)
     // + 4 fds/control client (1 unix socket + up to 3 temp dup'd ns fds on exec_attach)
     // + gui_fds (HTTP/SSE sockets)
-    // + 128 runtime reserve (listeners, lock, userns, signalfd, eventfd, epoll, timerfd,
-    //   tokio reactor, accept transients, setup_machine pipes & /proc reads)
+    // + 128 runtime reserve: covers fixed startup FDs (listen_fd, gui_listener, lock_fd,
+    //   sig_fd, user_ns, cancel_efd = ~6), up to 16 parallel setup workers * 2 transient FDs
+    //   each (netlink socket + if_nametoindex/sysctl FD = <= 32, ~38 peak during setup),
+    //   and later epoll + timerfd + ctrl_efd + tokio reactor + accept transients.
     open.saturating_add(machines.saturating_mul(3))
         .saturating_add(max_clients.saturating_mul(4))
         .saturating_add(gui_fds)

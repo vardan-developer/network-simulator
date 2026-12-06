@@ -365,6 +365,11 @@ pub(crate) fn bench_worker_main(mode: &str, addr: Option<&str>, arg: Option<u64>
     linux::bench_worker_main(mode, addr, arg)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn affinity_cpu_count() -> usize {
+    linux::affinity_cpu_count()
+}
+
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn ns_probe_main() -> crate::Res<()> {
     Err("only supported on Linux".into())
@@ -651,53 +656,7 @@ mod linux {
             fix: None,
         });
 
-        // 2. ip_tool
-        match find_in_path("ip") {
-            None => {
-                checks.push(CheckResult {
-                    id: "ip_tool".into(),
-                    status: CheckStatus::Fail,
-                    summary: "`ip` command not found in PATH".into(),
-                    detail: None,
-                    fix: Some("sudo apt-get install -y iproute2".into()),
-                });
-            }
-            Some(ip_path) => {
-                let mut cmd = Command::new(&ip_path);
-                cmd.arg("-V");
-                match run_bounded(&mut cmd, Duration::from_secs(2), None) {
-                    Ok(res) if res.status.is_some_and(|s| s.success()) => {
-                        checks.push(CheckResult {
-                            id: "ip_tool".into(),
-                            status: CheckStatus::Ok,
-                            summary: res.stdout.lines().next().unwrap_or("iproute2 present").trim().to_string(),
-                            detail: Some(ip_path.display().to_string()),
-                            fix: None,
-                        });
-                    }
-                    Ok(res) => {
-                        checks.push(CheckResult {
-                            id: "ip_tool".into(),
-                            status: CheckStatus::Fail,
-                            summary: format!("`ip -V` failed (timed_out={})", res.timed_out),
-                            detail: Some(res.stderr.trim().to_string()).filter(|s| !s.is_empty()),
-                            fix: Some("sudo apt-get install -y iproute2".into()),
-                        });
-                    }
-                    Err(e) => {
-                        checks.push(CheckResult {
-                            id: "ip_tool".into(),
-                            status: CheckStatus::Fail,
-                            summary: format!("cannot execute `ip`: {e}"),
-                            detail: None,
-                            fix: Some("sudo apt-get install -y iproute2".into()),
-                        });
-                    }
-                }
-            }
-        }
-
-        // 3. tun
+        // 2. tun
         let tun_fd = unsafe {
             libc::open(
                 c"/dev/net/tun".as_ptr(),
@@ -736,7 +695,7 @@ mod linux {
                 checks.push(CheckResult {
                     id: "namespaces".into(),
                     status: CheckStatus::Ok,
-                    summary: "userns, netns+utsns+tun, and mntns verified (ip -batch verified by --bench)".into(),
+                    summary: "userns, netns+utsns+tun+netlink, and mntns verified".into(),
                     detail: Some(res.stdout.trim().to_string()).filter(|s| !s.is_empty()),
                     fix: None,
                 });
@@ -1091,8 +1050,8 @@ mod linux {
 
         // 10. tools
         let wanted_tools = [
-            "loadgen", "ping", "traceroute", "iperf3", "tshark", "tcpdump", "capinfos", "dig",
-            "curl", "ss",
+            "loadgen", "ip", "ping", "traceroute", "iperf3", "tshark", "tcpdump", "capinfos",
+            "dig", "curl", "ss",
         ];
         let exe_dir = exe.parent();
         let mut present = Vec::new();
@@ -1137,7 +1096,7 @@ mod linux {
                     "capinfos" => Some("wireshark-common"),
                     "dig" => Some("dnsutils"),
                     "curl" => Some("curl"),
-                    "ss" => Some("iproute2"),
+                    "ip" | "ss" => Some("iproute2"),
                     _ => None,
                 })
                 .collect();
@@ -1309,12 +1268,12 @@ mod linux {
         (st.f_type as u64) == 0x6367_7270
     }
 
-    fn affinity_cpu_count() -> usize {
+    pub(crate) fn affinity_cpu_count() -> usize {
         let mut mask = [0u64; 16];
         if unsafe { libc::sched_getaffinity(0, (16 * 8) as _, mask.as_mut_ptr().cast()) } != 0 {
             return 1;
         }
-        mask.iter().map(|w| w.count_ones() as usize).sum()
+        mask.iter().map(|w| w.count_ones() as usize).sum::<usize>().max(1)
     }
 
     fn statvfs_avail(path: &Path) -> (Option<u64>, Option<u64>) {
@@ -1430,6 +1389,25 @@ mod linux {
         }
         if let Err(e) = std::fs::write("/proc/sys/net/ipv4/ip_forward", "0\n") {
             fail_stage("net_uts_tun", "/proc/sys/net/ipv4/ip_forward", &e);
+        }
+        if let Err(e) = crate::netlink::configure_machine_net(
+            "netsim-probe",
+            "tun0",
+            &[([10, 0, 0, 1], 24)],
+            1500,
+            &crate::netlink::CancelCtx::probe(Duration::from_secs(3)),
+        ) {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": false,
+                    "stage": "net_uts_tun",
+                    "op": e.op,
+                    "errno": e.errno.unwrap_or(0),
+                    "error": e.to_string(),
+                })
+            );
+            std::process::exit(1);
         }
         drop(tun);
 
@@ -1930,11 +1908,20 @@ mod linux {
             }
             if let Ok(cg_txt) = std::fs::read_to_string("/proc/self/cgroup") {
                 if let Some(rel) = cg_txt.lines().find_map(|l| l.strip_prefix("0::")) {
-                    let cg_sim = Path::new("/sys/fs/cgroup")
+                    let netsim_cg = Path::new("/sys/fs/cgroup")
                         .join(rel.trim_start_matches('/'))
-                        .join("netsim")
-                        .join(&self.sim);
-                    cleanup_cgroup_tree(&cg_sim);
+                        .join("netsim");
+                    let prefix = format!("{}-", self.sim);
+                    if let Ok(entries) = std::fs::read_dir(&netsim_cg) {
+                        for e in entries.flatten() {
+                            if e.file_name().to_string_lossy().starts_with(&prefix) {
+                                let p = e.path();
+                                if p.is_dir() {
+                                    cleanup_cgroup_tree(&p);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if sim_dir.exists() {
@@ -2139,9 +2126,11 @@ mod linux {
         if info_v.get("sim").and_then(|v| v.as_str()) != Some(sim.as_str()) {
             return Err(format!("info.sim mismatch: {info_v}"));
         }
-        if info_v.get("run_id").and_then(|v| v.as_str()).is_none_or(str::is_empty) {
-            return Err(format!("info.run_id missing: {info_v}"));
-        }
+        let run_id = info_v
+            .get("run_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("info.run_id missing: {info_v}"))?;
         let info_pid = info_v
             .get("pid")
             .and_then(|v| v.as_i64())
@@ -2158,7 +2147,7 @@ mod linux {
                     Path::new("/sys/fs/cgroup")
                         .join(rel.trim_start_matches('/'))
                         .join("netsim")
-                        .join(&sim),
+                        .join(format!("{sim}-{run_id}")),
                 );
             }
         }
