@@ -827,10 +827,14 @@
       }
 
       const titleTip = svg("title");
-      titleTip.textContent = n.name;
+      const nicTip = (!isSw && n.nics && n.nics.length > 0)
+        ? "\n" + n.nics.map((nic) => nic.name + ": " + nic.ips.join(", ") + " (mtu " + nic.mtu + ")").join("\n")
+        : "";
+      titleTip.textContent = n.name + (!isSw && n.ip_forward ? " [FWD]" : "") + nicTip;
       g.appendChild(titleTip);
 
-      const maxChars = maxTierWidth > 16 ? 12 : 16;
+      const baseChars = maxTierWidth > 16 ? 12 : 16;
+      const maxChars = (!isSw && n.ip_forward) ? Math.max(7, baseChars - 4) : baseChars;
       const shortName =
         n.name.length > maxChars
           ? n.name.slice(0, 4) + "…" + n.name.slice(-(maxChars - 5))
@@ -846,7 +850,36 @@
       label.textContent = shortName;
       g.appendChild(label);
 
-      const subText = isSw ? (n.infra_ip || "switch") : (n.ips[0] ? n.ips[0].split("/")[0] : "host");
+      if (!isSw && n.ip_forward) {
+        const fwdRect = svg("rect", {
+          x: nodeW - 31,
+          y: 6,
+          width: 25,
+          height: 13,
+          rx: 3,
+          fill: "rgb(56 189 248 / 0.16)",
+          stroke: "rgb(56 189 248 / 0.5)",
+          "stroke-width": "0.8",
+        });
+        const fwdText = svg("text", {
+          x: nodeW - 18.5,
+          y: 15.5,
+          fill: "#38bdf8",
+          "font-size": "8.5",
+          "font-weight": "700",
+          "text-anchor": "middle",
+          "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
+        });
+        fwdText.textContent = "FWD";
+        g.appendChild(fwdRect);
+        g.appendChild(fwdText);
+      }
+
+      const subText = isSw
+        ? (n.infra_ip || "switch")
+        : (n.nics && n.nics.length > 1
+            ? n.nics.length + " NICs · " + (n.ips[0] ? n.ips[0].split("/")[0] : "")
+            : (n.ips[0] ? n.ips[0].split("/")[0] : "host"));
       const sub = svg("text", {
         x: 23,
         y: 33,
@@ -1042,12 +1075,18 @@
     return { card, badge, sub, vRate, vPps, vUtil, vQueue, srArea, srPoly, srPeak, sqArea, sqPoly, sqPeak, dropsLine, impLine };
   }
 
+  function fmtEndpoint(name, nic) {
+    return nic ? name + ":" + nic : name;
+  }
+
   function buildLinkInspector(link) {
     while (inspectorEl.firstChild) inspectorEl.removeChild(inspectorEl.firstChild);
 
+    const aLabel = fmtEndpoint(link.a_name, link.a_nic);
+    const bLabel = fmtEndpoint(link.b_name, link.b_nic);
     const headCard = el("div", "card");
     const hRow = el("div", "card-head");
-    hRow.appendChild(el("span", "row-name", link.a_name + " <-> " + link.b_name));
+    hRow.appendChild(el("span", "row-name", aLabel + " <-> " + bLabel));
     const backBtn = el("button", "btn", "Overview");
     backBtn.type = "button";
     backBtn.addEventListener("click", function () {
@@ -1057,8 +1096,8 @@
     headCard.appendChild(hRow);
     inspectorEl.appendChild(headCard);
 
-    const dirAb = buildDirCard(link.a_name + " -> " + link.b_name);
-    const dirBa = buildDirCard(link.b_name + " -> " + link.a_name);
+    const dirAb = buildDirCard(aLabel + " -> " + bLabel);
+    const dirBa = buildDirCard(bLabel + " -> " + aLabel);
     inspectorEl.appendChild(dirAb.card);
     inspectorEl.appendChild(dirBa.card);
 
@@ -1120,9 +1159,26 @@
         const item = el("div", "row-item");
         const left = el("div", "row-main");
         left.appendChild(el("span", "row-name", mn.name));
-        left.appendChild(el("span", "row-sub", mn.ips.join(", ")));
+        if (mn.nics && mn.nics.length > 1) {
+          for (const nic of mn.nics) {
+            left.appendChild(el("span", "row-sub", nic.name + ": " + nic.ips.join(", ") + " (mtu " + nic.mtu + ")"));
+          }
+        } else {
+          left.appendChild(el("span", "row-sub", mn.ips.join(", ")));
+        }
         item.appendChild(left);
-        item.appendChild(el("span", "badge " + st, st));
+        const badges = el("div");
+        badges.style.display = "inline-flex";
+        badges.style.gap = "4px";
+        badges.style.alignItems = "center";
+        if (mn.ip_forward) {
+          const fwd = el("span", "badge", "FWD");
+          fwd.style.color = "var(--cyan)";
+          fwd.style.borderColor = "rgb(56 189 248 / 0.4)";
+          badges.appendChild(fwd);
+        }
+        badges.appendChild(el("span", "badge " + st, st));
+        item.appendChild(badges);
         overviewRefs.machList.appendChild(item);
       }
 
@@ -1143,7 +1199,9 @@
         const item = el("div", "row-item clickable");
         item.addEventListener("click", function () { selectLink(r.l.id); });
         const left = el("div", "row-main");
-        left.appendChild(el("span", "row-name", r.l.a_name + " <-> " + r.l.b_name));
+        left.appendChild(
+          el("span", "row-name", fmtEndpoint(r.l.a_name, r.l.a_nic) + " <-> " + fmtEndpoint(r.l.b_name, r.l.b_nic))
+        );
         const subStr = fmtRate(r.pa ? r.pa.rate_bps : 0) + " / " + fmtRate(r.pb ? r.pb.rate_bps : 0);
         left.appendChild(el("span", "row-sub", subStr));
         item.appendChild(left);

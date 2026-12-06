@@ -8,6 +8,13 @@ use crate::Res;
 use crate::topo::{NodeKind, Topology, fmt_ip, parse_duration};
 
 #[derive(Debug, Clone, serde::Serialize)]
+pub struct TopoNicJson {
+    pub name: String,
+    pub ips: Vec<String>,
+    pub mtu: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct TopoNodeJson {
     pub id: usize,
     pub name: String,
@@ -16,6 +23,8 @@ pub struct TopoNodeJson {
     pub order: usize,
     pub ips: Vec<String>,
     pub infra_ip: Option<String>,
+    pub ip_forward: bool,
+    pub nics: Vec<TopoNicJson>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -25,6 +34,8 @@ pub struct TopoLinkJson {
     pub b_id: usize,
     pub a_name: String,
     pub b_name: String,
+    pub a_nic: Option<String>,
+    pub b_nic: Option<String>,
     pub port_ab_id: usize,
     pub port_ba_id: usize,
     pub port_ab_name: String,
@@ -49,8 +60,9 @@ pub struct TopologyJson {
 
 /// Deterministic tier assignment:
 /// - Generator nodes (`tier = Some(t)`) keep `t as u32`.
-/// - Manual nodes get unweighted undirected BFS distance `d` from all machines (`NodeKind::Machine`),
-///   assigned `bottom_tier - d` where `bottom_tier = max(max_gen_tier, max_manual_dist)`.
+/// - Manual nodes get unweighted undirected BFS distance `d` seeded from non-forwarding machines
+///   (`!ip_forward`), plus router-only manual components seeded at `dist = 0`, assigned
+///   `bottom_tier - d` where `bottom_tier = max(max_gen_tier, max_manual_dist)`.
 /// - Disconnected manual switches (`bfs_dist == None`) are placed on tier `0`.
 pub fn compute_tiers(topo: &Topology) -> Vec<u32> {
     let n = topo.nodes.len();
@@ -62,9 +74,11 @@ pub fn compute_tiers(topo: &Topology) -> Vec<u32> {
     let mut dist: Vec<Option<u32>> = vec![None; n];
     let mut q = VecDeque::new();
     for (nid, node) in topo.nodes.iter().enumerate() {
-        if matches!(node.kind, NodeKind::Machine(_)) {
-            dist[nid] = Some(0);
-            q.push_back(nid);
+        if let NodeKind::Machine(mid) = node.kind {
+            if !topo.machines[mid].ip_forward {
+                dist[nid] = Some(0);
+                q.push_back(nid);
+            }
         }
     }
     while let Some(u) = q.pop_front() {
@@ -73,6 +87,39 @@ pub fn compute_tiers(topo: &Topology) -> Vec<u32> {
             if dist[v].is_none() {
                 dist[v] = Some(next_d);
                 q.push_back(v);
+            }
+        }
+    }
+
+    // Seed any manual connected component containing ONLY forwarding machines at dist = 0.
+    let mut seen_extra = vec![false; n];
+    for start in 0..n {
+        if dist[start].is_some() || seen_extra[start] {
+            continue;
+        }
+        if !matches!(topo.nodes[start].kind, NodeKind::Machine(_)) || topo.nodes[start].tier.is_some() {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut cq = VecDeque::new();
+        seen_extra[start] = true;
+        cq.push_back(start);
+        let mut only_manual_routers = true;
+        while let Some(u) = cq.pop_front() {
+            comp.push(u);
+            if topo.nodes[u].is_switch() || topo.nodes[u].tier.is_some() || dist[u].is_some() {
+                only_manual_routers = false;
+            }
+            for &v in &adj[u] {
+                if !seen_extra[v] {
+                    seen_extra[v] = true;
+                    cq.push_back(v);
+                }
+            }
+        }
+        if only_manual_routers {
+            for u in comp {
+                dist[u] = Some(0);
             }
         }
     }
@@ -111,20 +158,31 @@ impl TopologyJson {
             let tier = tiers[nid];
             let order = *tier_counts.get(&tier).unwrap_or(&0);
             tier_counts.insert(tier, order + 1);
-            let (kind, ips, infra_ip) = match n.kind {
-                NodeKind::Machine(mid) => (
-                    "machine",
-                    topo.machines[mid]
-                        .ips
+            let (kind, ips, infra_ip, ip_forward, nics) = match n.kind {
+                NodeKind::Machine(mid) => {
+                    let m = &topo.machines[mid];
+                    let ips = m
+                        .nics
                         .iter()
-                        .map(|(ip, p)| format!("{}/{p}", fmt_ip(*ip)))
-                        .collect(),
-                    None,
-                ),
+                        .flat_map(|nic| nic.ips.iter().map(|(ip, p)| format!("{}/{p}", fmt_ip(*ip))))
+                        .collect();
+                    let nics = m
+                        .nics
+                        .iter()
+                        .map(|nic| TopoNicJson {
+                            name: nic.name.clone(),
+                            ips: nic.ips.iter().map(|(ip, p)| format!("{}/{p}", fmt_ip(*ip))).collect(),
+                            mtu: nic.mtu,
+                        })
+                        .collect();
+                    ("machine", ips, None, m.ip_forward, nics)
+                }
                 NodeKind::Switch(sid) => (
                     "switch",
                     Vec::new(),
                     Some(fmt_ip(topo.switches[sid].infra_ip)),
+                    false,
+                    Vec::new(),
                 ),
             };
             nodes.push(TopoNodeJson {
@@ -135,6 +193,8 @@ impl TopologyJson {
                 order,
                 ips,
                 infra_ip,
+                ip_forward,
+                nics,
             });
         }
 
@@ -146,6 +206,12 @@ impl TopologyJson {
         }
         let mut pair_seen: BTreeMap<(usize, usize), usize> = BTreeMap::new();
         let mut links = Vec::with_capacity(topo.links.len());
+        let nic_name = |nid: usize, nic_opt: Option<usize>| -> Option<String> {
+            match (topo.nodes[nid].kind, nic_opt) {
+                (NodeKind::Machine(mid), Some(nic_idx)) => Some(topo.machines[mid].nics[nic_idx].name.clone()),
+                _ => None,
+            }
+        };
         for l in &topo.links {
             let key = (l.a_node.min(l.b_node), l.a_node.max(l.b_node));
             let parallel_total = pair_totals[&key];
@@ -159,6 +225,8 @@ impl TopologyJson {
                 b_id: l.b_node,
                 a_name: topo.nodes[l.a_node].name.clone(),
                 b_name: topo.nodes[l.b_node].name.clone(),
+                a_nic: nic_name(l.a_node, l.a_nic),
+                b_nic: nic_name(l.b_node, l.b_nic),
                 port_ab_id: l.port_ab,
                 port_ba_id: l.port_ba,
                 port_ab_name: pab.name.clone(),
@@ -1293,6 +1361,226 @@ between = ["s5", "m2"]
         assert_eq!(td_of("s3"), 0);
         assert_eq!(td_of("m1"), 3);
         assert_eq!(td_of("m2"), 3);
+
+        // 5. Router topologies: a -- fw -- b, a -- sw1 -- fw -- sw2 -- b, router-only component, spine_leaf + manual router
+        let t_fw_direct = Topology::parse_str(
+            "fw_dir.toml",
+            r#"
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.1.2/24"
+[[node]]
+name = "fw"
+kind = "machine"
+ip_forward = true
+  [[node.nic]]
+  name = "eth0"
+  ip = "10.0.1.1/24"
+  [[node.nic]]
+  name = "eth1"
+  ip = "10.0.2.1/24"
+[[node]]
+name = "b"
+kind = "machine"
+ip = "10.0.2.2/24"
+[[link]]
+between = ["a", "fw:eth0"]
+[[link]]
+between = ["fw:eth1", "b"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(compute_tiers(&t_fw_direct), vec![1, 0, 1]);
+
+        let t_fw_sw = Topology::parse_str(
+            "fw_sw.toml",
+            r#"
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.1.2/24"
+[[node]]
+name = "sw1"
+kind = "switch"
+[[node]]
+name = "fw"
+kind = "machine"
+ip_forward = true
+  [[node.nic]]
+  name = "eth0"
+  ip = "10.0.1.1/24"
+  [[node.nic]]
+  name = "eth1"
+  ip = "10.0.2.1/24"
+[[node]]
+name = "sw2"
+kind = "switch"
+[[node]]
+name = "b"
+kind = "machine"
+ip = "10.0.2.2/24"
+[[node]]
+name = "r_iso1"
+kind = "machine"
+ip_forward = true
+ip = "10.0.9.1/24"
+[[node]]
+name = "r_iso2"
+kind = "machine"
+ip_forward = true
+ip = "10.0.9.2/24"
+[[link]]
+between = ["a", "sw1"]
+[[link]]
+between = ["sw1", "fw:eth0"]
+[[link]]
+between = ["fw:eth1", "sw2"]
+[[link]]
+between = ["sw2", "b"]
+[[link]]
+between = ["r_iso1", "r_iso2"]
+"#,
+        )
+        .unwrap();
+        let tiers_sw = compute_tiers(&t_fw_sw);
+        let ts_of = |name: &str| tiers_sw[t_fw_sw.node_by_name[name]];
+        assert_eq!(ts_of("fw"), 0);
+        assert_eq!(ts_of("sw1"), 1);
+        assert_eq!(ts_of("sw2"), 1);
+        assert_eq!(ts_of("a"), 2);
+        assert_eq!(ts_of("b"), 2);
+        // Disconnected router-only component seeded at dist=0 -> bottom tier 2
+        assert_eq!(ts_of("r_iso1"), 2);
+        assert_eq!(ts_of("r_iso2"), 2);
+
+        let t_sl_fw = Topology::parse_str(
+            "sl_fw.toml",
+            r#"
+[[spine_leaf]]
+name = "dc"
+spines = 1
+leaves = 1
+hosts_per_leaf = 1
+subnet = "10.0.0.0/16"
+[[node]]
+name = "gw"
+kind = "machine"
+ip_forward = true
+  [[node.nic]]
+  name = "eth0"
+  ip = "10.1.0.1/24"
+  [[node.nic]]
+  name = "eth1"
+  ip = "10.2.0.1/24"
+[[link]]
+between = ["gw:eth0", "dc.spine-1"]
+"#,
+        )
+        .unwrap();
+        let tj_sl_fw = TopologyJson::from_topology(&t_sl_fw, "r", None);
+        let tsf_of = |name: &str| tj_sl_fw.nodes.iter().find(|n| n.name == name).unwrap().tier;
+        assert_eq!(tsf_of("dc.spine-1"), 0);
+        assert_eq!(tsf_of("dc.leaf-1"), 1);
+        assert_eq!(tsf_of("dc.leaf-1.host-1"), 2);
+        assert_eq!(tsf_of("gw"), 0);
+        let gw_node = tj_sl_fw.nodes.iter().find(|n| n.name == "gw").unwrap();
+        assert!(gw_node.ip_forward);
+        assert_eq!(gw_node.nics.len(), 2);
+        let gw_link = tj_sl_fw.links.iter().find(|l| l.a_name == "gw").unwrap();
+        assert_eq!(gw_link.a_nic.as_deref(), Some("eth0"));
+        assert_eq!(gw_link.b_nic, None);
+    }
+
+    #[test]
+    fn stats_json_from_dual_nic_same_switch_parses_in_watch() {
+        let stats_json = serde_json::json!({
+            "run_id": "run-m8",
+            "reset_gen": 0,
+            "elapsed_ns": 2_000_000_000u64,
+            "ports": {
+                "fw->sw1#0": {
+                    "port_id": 0,
+                    "bw_bps": 1_000_000_000u64,
+                    "buffer_bytes": 512_000u64,
+                    "backlog_bytes": 0u64,
+                    "serialized_wire_bytes": 10_000u64,
+                    "serialized_pkts": 10u64,
+                    "busy_ns": 80_000u64,
+                    "down": false,
+                    "src": "fw",
+                    "dst": "sw1",
+                    "src_nic": "eth0",
+                    "dst_nic": null
+                },
+                "sw1->fw#0": {
+                    "port_id": 1,
+                    "bw_bps": 1_000_000_000u64,
+                    "buffer_bytes": 512_000u64,
+                    "backlog_bytes": 0u64,
+                    "serialized_wire_bytes": 10_000u64,
+                    "serialized_pkts": 10u64,
+                    "busy_ns": 80_000u64,
+                    "down": false,
+                    "src": "sw1",
+                    "dst": "fw",
+                    "src_nic": null,
+                    "dst_nic": "eth0"
+                },
+                "fw->sw1#1": {
+                    "port_id": 2,
+                    "bw_bps": 1_000_000_000u64,
+                    "buffer_bytes": 512_000u64,
+                    "backlog_bytes": 0u64,
+                    "serialized_wire_bytes": 20_000u64,
+                    "serialized_pkts": 20u64,
+                    "busy_ns": 160_000u64,
+                    "down": false,
+                    "src": "fw",
+                    "dst": "sw1",
+                    "src_nic": "eth1",
+                    "dst_nic": null
+                },
+                "sw1->fw#1": {
+                    "port_id": 3,
+                    "bw_bps": 1_000_000_000u64,
+                    "buffer_bytes": 512_000u64,
+                    "backlog_bytes": 0u64,
+                    "serialized_wire_bytes": 20_000u64,
+                    "serialized_pkts": 20u64,
+                    "busy_ns": 160_000u64,
+                    "down": false,
+                    "src": "sw1",
+                    "dst": "fw",
+                    "src_nic": null,
+                    "dst_nic": "eth1"
+                }
+            },
+            "machines": {
+                "fw": {
+                    "state": "running",
+                    "ip_forward": true,
+                    "nics": [
+                        { "name": "eth0", "ips": ["10.0.1.1/24"], "mtu": 1500, "link": "fw->sw1#0" },
+                        { "name": "eth1", "ips": ["10.0.2.1/24"], "mtu": 1500, "link": "fw->sw1#1" }
+                    ]
+                }
+            },
+            "faults": { "active": 0 },
+            "lateness": { "samples": 0, "p50_ns": null, "p99_ns": null, "max_ns": null },
+            "tun_write": { "samples": 0, "p50_ns": null, "p99_ns": null, "max_ns": null },
+            "pcap": { "active_taps": 0, "dropped": 0 },
+            "inflight_pkts": 0,
+            "inflight_bytes": 0
+        });
+        let (sample, names) = RawStatsSample::from_stats_json(&stats_json).unwrap();
+        assert_eq!(names, vec!["fw->sw1#0", "sw1->fw#0", "fw->sw1#1", "sw1->fw#1"]);
+        assert_eq!(sample.machines, vec!["running"]);
+        let mut sampler = StatsSamplerState::new();
+        let frame = sampler.step(&sample);
+        let txt = format_watch_frame("m8", &frame, &names, false);
+        assert!(txt.contains("fw->sw1#0"));
+        assert!(txt.contains("fw->sw1#1"));
     }
 
     #[test]

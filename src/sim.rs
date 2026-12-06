@@ -13,7 +13,7 @@ use crate::packet::{
 };
 use crate::pcap::{PcapSink, TapSend, split_wall_ts, validate_snaplen};
 use crate::port::{EnqueueOutcome, JitterDist, LossModel, MonoTime, Port};
-use crate::route::{self, RoutingTable};
+use crate::route::{self, RouteDest, RoutingTable};
 use crate::scenario::{
     FaultSpec, LossSpec, MAX_SCENARIO_EVENTS, ScenarioAction, ScenarioEvent, validate_fault_spec,
     validate_scenario_events,
@@ -104,7 +104,7 @@ impl LifecycleOps for NoopLifecycleOps {
 pub enum ActiveFaultKind {
     Down { link_id: usize },
     Flap { link_id: usize, up_ns: u64, down_ns: u64, currently_down: bool, phase_seq: u64 },
-    Isolate { mid: usize, link_id: usize },
+    Isolate { mid: usize, link_ids: Vec<usize> },
     Delay { link_id: usize, ports: Vec<usize>, add_ns: u64 },
     Jitter { link_id: usize, ports: Vec<usize>, add_ns: u64, dist: Option<JitterDist>, corr: Option<f64> },
     Throttle { link_id: usize, ports: Vec<usize>, bw_bps: u64 },
@@ -143,11 +143,17 @@ impl ActiveFaultKind {
     fn affected_ports(&self, topo: &Topology) -> Vec<usize> {
         match self {
             ActiveFaultKind::Down { link_id }
-            | ActiveFaultKind::Flap { link_id, .. }
-            | ActiveFaultKind::Isolate { link_id, .. } => {
+            | ActiveFaultKind::Flap { link_id, .. } => {
                 let l = &topo.links[*link_id];
                 vec![l.port_ab, l.port_ba]
             }
+            ActiveFaultKind::Isolate { link_ids, .. } => link_ids
+                .iter()
+                .flat_map(|&lid| {
+                    let l = &topo.links[lid];
+                    [l.port_ab, l.port_ba]
+                })
+                .collect(),
             ActiveFaultKind::Delay { ports, .. }
             | ActiveFaultKind::Jitter { ports, .. }
             | ActiveFaultKind::Throttle { ports, .. }
@@ -177,6 +183,7 @@ pub struct FaultApplyResult {
     pub id: u64,
     pub kind: &'static str,
     pub link_id: Option<usize>,
+    pub link_ids: Vec<usize>,
     pub port_ids: Vec<usize>,
     pub machine_id: Option<usize>,
     pub changed: bool,
@@ -231,14 +238,15 @@ pub struct SwitchStats {
 }
 
 pub enum SimEvent<C> {
-    Ingress { mid: usize, machine_epoch: u64, pkt: Vec<u8> },
+    Ingress { mid: usize, nic_idx: usize, machine_epoch: u64, pkt: Vec<u8> },
     Arrive {
         node: usize,
         pkt: Vec<u8>,
         port_check: Option<(usize, u64)>,
         dst_check: Option<(usize, u64)>,
+        hop_check: Option<(usize, u64)>,
     },
-    LocalDeliver { src_port: usize, dst_mid: usize, machine_epoch: u64, at: MonoTime, pkt: Vec<u8> },
+    LocalDeliver { src_port: usize, dst_mid: usize, dst_nic: usize, machine_epoch: u64, at: MonoTime, pkt: Vec<u8> },
     Reconverge { route_epoch: u64 },
     FlapToggle { fault_id: u64, phase_seq: u64 },
     FaultExpire { fault_id: u64 },
@@ -276,7 +284,7 @@ pub enum DeliverKind {
 
 pub enum StepOutcome<C> {
     None,
-    DeliverTun { mid: usize, at: MonoTime, pkt: Vec<u8>, kind: DeliverKind },
+    DeliverTun { mid: usize, nic_idx: usize, at: MonoTime, pkt: Vec<u8>, kind: DeliverKind },
     Control { req: C, at: MonoTime },
 }
 
@@ -289,6 +297,7 @@ pub enum WriteOutcome {
 pub struct Sim<C> {
     pub topo: Topology,
     pub ports: Vec<Port>,
+    pub dests: Vec<RouteDest>,
     pub routes: RoutingTable,
     pub switch_salts: Vec<[u64; 2]>,
     pub machine_stats: Vec<MachineStats>,
@@ -344,7 +353,8 @@ impl<C> Sim<C> {
             })
             .collect();
         let port_route_down = vec![false; ports.len()];
-        let routes = route::compute(&topo.nodes, &topo.ports, &port_route_down);
+        let dests = route::build_dests(&topo);
+        let routes = route::compute(&topo.nodes, &topo.ports, &dests, &port_route_down);
         let switch_salts: Vec<[u64; 2]> = (0..topo.switches.len())
             .map(|sid| {
                 let mut seed = [0u8; 32];
@@ -362,6 +372,7 @@ impl<C> Sim<C> {
         Sim {
             topo,
             ports,
+            dests,
             routes,
             switch_salts,
             machine_stats,
@@ -422,11 +433,11 @@ impl<C> Sim<C> {
         self.max_heap_len = self.max_heap_len.max(self.heap.len());
     }
 
-    pub fn enqueue_ingress(&mut self, mid: usize, pkt: Vec<u8>, at: MonoTime) {
+    pub fn enqueue_ingress(&mut self, mid: usize, nic_idx: usize, pkt: Vec<u8>, at: MonoTime) {
         let len = pkt.len() as u64;
         self.machine_stats[mid].rx_pkts += 1;
         self.machine_stats[mid].rx_bytes += len;
-        let out_pid = self.topo.machine_out_port[mid];
+        let out_pid = self.topo.machines[mid].nics[nic_idx].out_port;
         if let Some(pid) = out_pid {
             self.ports[pid].stats.rx_pkts += 1;
             self.ports[pid].stats.rx_bytes += len;
@@ -435,7 +446,7 @@ impl<C> Sim<C> {
             && self.inflight_pkts < self.topo.limits.max_inflight_pkts
         {
             let machine_epoch = self.machine_epoch[mid];
-            self.push(SimEvent::Ingress { mid, machine_epoch, pkt }, at);
+            self.push(SimEvent::Ingress { mid, nic_idx, machine_epoch, pkt }, at);
         } else {
             self.machine_stats[mid].drop_overload += 1;
             if let Some(pid) = out_pid {
@@ -474,14 +485,14 @@ impl<C> Sim<C> {
     ) -> StepOutcome<C> {
         let at = item.at;
         match item.ev {
-            SimEvent::Ingress { mid, machine_epoch, pkt } => {
-                self.ingress(mid, machine_epoch, pkt, at);
+            SimEvent::Ingress { mid, nic_idx, machine_epoch, pkt } => {
+                self.ingress(mid, nic_idx, machine_epoch, pkt, at);
                 StepOutcome::None
             }
-            SimEvent::Arrive { node, pkt, port_check, dst_check } => {
-                self.arrive(node, pkt, at, port_check, dst_check)
+            SimEvent::Arrive { node, pkt, port_check, dst_check, hop_check } => {
+                self.arrive(node, pkt, at, port_check, dst_check, hop_check)
             }
-            SimEvent::LocalDeliver { src_port, dst_mid, machine_epoch, at: deliver_at, pkt } => {
+            SimEvent::LocalDeliver { src_port, dst_mid, dst_nic, machine_epoch, at: deliver_at, pkt } => {
                 if matches!(self.machine_state[dst_mid], MachineState::Crashing | MachineState::Crashed)
                     || self.machine_epoch[dst_mid] != machine_epoch
                 {
@@ -490,6 +501,7 @@ impl<C> Sim<C> {
                 } else {
                     StepOutcome::DeliverTun {
                         mid: dst_mid,
+                        nic_idx: dst_nic,
                         at: deliver_at,
                         pkt,
                         kind: DeliverKind::LocalIcmp { src_port },
@@ -728,17 +740,21 @@ impl<C> Sim<C> {
                             ]),
                         );
                     }
-                    ActiveFaultKind::Isolate { mid, link_id } => {
-                        let link = &self.topo.links[*link_id];
+                    ActiveFaultKind::Isolate { mid, link_ids } => {
                         obj.insert("machine".into(), json!(self.topo.machines[*mid].name));
-                        obj.insert("link_id".into(), json!(link_id));
-                        obj.insert(
-                            "ports".into(),
-                            json!([
-                                self.ports[link.port_ab].name,
-                                self.ports[link.port_ba].name,
-                            ]),
-                        );
+                        obj.insert("link_id".into(), json!(link_ids.first().copied()));
+                        obj.insert("link_ids".into(), json!(link_ids));
+                        let pnames: Vec<&str> = link_ids
+                            .iter()
+                            .flat_map(|&lid| {
+                                let link = &self.topo.links[lid];
+                                [
+                                    self.ports[link.port_ab].name.as_str(),
+                                    self.ports[link.port_ba].name.as_str(),
+                                ]
+                            })
+                            .collect();
+                        obj.insert("ports".into(), json!(pnames));
                     }
                     ActiveFaultKind::Delay { link_id, ports, .. }
                     | ActiveFaultKind::Jitter { link_id, ports, .. }
@@ -838,6 +854,7 @@ impl<C> Sim<C> {
                         id,
                         kind: kind_str,
                         link_id: Some(link_id),
+                        link_ids: vec![link_id],
                         port_ids,
                         machine_id: None,
                         changed: data_changed,
@@ -856,6 +873,7 @@ impl<C> Sim<C> {
                     id,
                     kind: kind_str,
                     link_id: Some(link_id),
+                    link_ids: vec![link_id],
                     port_ids,
                     machine_id: None,
                     changed: data_changed || !matches!(self.active_faults.last().unwrap().kind, ActiveFaultKind::Down { .. }),
@@ -863,11 +881,12 @@ impl<C> Sim<C> {
                     reconverge_in_ns: route_changed.then_some(self.topo.reconverge_ns),
                 })
             }
-            ResolvedFault::Isolate { mid, link_id, port_ids } => {
+            ResolvedFault::Isolate { mid, link_ids, port_ids } => {
                 let id = self.alloc_fault_id();
+                let first_link = link_ids.first().copied();
                 self.active_faults.push(ActiveFault {
                     id,
-                    kind: ActiveFaultKind::Isolate { mid, link_id },
+                    kind: ActiveFaultKind::Isolate { mid, link_ids: link_ids.clone() },
                     created_at: at,
                     expires_at,
                 });
@@ -879,7 +898,8 @@ impl<C> Sim<C> {
                 Ok(FaultApplyResult {
                     id,
                     kind: "isolate",
-                    link_id: Some(link_id),
+                    link_id: first_link,
+                    link_ids,
                     port_ids,
                     machine_id: Some(mid),
                     changed: data_changed,
@@ -902,6 +922,7 @@ impl<C> Sim<C> {
                     id,
                     kind: "partition",
                     link_id: None,
+                    link_ids: Vec::new(),
                     port_ids: Vec::new(),
                     machine_id: None,
                     changed: true,
@@ -1072,10 +1093,17 @@ impl<C> Sim<C> {
                     .machine_by_name
                     .get(machine)
                     .ok_or_else(|| format!("unknown machine '{machine}'"))?;
-                let link_id = self.topo.machine_link[mid]
-                    .ok_or_else(|| format!("machine '{machine}' has no link to isolate"))?;
-                let l = &self.topo.links[link_id];
-                Ok(ResolvedFault::Isolate { mid, link_id, port_ids: vec![l.port_ab, l.port_ba] })
+                let link_ids = self.topo.machine_links(mid);
+                if link_ids.is_empty() {
+                    return Err(format!("machine '{machine}' has no link to isolate"));
+                }
+                let mut port_ids = Vec::with_capacity(link_ids.len() * 2);
+                for &lid in &link_ids {
+                    let l = &self.topo.links[lid];
+                    port_ids.push(l.port_ab);
+                    port_ids.push(l.port_ba);
+                }
+                Ok(ResolvedFault::Isolate { mid, link_ids, port_ids })
             }
             FaultSpec::Pause { machine } => {
                 if !ops.has_cgroups() {
@@ -1162,6 +1190,7 @@ impl<C> Sim<C> {
             id,
             kind: "pause",
             link_id: None,
+            link_ids: Vec::new(),
             port_ids: Vec::new(),
             machine_id: Some(mid),
             changed,
@@ -1212,6 +1241,7 @@ impl<C> Sim<C> {
             id,
             kind: "crash",
             link_id: None,
+            link_ids: Vec::new(),
             port_ids: Vec::new(),
             machine_id: Some(mid),
             changed: true,
@@ -1692,9 +1722,11 @@ impl<C> Sim<C> {
                         eff_route_down = true;
                     }
                 }
-                ActiveFaultKind::Isolate { link_id, .. } => {
-                    let link = &self.topo.links[*link_id];
-                    if pid == link.port_ab || pid == link.port_ba {
+                ActiveFaultKind::Isolate { link_ids, .. } => {
+                    if link_ids.iter().any(|&lid| {
+                        let link = &self.topo.links[lid];
+                        pid == link.port_ab || pid == link.port_ba
+                    }) {
                         eff_down = true;
                     }
                 }
@@ -1799,7 +1831,7 @@ impl<C> Sim<C> {
             self.reconverge_superseded += 1;
             return;
         }
-        self.routes = route::compute(&self.topo.nodes, &self.topo.ports, &self.port_route_down);
+        self.routes = route::compute(&self.topo.nodes, &self.topo.ports, &self.dests, &self.port_route_down);
         self.applied_route_epoch = ev_epoch;
         self.route_version += 1;
         self.reconverge_applied += 1;
@@ -1822,12 +1854,31 @@ impl<C> Sim<C> {
     }
 
     fn dst_check_for(&self, dst_ip: [u8; 4]) -> Option<(usize, u64)> {
-        self.topo
-            .ip_to_machine
-            .get(&u32::from_be_bytes(dst_ip))
-            .map(|&dmid| (dmid, self.machine_epoch[dmid]))
+        self.topo.ip_to_machine(dst_ip).map(|dmid| {
+            let epoch = if matches!(self.machine_state[dmid], MachineState::Crashing | MachineState::Crashed) {
+                u64::MAX
+            } else {
+                self.machine_epoch[dmid]
+            };
+            (dmid, epoch)
+        })
     }
 
+    fn hop_check_for(&self, next_node: usize) -> Option<(usize, u64)> {
+        match self.topo.nodes[next_node].kind {
+            NodeKind::Machine(next_mid) => {
+                let epoch = if matches!(self.machine_state[next_mid], MachineState::Crashing | MachineState::Crashed) {
+                    u64::MAX
+                } else {
+                    self.machine_epoch[next_mid]
+                };
+                Some((next_mid, epoch))
+            }
+            NodeKind::Switch(_) => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn push_arrive_with_dup(
         &mut self,
         node: usize,
@@ -1837,9 +1888,10 @@ impl<C> Sim<C> {
         pkt: Vec<u8>,
         dup: Option<(MonoTime, Vec<u8>)>,
         dst_check: Option<(usize, u64)>,
+        hop_check: Option<(usize, u64)>,
     ) {
         self.push(
-            SimEvent::Arrive { node, pkt, port_check: Some((pid, epoch)), dst_check },
+            SimEvent::Arrive { node, pkt, port_check: Some((pid, epoch)), dst_check, hop_check },
             arrive,
         );
         if let Some((a2, dup_pkt)) = dup {
@@ -1852,6 +1904,7 @@ impl<C> Sim<C> {
                         pkt: dup_pkt,
                         port_check: Some((pid, epoch)),
                         dst_check,
+                        hop_check,
                     },
                     a2,
                 );
@@ -1861,14 +1914,14 @@ impl<C> Sim<C> {
         }
     }
 
-    fn ingress(&mut self, mid: usize, machine_epoch: u64, mut pkt: Vec<u8>, at: MonoTime) {
+    fn ingress(&mut self, mid: usize, nic_idx: usize, machine_epoch: u64, mut pkt: Vec<u8>, at: MonoTime) {
         if matches!(self.machine_state[mid], MachineState::Crashing | MachineState::Crashed)
             || self.machine_epoch[mid] != machine_epoch
         {
             self.machine_stats[mid].drop_crashed += 1;
             return;
         }
-        let out_pid = self.topo.machine_out_port[mid];
+        let out_pid = self.topo.machines[mid].nics[nic_idx].out_port;
         let meta = match parse_ipv4(&pkt) {
             Ok(m) => {
                 pkt.truncate(m.total_len);
@@ -1896,38 +1949,55 @@ impl<C> Sim<C> {
             }
             return;
         }
-        let dst_mid = self.topo.ip_to_machine.get(&u32::from_be_bytes(meta.dst)).copied();
-        if self.is_partitioned_mids(Some(mid), dst_mid) {
-            self.machine_stats[mid].drop_partition += 1;
-            return;
-        }
         let Some(pid) = out_pid else {
             self.machine_stats[mid].drop_no_route += 1;
             return;
         };
+        let src_mid = self.topo.ip_to_machine(meta.src);
+        let dst_mid = self.topo.ip_to_machine(meta.dst);
         let peer_nid = self.ports[pid].dst_node;
+        let peer_mid = match self.topo.nodes[peer_nid].kind {
+            NodeKind::Machine(m) => Some(m),
+            NodeKind::Switch(_) => None,
+        };
+        if self.is_partitioned_mids(Some(mid), dst_mid)
+            || self.is_partitioned_mids(src_mid, dst_mid)
+            || self.is_partitioned_mids(Some(mid), peer_mid)
+        {
+            self.machine_stats[mid].drop_partition += 1;
+            return;
+        }
+        if is_multicast(meta.dst)
+            || meta.dst == [255, 255, 255, 255]
+            || self.topo.broadcast_ips.contains(&meta.dst)
+        {
+            self.machine_stats[mid].drop_no_route += 1;
+            self.ports[pid].stats.drop_no_route += 1;
+            return;
+        }
         let router_ip = match self.topo.nodes[peer_nid].kind {
-            NodeKind::Switch(sid) => {
-                if is_multicast(meta.dst)
-                    || meta.dst == [255, 255, 255, 255]
-                    || self.topo.broadcast_ips.contains(&meta.dst)
-                {
+            NodeKind::Switch(sid) => self.topo.switches[sid].infra_ip,
+            NodeKind::Machine(pm) => {
+                let Some(peer_nic) = self.topo.ports[pid].dst_nic else {
+                    debug_assert!(false, "port {pid} to machine {pm} missing dst_nic");
                     self.machine_stats[mid].drop_no_route += 1;
                     self.ports[pid].stats.drop_no_route += 1;
                     return;
+                };
+                if !self.topo.machines[pm].ip_forward {
+                    if !self.topo.machines[pm].nics[peer_nic].has_ip(meta.dst) {
+                        self.machine_stats[mid].drop_no_route += 1;
+                        self.ports[pid].stats.drop_no_route += 1;
+                        return;
+                    }
+                    self.topo.legacy_router_ip
+                } else {
+                    self.topo.machines[pm].nics[peer_nic].primary_ip()
                 }
-                self.topo.switches[sid].infra_ip
-            }
-            NodeKind::Machine(peer_mid) => {
-                if !self.topo.machines[peer_mid].has_ip(meta.dst) {
-                    self.machine_stats[mid].drop_no_route += 1;
-                    self.ports[pid].stats.drop_no_route += 1;
-                    return;
-                }
-                self.topo.legacy_router_ip
             }
         };
-        let dst_check = dst_mid.map(|dmid| (dmid, self.machine_epoch[dmid]));
+        let dst_check = self.dst_check_for(meta.dst);
+        let hop_check = self.hop_check_for(peer_nid);
 
         match self.ports[pid].enqueue(
             &mut pkt,
@@ -1937,7 +2007,7 @@ impl<C> Sim<C> {
             &mut self.icmp_id,
         ) {
             EnqueueOutcome::Deliver { arrive, epoch, dup } => {
-                self.push_arrive_with_dup(peer_nid, pid, arrive, epoch, pkt, dup, dst_check);
+                self.push_arrive_with_dup(peer_nid, pid, arrive, epoch, pkt, dup, dst_check, hop_check);
             }
             EnqueueOutcome::IcmpError(icmp) => {
                 if self.inflight_bytes + icmp.len() as u64 <= self.max_inflight_bytes
@@ -1947,6 +2017,7 @@ impl<C> Sim<C> {
                         SimEvent::LocalDeliver {
                             src_port: pid,
                             dst_mid: mid,
+                            dst_nic: nic_idx,
                             machine_epoch: self.machine_epoch[mid],
                             at,
                             pkt: icmp,
@@ -1969,6 +2040,7 @@ impl<C> Sim<C> {
         at: MonoTime,
         port_check: Option<(usize, u64)>,
         dst_check: Option<(usize, u64)>,
+        hop_check: Option<(usize, u64)>,
     ) -> StepOutcome<C> {
         if let Some((pid, epoch)) = port_check {
             if self.ports[pid].epoch() != epoch {
@@ -1981,9 +2053,19 @@ impl<C> Sim<C> {
         }
         match self.topo.nodes[node].kind {
             NodeKind::Machine(mid) => {
-                if matches!(self.machine_state[mid], MachineState::Crashing | MachineState::Crashed)
-                    || matches!(dst_check, Some((dmid, depoch)) if dmid == mid && self.machine_epoch[mid] != depoch)
-                {
+                let crashed_or_stale = matches!(
+                    self.machine_state[mid],
+                    MachineState::Crashing | MachineState::Crashed
+                ) || matches!(
+                    hop_check,
+                    Some((hmid, hepoch)) if hmid == mid && self.machine_epoch[mid] != hepoch
+                ) || matches!(
+                    dst_check,
+                    Some((dmid, depoch))
+                        if self.machine_epoch[dmid] != depoch
+                            || matches!(self.machine_state[dmid], MachineState::Crashing | MachineState::Crashed)
+                );
+                if crashed_or_stale {
                     self.machine_stats[mid].drop_crashed += 1;
                     return StepOutcome::None;
                 }
@@ -1991,17 +2073,33 @@ impl<C> Sim<C> {
                     self.machine_stats[mid].drop_malformed += 1;
                     return StepOutcome::None;
                 };
-                if !self.topo.machines[mid].has_ip(meta.dst) {
+                let Some(nic_idx) = port_check.and_then(|(pid, _)| self.topo.ports[pid].dst_nic) else {
+                    debug_assert!(false, "machine arrive missing dst_nic");
+                    self.machine_stats[mid].drop_no_route += 1;
+                    return StepOutcome::None;
+                };
+                if is_multicast(meta.dst)
+                    || meta.dst == [255, 255, 255, 255]
+                    || self.topo.broadcast_ips.contains(&meta.dst)
+                {
                     self.machine_stats[mid].drop_no_route += 1;
                     return StepOutcome::None;
                 }
-                let src_mid = self.topo.ip_to_machine.get(&u32::from_be_bytes(meta.src)).copied();
-                if self.is_partitioned_mids(src_mid, Some(mid)) {
+                if !self.topo.machines[mid].ip_forward && !self.topo.machines[mid].nics[nic_idx].has_ip(meta.dst) {
+                    self.machine_stats[mid].drop_no_route += 1;
+                    return StepOutcome::None;
+                }
+                let src_mid = self.topo.ip_to_machine(meta.src);
+                let dst_mid = self.topo.ip_to_machine(meta.dst);
+                if self.is_partitioned_mids(src_mid, Some(mid))
+                    || (self.topo.machines[mid].ip_forward && self.is_partitioned_mids(src_mid, dst_mid))
+                {
                     self.machine_stats[mid].drop_partition += 1;
                     return StepOutcome::None;
                 }
                 StepOutcome::DeliverTun {
                     mid,
+                    nic_idx,
                     at,
                     pkt,
                     kind: DeliverKind::Transit { port: port_check.map(|(p, _)| p) },
@@ -2063,8 +2161,8 @@ impl<C> Sim<C> {
                 }
 
                 // Partition check before transit forwarding (silent drop, zero ICMP).
-                let src_mid = self.topo.ip_to_machine.get(&u32::from_be_bytes(meta.src)).copied();
-                let dst_mid = self.topo.ip_to_machine.get(&u32::from_be_bytes(meta.dst)).copied();
+                let src_mid = self.topo.ip_to_machine(meta.src);
+                let dst_mid = self.topo.ip_to_machine(meta.dst);
                 if self.is_partitioned_mids(src_mid, dst_mid) {
                     self.switch_stats[sid].drop_partition += 1;
                     return StepOutcome::None;
@@ -2114,6 +2212,7 @@ impl<C> Sim<C> {
                 let key = extract_flow_key(&pkt, &meta);
                 let pid = select_ecmp_hop(self.switch_salts[sid], key, hops);
                 let next_node = self.ports[pid].dst_node;
+                let hop_check = self.hop_check_for(next_node);
                 match self.ports[pid].enqueue(
                     &mut pkt,
                     at,
@@ -2123,7 +2222,9 @@ impl<C> Sim<C> {
                 ) {
                     EnqueueOutcome::Deliver { arrive, epoch, dup } => {
                         self.switch_stats[sid].fwd_pkts += 1;
-                        self.push_arrive_with_dup(next_node, pid, arrive, epoch, pkt, dup, dst_check);
+                        self.push_arrive_with_dup(
+                            next_node, pid, arrive, epoch, pkt, dup, dst_check, hop_check,
+                        );
                     }
                     EnqueueOutcome::IcmpError(icmp) => {
                         self.route_and_enqueue_local(node, sid, icmp, at);
@@ -2161,10 +2262,11 @@ impl<C> Sim<C> {
         let next_node = self.ports[pid].dst_node;
         let infra_ip = self.topo.switches[sid].infra_ip;
         let dst_check = self.dst_check_for(meta.dst);
+        let hop_check = self.hop_check_for(next_node);
         if let EnqueueOutcome::Deliver { arrive, epoch, dup } =
             self.ports[pid].enqueue(&mut pkt, at, &self.topo.broadcast_ips, infra_ip, &mut self.icmp_id)
         {
-            self.push_arrive_with_dup(next_node, pid, arrive, epoch, pkt, dup, dst_check);
+            self.push_arrive_with_dup(next_node, pid, arrive, epoch, pkt, dup, dst_check, hop_check);
         }
     }
 }
@@ -2178,7 +2280,7 @@ enum ResolvedFault {
     },
     Isolate {
         mid: usize,
-        link_id: usize,
+        link_ids: Vec<usize>,
         port_ids: Vec<usize>,
     },
     Partition {
@@ -2240,7 +2342,7 @@ mod tests {
         while let Some(item) = sim.pop_event() {
             match sim.process_item(item) {
                 StepOutcome::None => {}
-                StepOutcome::DeliverTun { mid, at, pkt, kind } => {
+                StepOutcome::DeliverTun { mid, nic_idx: _, at, pkt, kind } => {
                     let len = pkt.len();
                     sim.record_tun_write(mid, kind, WriteOutcome::Ok(len));
                     out.push((mid, at, pkt));
@@ -2292,8 +2394,8 @@ latency = "300us"
 
         let mut sim: Sim<()> = Sim::new(topo, 64 * 1024 * 1024);
         // Send 2 back-to-back packets from m1 at t=0 and t=1_000ns
-        sim.enqueue_ingress(0, make_udp([10, 0, 1, 1], [10, 0, 2, 1], 64, b"p1"), MonoTime(0));
-        sim.enqueue_ingress(0, make_udp([10, 0, 1, 1], [10, 0, 2, 1], 64, b"p2"), MonoTime(1_000));
+        sim.enqueue_ingress(0, 0, make_udp([10, 0, 1, 1], [10, 0, 2, 1], 64, b"p1"), MonoTime(0));
+        sim.enqueue_ingress(0, 0, make_udp([10, 0, 1, 1], [10, 0, 2, 1], 64, b"p2"), MonoTime(1_000));
 
         let delivered = drain_all(&mut sim);
         assert_eq!(delivered.len(), 2);
@@ -2356,22 +2458,22 @@ latency = "10us"
         let mut sim: Sim<()> = Sim::new(topo, 64 * 1024 * 1024);
 
         // 1. Ping s2 infra IP with TTL=2 (arrives at s2 with TTL=1) -> s2 replies with TTL=64, s1 decrements to 63!
-        sim.enqueue_ingress(0, make_echo([10, 0, 1, 1], [100, 64, 0, 2], 2, 7, 1), MonoTime(0));
+        sim.enqueue_ingress(0, 0, make_echo([10, 0, 1, 1], [100, 64, 0, 2], 2, 7, 1), MonoTime(0));
         // 1b. Ping s1 infra IP with TTL=1 -> s1 replies locally BEFORE TTL check -> arrives at m1 with TTL=64!
-        sim.enqueue_ingress(0, make_echo([10, 0, 1, 1], [100, 64, 0, 1], 1, 8, 1), MonoTime(50));
+        sim.enqueue_ingress(0, 0, make_echo([10, 0, 1, 1], [100, 64, 0, 1], 1, 8, 1), MonoTime(50));
         // 2. UDP to s1 infra IP -> Port Unreachable (3, 3)
-        sim.enqueue_ingress(0, make_udp([10, 0, 1, 1], [100, 64, 0, 1], 64, b"probe"), MonoTime(100));
+        sim.enqueue_ingress(0, 0, make_udp([10, 0, 1, 1], [100, 64, 0, 1], 64, b"probe"), MonoTime(100));
         // 3. Unknown proto (47 GRE) to s1 infra IP -> Proto Unreachable (3, 2)
         let mut gre = make_udp([10, 0, 1, 1], [100, 64, 0, 1], 64, b"gre");
         gre[9] = 47;
         gre[10..12].copy_from_slice(&[0, 0]);
         let gc = checksum(&gre[..20]);
         gre[10..12].copy_from_slice(&gc.to_be_bytes());
-        sim.enqueue_ingress(0, gre, MonoTime(200));
+        sim.enqueue_ingress(0, 0, gre, MonoTime(200));
         // 4. Transit with TTL=1 to m2 -> Time Exceeded (11, 0) from s1
-        sim.enqueue_ingress(0, make_udp([10, 0, 1, 1], [10, 0, 2, 1], 1, b"ttl"), MonoTime(300));
+        sim.enqueue_ingress(0, 0, make_udp([10, 0, 1, 1], [10, 0, 2, 1], 1, b"ttl"), MonoTime(300));
         // 5. Unknown destination -> Net Unreachable (3, 0) from s1
-        sim.enqueue_ingress(0, make_udp([10, 0, 1, 1], [10, 99, 99, 99], 64, b"noroute"), MonoTime(400));
+        sim.enqueue_ingress(0, 0, make_udp([10, 0, 1, 1], [10, 99, 99, 99], 64, b"noroute"), MonoTime(400));
 
         let delivered = drain_all(&mut sim);
         assert_eq!(delivered.len(), 6);
@@ -2386,7 +2488,7 @@ latency = "10us"
         assert_eq!(delivered[5].2[8], 63); // 2-hop Echo Reply arrives with TTL=63!
 
         // 6. In-flight epoch invalidation: enqueue packet on m1->s1, then bring port 0 down before Arrive fires
-        sim.enqueue_ingress(0, make_udp([10, 0, 1, 1], [10, 0, 2, 1], 64, b"cut"), MonoTime(1_000));
+        sim.enqueue_ingress(0, 0, make_udp([10, 0, 1, 1], [10, 0, 2, 1], 64, b"cut"), MonoTime(1_000));
         // Step just the Ingress so Event::Arrive is in the heap
         let ing = sim.pop_event().unwrap();
         assert!(matches!(sim.process_item(ing), StepOutcome::None));
@@ -2470,7 +2572,7 @@ bandwidth = "0"
         let hops = pinned_sim.routes.next_hops(2, [10, 0, 1, 1]).to_vec();
         assert_eq!(hops.len(), 2);
         let expected_pid = select_ecmp_hop(expected_salt, fk, &hops);
-        pinned_sim.enqueue_ingress(0, pkt, MonoTime(0));
+        pinned_sim.enqueue_ingress(0, 0, pkt, MonoTime(0));
         let delivered = drain_all(&mut pinned_sim);
         assert_eq!(delivered.len(), 1);
         assert_eq!(pinned_sim.ports[expected_pid].stats.delivered_pkts, 1);
@@ -2498,6 +2600,7 @@ subnet = "10.0.0.0/16"
         for i in 0..1000u16 {
             sl_sim.enqueue_ingress(
                 0,
+                0,
                 make_tcp([10, 0, 0, 10], [10, 0, 1, 10], 10_000 + i, 443),
                 MonoTime(i as u64 * 10_000),
             );
@@ -2512,7 +2615,7 @@ subnet = "10.0.0.0/16"
         // Stickiness: 100 packets of one flow take strictly 1 spine
         sl_sim.reset_stats();
         for i in 0..100u64 {
-            sl_sim.enqueue_ingress(0, make_tcp([10, 0, 0, 10], [10, 0, 1, 10], 55555, 8080), MonoTime(i * 10_000));
+            sl_sim.enqueue_ingress(0, 0, make_tcp([10, 0, 0, 10], [10, 0, 1, 10], 55555, 8080), MonoTime(i * 10_000));
         }
         assert_eq!(drain_all(&mut sl_sim).len(), 100);
         let active_spines: Vec<u64> = spine_ports.iter().map(|&pid| sl_sim.ports[pid].stats.delivered_pkts).filter(|&c| c > 0).collect();
@@ -2528,7 +2631,7 @@ subnet = "10.0.0.0/16"
                 f[10..12].copy_from_slice(&[0, 0]);
                 let c = checksum(&f[..20]);
                 f[10..12].copy_from_slice(&c.to_be_bytes());
-                sl_sim.enqueue_ingress(0, f, MonoTime(0));
+                sl_sim.enqueue_ingress(0, 0, f, MonoTime(0));
             }
             assert_eq!(drain_all(&mut sl_sim).len(), 3);
             let counts: Vec<u64> = spine_ports.iter().map(|&pid| sl_sim.ports[pid].stats.delivered_pkts).filter(|&c| c > 0).collect();
@@ -2543,7 +2646,7 @@ subnet = "10.0.0.0/16"
             f[10..12].copy_from_slice(&[0, 0]);
             let c = checksum(&f[..20]);
             f[10..12].copy_from_slice(&c.to_be_bytes());
-            sl_sim.enqueue_ingress(0, f, MonoTime(ip_id as u64 * 10_000));
+            sl_sim.enqueue_ingress(0, 0, f, MonoTime(ip_id as u64 * 10_000));
         }
         drain_all(&mut sl_sim);
         for &pid in &spine_ports {
@@ -2604,7 +2707,7 @@ bandwidth = "0"
         .unwrap();
         let mut pol_sim: Sim<()> = Sim::new(pol_topo, 64 * 1024 * 1024);
         for i in 0..400u16 {
-            pol_sim.enqueue_ingress(0, make_tcp([10, 0, 0, 1], [10, 0, 1, 1], 2000 + i, 80), MonoTime(i as u64 * 1000));
+            pol_sim.enqueue_ingress(0, 0, make_tcp([10, 0, 0, 1], [10, 0, 1, 1], 2000 + i, 80), MonoTime(i as u64 * 1000));
         }
         assert_eq!(drain_all(&mut pol_sim).len(), 400);
         let p_m1_0 = port_id_by_name(&pol_sim, "mid-1->leaf-2#0");
@@ -2660,7 +2763,7 @@ bandwidth = "0"
         .unwrap();
         let mut icmp_sim: Sim<()> = Sim::new(icmp_topo, 64 * 1024 * 1024);
         for echo_id in 0..80u16 {
-            icmp_sim.enqueue_ingress(0, make_echo([10, 0, 0, 1], [100, 64, 0, 2], 64, echo_id, 1), MonoTime(echo_id as u64 * 1000));
+            icmp_sim.enqueue_ingress(0, 0, make_echo([10, 0, 0, 1], [100, 64, 0, 2], 64, echo_id, 1), MonoTime(echo_id as u64 * 1000));
         }
         assert_eq!(drain_all(&mut icmp_sim).len(), 80);
         let ret_used = (0..4)
@@ -2676,7 +2779,7 @@ bandwidth = "0"
             p[10..12].copy_from_slice(&[0, 0]);
             let c = checksum(&p[..20]);
             p[10..12].copy_from_slice(&c.to_be_bytes());
-            icmp_sim.enqueue_ingress(0, p, MonoTime((sport - 1000) as u64 * 1000));
+            icmp_sim.enqueue_ingress(0, 0, p, MonoTime((sport - 1000) as u64 * 1000));
         }
         let errs = drain_all(&mut icmp_sim);
         assert_eq!(errs.len(), 20);
@@ -2733,7 +2836,7 @@ bandwidth = "0"
             ],
         );
         let mut dir_sim: Sim<()> = Sim::new(direct_topo, 64 * 1024 * 1024);
-        dir_sim.enqueue_ingress(0, make_udp([10, 0, 0, 1], [10, 0, 0, 2], 64, b"hi"), MonoTime(0));
+        dir_sim.enqueue_ingress(0, 0, make_udp([10, 0, 0, 1], [10, 0, 0, 2], 64, b"hi"), MonoTime(0));
         assert_eq!(drain_all(&mut dir_sim).len(), 1);
     }
 
@@ -2794,8 +2897,8 @@ downlink = "fast"
         assert!(sim.reconverge_pending());
 
         // At t=10ms (pre-reconverge): sp1 drops on p_s1, sp2 succeeds via p_s2
-        sim.enqueue_ingress(0, make_udp_ports([10, 0, 0, 10], [10, 0, 1, 10], sp1, 9000, b"drop"), MonoTime(10_000_000));
-        sim.enqueue_ingress(0, make_udp_ports([10, 0, 0, 10], [10, 0, 1, 10], sp2, 9000, b"ok"), MonoTime(10_000_000));
+        sim.enqueue_ingress(0, 0, make_udp_ports([10, 0, 0, 10], [10, 0, 1, 10], sp1, 9000, b"drop"), MonoTime(10_000_000));
+        sim.enqueue_ingress(0, 0, make_udp_ports([10, 0, 0, 10], [10, 0, 1, 10], sp2, 9000, b"ok"), MonoTime(10_000_000));
         // Step events up to 49ms
         while let Some(top) = sim.heap.peek() {
             if top.at >= MonoTime(50_000_000) {
@@ -2816,7 +2919,7 @@ downlink = "fast"
         assert_eq!(sim.route_version, 1);
         assert_eq!(sim.reconverge_applied, 1);
 
-        sim.enqueue_ingress(0, make_udp_ports([10, 0, 0, 10], [10, 0, 1, 10], sp1, 9000, b"recov"), MonoTime(60_000_000));
+        sim.enqueue_ingress(0, 0, make_udp_ports([10, 0, 0, 10], [10, 0, 1, 10], sp1, 9000, b"recov"), MonoTime(60_000_000));
         let d_recov = drain_all(&mut sim);
         assert_eq!(d_recov.len(), 1);
         assert_eq!(sim.ports[p_s1].stats.drop_down, 1);
@@ -2825,7 +2928,7 @@ downlink = "fast"
         let fc = sim.fault_clear(Some(fd.id), MonoTime(100_000_000)).unwrap();
         assert!(fc.changed);
         assert_eq!(fc.route_epoch, 2);
-        sim.enqueue_ingress(0, make_udp_ports([10, 0, 0, 10], [10, 0, 1, 10], sp1, 9000, b"back"), MonoTime(160_000_000));
+        sim.enqueue_ingress(0, 0, make_udp_ports([10, 0, 0, 10], [10, 0, 1, 10], sp1, 9000, b"back"), MonoTime(160_000_000));
         assert_eq!(drain_all(&mut sim).len(), 1);
         assert_eq!(sim.ports[p_s1].stats.delivered_pkts, 1);
         assert_eq!(sim.ports[p_s1].stats.drop_down, 1);
@@ -2853,7 +2956,7 @@ downlink = "fast"
         assert!(d3.changed);
         // Both uplinks down -> drain reconverge, then traffic triggers drop_no_route + ICMP Net-Unreachable
         drain_all(&mut sim);
-        sim.enqueue_ingress(0, make_udp_ports([10, 0, 0, 10], [10, 0, 1, 10], sp1, 9000, b"dead"), MonoTime(400_000_000));
+        sim.enqueue_ingress(0, 0, make_udp_ports([10, 0, 0, 10], [10, 0, 1, 10], sp1, 9000, b"dead"), MonoTime(400_000_000));
         let unreach = drain_all(&mut sim);
         assert_eq!(unreach.len(), 1);
         assert_eq!((unreach[0].2[20], unreach[0].2[21]), (3, 0));
@@ -2869,8 +2972,8 @@ downlink = "fast"
         drain_all(&mut sim);
 
         // Cut -> restore -> stats --reset before stale in-flight arrival fires
-        let m0_out = sim.topo.machine_out_port[0].unwrap();
-        sim.enqueue_ingress(0, make_udp_ports([10, 0, 0, 10], [10, 0, 1, 10], sp1, 9000, b"stale"), MonoTime(600_000_000));
+        let m0_out = sim.topo.machines[0].nics[0].out_port.unwrap();
+        sim.enqueue_ingress(0, 0, make_udp_ports([10, 0, 0, 10], [10, 0, 1, 10], sp1, 9000, b"stale"), MonoTime(600_000_000));
         let ing = sim.pop_event().unwrap(); // pops Ingress, pushes Arrive on dc.leaf-1 at 601ms
         let _ = sim.process_item(ing);
         let cut = sim.fault_down("dc.leaf-1.host-1", "dc.leaf-1", None, MonoTime(600_500_000)).unwrap();
@@ -2917,6 +3020,7 @@ subnet = "10.0.0.0/16"
                 pkt: make_udp_ports([10, 0, 0, 10], [10, 0, 1, 10], sp1, 9000, b"seq1"),
                 port_check: None,
                 dst_check: None,
+                hop_check: None,
             },
             MonoTime(1000),
         );
@@ -3027,7 +3131,7 @@ subnet = "10.0.0.0/16"
         while let Some(item) = sim.pop_event() {
             match sim.process_item_with_ops(item, ops) {
                 StepOutcome::None => {}
-                StepOutcome::DeliverTun { mid, at, pkt, kind } => {
+                StepOutcome::DeliverTun { mid, nic_idx: _, at, pkt, kind } => {
                     let len = pkt.len();
                     sim.record_tun_write(mid, kind, WriteOutcome::Ok(len));
                     out.push((mid, at, pkt));
@@ -3080,7 +3184,7 @@ latency = "1ms"
         let mut ops = MockLifecycleOps::new(2);
 
         // Packet enters at t=0; Ingress runs at t=0 and stamps dst_check=(B, 0) on Arrive at s1 (due at 1ms).
-        sim.enqueue_ingress(0, make_udp([10, 0, 1, 1], [10, 0, 2, 1], 64, b"precrash"), MonoTime(0));
+        sim.enqueue_ingress(0, 0, make_udp([10, 0, 1, 1], [10, 0, 2, 1], 64, b"precrash"), MonoTime(0));
         let ing = sim.pop_event().unwrap();
         let _ = sim.process_item_with_ops(ing, &mut ops);
         // Crash B AND restart B at t=100us BEFORE the packet even reaches s1 (at 1ms)!
@@ -3098,7 +3202,7 @@ latency = "1ms"
         // Switch-generated ICMP reply stamped at creation follows the same rule
         sim.reset_stats();
         let a_mid = sim.topo.machine_by_name["A"];
-        sim.enqueue_ingress(0, make_echo([10, 0, 1, 1], [100, 64, 0, 2], 64, 1, 1), MonoTime(10_000_000));
+        sim.enqueue_ingress(0, 0, make_echo([10, 0, 1, 1], [100, 64, 0, 2], 64, 1, 1), MonoTime(10_000_000));
         // Step until s2 receives the echo and enqueues Echo Reply toward A (at 12ms)
         while let Some(top) = sim.heap.peek() {
             if top.at > MonoTime(12_005_000) {
@@ -3173,7 +3277,7 @@ latency = "1ms"
             &mut NoopLifecycleOps,
         )
         .unwrap();
-        sim.enqueue_ingress(0, pkt, MonoTime(0));
+        sim.enqueue_ingress(0, 0, pkt, MonoTime(0));
         let delivered = drain_all(&mut sim);
         assert_eq!(delivered.len(), 1);
         assert_eq!(sim.ports[0].stats.serialized_pkts, 2);
@@ -3199,7 +3303,7 @@ subnet = "10.0.0.0/16"
         .unwrap();
         let mut sim: Sim<()> = Sim::new(topo, 64 * 1024 * 1024);
         let h1_mid = sim.topo.machine_by_name["dc.leaf-1.host-1"];
-        let h1_link = sim.topo.machine_link[h1_mid].unwrap();
+        let h1_link = sim.topo.machines[h1_mid].nics[0].link_id.unwrap();
         let p_ab = sim.topo.links[h1_link].port_ab;
         let p_ba = sim.topo.links[h1_link].port_ba;
 
@@ -3401,7 +3505,7 @@ latency = "1ms"
         let mut sim: Sim<()> = Sim::new(topo, 64 * 1024 * 1024);
 
         // Enqueue packet at t=0 (passes Ingress at 0, sits in heap for s1 at 1ms)
-        sim.enqueue_ingress(0, make_udp([10, 0, 1, 1], [10, 0, 2, 1], 64, b"inflight"), MonoTime(0));
+        sim.enqueue_ingress(0, 0, make_udp([10, 0, 1, 1], [10, 0, 2, 1], 64, b"inflight"), MonoTime(0));
         let ing = sim.pop_event().unwrap();
         let _ = sim.process_item(ing);
 
@@ -3415,7 +3519,7 @@ latency = "1ms"
         .unwrap();
 
         // Send a new packet from a at t=600us -> dropped at ingress
-        sim.enqueue_ingress(0, make_udp([10, 0, 1, 1], [10, 0, 2, 1], 64, b"new"), MonoTime(600_000));
+        sim.enqueue_ingress(0, 0, make_udp([10, 0, 1, 1], [10, 0, 2, 1], 64, b"new"), MonoTime(600_000));
         while let Some(top) = sim.heap.peek() {
             if top.at > MonoTime(1_200_000) {
                 break;
@@ -3427,7 +3531,7 @@ latency = "1ms"
         assert_eq!(sim.switch_stats[0].drop_partition, 1);
 
         // Ping switch infra_ip during partition is NOT dropped by partition
-        sim.enqueue_ingress(0, make_echo([10, 0, 1, 1], [100, 64, 0, 1], 64, 1, 1), MonoTime(1_300_000));
+        sim.enqueue_ingress(0, 0, make_echo([10, 0, 1, 1], [100, 64, 0, 1], 64, 1, 1), MonoTime(1_300_000));
         while let Some(top) = sim.heap.peek() {
             if top.at >= MonoTime(1_500_000) {
                 break;
@@ -3440,7 +3544,7 @@ latency = "1ms"
         assert_eq!(delivered.len(), 1); // echo reply delivered
         assert!(sim.active_faults.is_empty());
 
-        sim.enqueue_ingress(0, make_udp([10, 0, 1, 1], [10, 0, 2, 1], 64, b"healed"), MonoTime(5_000_000));
+        sim.enqueue_ingress(0, 0, make_udp([10, 0, 1, 1], [10, 0, 2, 1], 64, b"healed"), MonoTime(5_000_000));
         let healed = drain_all(&mut sim);
         assert_eq!(healed.len(), 1);
     }
@@ -3816,17 +3920,17 @@ profile = "fast"
         p_ttl1[10..12].copy_from_slice(&[0, 0]);
         let c_ttl1 = checksum(&p_ttl1[..20]);
         p_ttl1[10..12].copy_from_slice(&c_ttl1.to_be_bytes());
-        sim.enqueue_ingress(0, p_ttl1, MonoTime(100));
+        sim.enqueue_ingress(0, 0, p_ttl1, MonoTime(100));
         // Burst 2 packets so 2nd crosses ecn_k=100B
         let mut p_ok = make_udp(a_ip, b_ip, 64, &[b'x'; 200]);
         p_ok[1] = 0b0000_0010;
         p_ok[10..12].copy_from_slice(&[0, 0]);
         let c_ok = checksum(&p_ok[..20]);
         p_ok[10..12].copy_from_slice(&c_ok.to_be_bytes());
-        sim.enqueue_ingress(0, p_ok, MonoTime(110));
+        sim.enqueue_ingress(0, 0, p_ok, MonoTime(110));
         // Oversized DF packet -> LocalDeliver ICMP frag-needed at ingress (MUST NOT appear on a->s1 tap)
         let p_big = make_udp(a_ip, b_ip, 64, &[b'z'; 1600]);
-        sim.enqueue_ingress(0, p_big, MonoTime(120));
+        sim.enqueue_ingress(0, 0, p_big, MonoTime(120));
         let delivered = drain_all(&mut sim);
         assert!(delivered.iter().any(|(m, _, _)| *m == 0)); // LocalDeliver ICMP to a
         let cap_a = frames_a.lock().unwrap().clone();
@@ -3861,12 +3965,12 @@ profile = "fast"
         frag1[6..8].copy_from_slice(&0x2000u16.to_be_bytes()); // MF=1
         let c1 = checksum(&frag1[..20]);
         frag1[10..12].copy_from_slice(&c1.to_be_bytes());
-        sim.enqueue_ingress(0, frag1, MonoTime(20_000_000));
+        sim.enqueue_ingress(0, 0, frag1, MonoTime(20_000_000));
         let ing_frag = sim.pop_event().unwrap();
         sim.process_item(ing_frag);
         let _ = sim.fault_clear(None, MonoTime(20_000_100));
         let p_fast = make_udp(a_ip, b_ip, 64, b"fast");
-        sim.enqueue_ingress(0, p_fast, MonoTime(20_000_200));
+        sim.enqueue_ingress(0, 0, p_fast, MonoTime(20_000_200));
         drain_all(&mut sim);
         let cap_a2 = frames_a.lock().unwrap().clone();
         assert_eq!(cap_a2.len(), 6);
@@ -3876,7 +3980,7 @@ profile = "fast"
 
         // 3. Stale-epoch arrival invalidated when link goes down in flight -> NOT captured
         let before_stale = frames_a.lock().unwrap().len();
-        sim.enqueue_ingress(0, make_udp(a_ip, b_ip, 64, b"inflight"), MonoTime(30_000_000));
+        sim.enqueue_ingress(0, 0, make_udp(a_ip, b_ip, 64, b"inflight"), MonoTime(30_000_000));
         // Process Ingress only (pushes Arrive with old epoch)
         let ing = sim.pop_event().unwrap();
         sim.process_item(ing);
@@ -3889,7 +3993,7 @@ profile = "fast"
         let before_crash = frames_b.lock().unwrap().len();
         sim.machine_state[1] = MachineState::Crashed;
         sim.machine_epoch[1] += 1;
-        sim.enqueue_ingress(0, make_udp(a_ip, b_ip, 64, b"to_crashed"), MonoTime(50_000_000));
+        sim.enqueue_ingress(0, 0, make_udp(a_ip, b_ip, 64, b"to_crashed"), MonoTime(50_000_000));
         drain_all(&mut sim);
         assert_eq!(frames_b.lock().unwrap().len(), before_crash + 1);
         sim.machine_state[1] = MachineState::Running;
@@ -3912,7 +4016,7 @@ profile = "fast"
             )
             .unwrap();
         let drops_before = sim.pcap_dropped;
-        sim.enqueue_ingress(0, make_udp(a_ip, b_ip, 64, b"drop_full"), MonoTime(60_000_000));
+        sim.enqueue_ingress(0, 0, make_udp(a_ip, b_ip, 64, b"drop_full"), MonoTime(60_000_000));
         drain_all(&mut sim);
         assert_eq!(full_alloc.load(Ordering::Relaxed), 0);
         assert_eq!(sim.pcap_dropped, drops_before + 1);
@@ -4053,9 +4157,9 @@ between = ["s1", "b"]
         let s1_ip = sim.topo.switches[0].infra_ip;
 
         // 3a. enqueue_ingress (max_inflight_pkts = 2)
-        sim.enqueue_ingress(0, make_udp(a_ip, b_ip, 64, b"p1"), MonoTime(10_000));
-        sim.enqueue_ingress(0, make_udp(a_ip, b_ip, 64, b"p2"), MonoTime(20_000));
-        sim.enqueue_ingress(0, make_udp(a_ip, b_ip, 64, b"p3"), MonoTime(30_000));
+        sim.enqueue_ingress(0, 0, make_udp(a_ip, b_ip, 64, b"p1"), MonoTime(10_000));
+        sim.enqueue_ingress(0, 0, make_udp(a_ip, b_ip, 64, b"p2"), MonoTime(20_000));
+        sim.enqueue_ingress(0, 0, make_udp(a_ip, b_ip, 64, b"p3"), MonoTime(30_000));
         assert_eq!(sim.inflight_pkts, 2);
         assert_eq!(sim.machine_stats[0].drop_overload, 1);
 
@@ -4075,9 +4179,9 @@ between = ["s1", "b"]
             &mut NoopLifecycleOps,
         )
         .unwrap();
-        let pid_a_s1 = sim.topo.machine_out_port[0].unwrap();
+        let pid_a_s1 = sim.topo.machines[0].nics[0].out_port.unwrap();
         let drops_before_dup = sim.ports[pid_a_s1].stats.drop_overload;
-        sim.enqueue_ingress(0, make_udp(a_ip, b_ip, 64, b"dup"), MonoTime(50_000));
+        sim.enqueue_ingress(0, 0, make_udp(a_ip, b_ip, 64, b"dup"), MonoTime(50_000));
         let item = sim.pop_event().unwrap();
         let _ = sim.process_item(item);
         assert_eq!(sim.ports[pid_a_s1].stats.drop_overload, drops_before_dup + 1);
@@ -4100,8 +4204,8 @@ between = ["s1", "b"]
         df_pkt[10..12].fill(0);
         let c = checksum(&df_pkt[..20]);
         df_pkt[10..12].copy_from_slice(&c.to_be_bytes());
-        sim.enqueue_ingress(0, df_pkt, MonoTime(80_000));
-        sim.enqueue_ingress(1, make_udp(b_ip, a_ip, 64, b"hold"), MonoTime(90_000));
+        sim.enqueue_ingress(0, 0, df_pkt, MonoTime(80_000));
+        sim.enqueue_ingress(1, 0, make_udp(b_ip, a_ip, 64, b"hold"), MonoTime(90_000));
         sim.topo.limits.max_inflight_pkts = 1;
         let item_df = sim.pop_event().unwrap();
         let _ = sim.process_item(item_df);
@@ -4113,8 +4217,8 @@ between = ["s1", "b"]
 
         // 3d. route_and_enqueue_local (switch ICMP echo reply) with 1 other pkt kept inflight at limit=1
         sim.topo.limits.max_inflight_pkts = 2;
-        sim.enqueue_ingress(0, make_echo(a_ip, s1_ip, 64, 1, 1), MonoTime(110_000));
-        sim.enqueue_ingress(1, make_udp(b_ip, a_ip, 64, b"hold2"), MonoTime(120_000));
+        sim.enqueue_ingress(0, 0, make_echo(a_ip, s1_ip, 64, 1, 1), MonoTime(110_000));
+        sim.enqueue_ingress(1, 0, make_udp(b_ip, a_ip, 64, b"hold2"), MonoTime(120_000));
         // Pop ingress of echo -> pushes Arrive at s1 at t~111_000 (inflight_pkts becomes 2 again)
         let it_in = sim.pop_event().unwrap();
         let _ = sim.process_item(it_in);
@@ -4124,5 +4228,378 @@ between = ["s1", "b"]
         let it_arr = sim.pop_event().unwrap();
         let _ = sim.process_item(it_arr);
         assert_eq!(sim.switch_stats[0].icmp_drop_overload, 1);
+    }
+
+    fn drain_all_nic(sim: &mut Sim<()>) -> Vec<(usize, usize, MonoTime, Vec<u8>)> {
+        drain_with_ops_nic(sim, &mut NoopLifecycleOps)
+    }
+
+    fn drain_with_ops_nic(
+        sim: &mut Sim<()>,
+        ops: &mut dyn LifecycleOps,
+    ) -> Vec<(usize, usize, MonoTime, Vec<u8>)> {
+        let mut out = Vec::new();
+        while let Some(item) = sim.pop_event() {
+            match sim.process_item_with_ops(item, ops) {
+                StepOutcome::None => {}
+                StepOutcome::DeliverTun { mid, nic_idx, at, pkt, kind } => {
+                    let len = pkt.len();
+                    sim.record_tun_write(mid, kind, WriteOutcome::Ok(len));
+                    out.push((mid, nic_idx, at, pkt));
+                }
+                StepOutcome::Control { .. } => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn strict_receiving_nic_transit_forwarding_and_pmtud() {
+        // 1. Direct link a -- h:eth0 (ip_forward=false) rejects packet to h:eth1 IP
+        let strict_topo = Topology::parse_str(
+            "strict.toml",
+            r#"
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.1.2/24"
+[[node]]
+name = "h"
+kind = "machine"
+ip_forward = false
+  [[node.nic]]
+  name = "eth0"
+  ip = "10.0.1.1/24"
+  [[node.nic]]
+  name = "eth1"
+  ip = "10.0.2.1/24"
+[[link]]
+between = ["a", "h:eth0"]
+"#,
+        )
+        .unwrap();
+        let mut sim_strict: Sim<()> = Sim::new(strict_topo, 64 * 1024 * 1024);
+        sim_strict.enqueue_ingress(0, 0, make_udp([10, 0, 1, 2], [10, 0, 2, 1], 64, b"cross"), MonoTime(0));
+        assert!(drain_all_nic(&mut sim_strict).is_empty());
+        assert_eq!(sim_strict.machine_stats[0].drop_no_route, 1);
+        sim_strict.enqueue_ingress(0, 0, make_udp([10, 0, 1, 2], [10, 0, 1, 1], 64, b"ok"), MonoTime(1_000));
+        let ok = drain_all_nic(&mut sim_strict);
+        assert_eq!(ok.len(), 1);
+        assert_eq!((ok[0].0, ok[0].1), (1, 0));
+
+        // 2. Direct router a -- fw -- b with PMTUD on a -- fw:eth0 returning ICMP Frag Needed
+        //    from fw:eth0 primary IP to a's exact sending NIC
+        let dir_fw = Topology::parse_str(
+            "dir_fw.toml",
+            r#"
+[[node]]
+name = "a"
+kind = "machine"
+  [[node.nic]]
+  name = "eth0"
+  ip = "10.0.1.2/24"
+  [[node.nic]]
+  name = "mgmt"
+  ip = "10.0.99.2/24"
+[[node]]
+name = "fw"
+kind = "machine"
+ip_forward = true
+  [[node.nic]]
+  name = "eth0"
+  ip = "10.0.1.1/24"
+  [[node.nic]]
+  name = "eth1"
+  ip = "10.0.2.1/24"
+[[node]]
+name = "b"
+kind = "machine"
+ip = "10.0.2.2/24"
+[[link]]
+between = ["a:eth0", "fw:eth0"]
+mtu = 1200
+[[link]]
+between = ["fw:eth1", "b"]
+mtu = 1500
+"#,
+        )
+        .unwrap();
+        let mut sim_fw: Sim<()> = Sim::new(dir_fw, 64 * 1024 * 1024);
+        // Oversized DF packet from a:eth0 (nic 0) toward b -> ICMP Frag Needed from 10.0.1.1 back to (a, nic 0)
+        let mut big = make_udp([10, 0, 1, 2], [10, 0, 2, 2], 64, &[b'z'; 1300]);
+        big[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+        big[10..12].fill(0);
+        let c = checksum(&big[..20]);
+        big[10..12].copy_from_slice(&c.to_be_bytes());
+        sim_fw.enqueue_ingress(0, 0, big, MonoTime(0));
+        let icmp = drain_all_nic(&mut sim_fw);
+        assert_eq!(icmp.len(), 1);
+        assert_eq!((icmp[0].0, icmp[0].1), (0, 0));
+        assert_eq!((icmp[0].3[20], icmp[0].3[21]), (3, 4));
+        assert_eq!(&icmp[0].3[12..16], &[10, 0, 1, 1]);
+
+        // Normal transit a -> fw:eth0, then reinjected out fw:eth1 -> b
+        sim_fw.enqueue_ingress(0, 0, make_udp([10, 0, 1, 2], [10, 0, 2, 2], 64, b"fwd1"), MonoTime(10_000));
+        let hop1 = drain_all_nic(&mut sim_fw);
+        assert_eq!(hop1.len(), 1);
+        assert_eq!((hop1[0].0, hop1[0].1), (1, 0)); // Delivered to fw:eth0
+        sim_fw.enqueue_ingress(1, 1, hop1[0].3.clone(), MonoTime(11_000));
+        let hop2 = drain_all_nic(&mut sim_fw);
+        assert_eq!(hop2.len(), 1);
+        assert_eq!((hop2[0].0, hop2[0].1), (2, 0)); // Delivered to b
+
+        // 3. Switch-backed forwarding: a -- sw1 -- fw -- sw2 -- b
+        let sw_fw = Topology::parse_str(
+            "sw_fw.toml",
+            r#"
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.1.2/24"
+[[node]]
+name = "sw1"
+kind = "switch"
+[[node]]
+name = "fw"
+kind = "machine"
+ip_forward = true
+  [[node.nic]]
+  name = "eth0"
+  ip = "10.0.1.1/24"
+  [[node.nic]]
+  name = "eth1"
+  ip = "10.0.2.1/24"
+[[node]]
+name = "sw2"
+kind = "switch"
+[[node]]
+name = "b"
+kind = "machine"
+ip = "10.0.2.2/24"
+[[link]]
+between = ["a", "sw1"]
+[[link]]
+between = ["sw1", "fw:eth0"]
+[[link]]
+between = ["fw:eth1", "sw2"]
+[[link]]
+between = ["sw2", "b"]
+"#,
+        )
+        .unwrap();
+        let mut sim_sw: Sim<()> = Sim::new(sw_fw, 64 * 1024 * 1024);
+        // Packet from a addressed to fw:eth1 (10.0.2.1) enters sw1->fw:eth0 (nic 0),
+        // delivered to fw:eth0 because fw has ip_forward = true.
+        sim_sw.enqueue_ingress(0, 0, make_udp([10, 0, 1, 2], [10, 0, 2, 1], 64, b"to_fw"), MonoTime(0));
+        let to_fw = drain_all_nic(&mut sim_sw);
+        assert_eq!(to_fw.len(), 1);
+        assert_eq!((to_fw[0].0, to_fw[0].1), (1, 0));
+    }
+
+    #[test]
+    fn per_hop_epoch_and_adjacent_router_partition() {
+        // Topology: a -- r1 -- r2 -- b (all forwarding routers for r1, r2)
+        let topo = Topology::parse_str(
+            "chain.toml",
+            r#"
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.1.2/24"
+[[node]]
+name = "r1"
+kind = "machine"
+ip_forward = true
+  [[node.nic]]
+  name = "eth0"
+  ip = "10.0.1.1/24"
+  [[node.nic]]
+  name = "eth1"
+  ip = "10.0.12.1/24"
+[[node]]
+name = "r2"
+kind = "machine"
+ip_forward = true
+  [[node.nic]]
+  name = "eth0"
+  ip = "10.0.12.2/24"
+  [[node.nic]]
+  name = "eth1"
+  ip = "10.0.2.1/24"
+[[node]]
+name = "b"
+kind = "machine"
+ip = "10.0.2.2/24"
+[[link]]
+between = ["a", "r1:eth0"]
+bandwidth = "0"
+latency = "1ms"
+[[link]]
+between = ["r1:eth1", "r2:eth0"]
+bandwidth = "0"
+latency = "1ms"
+[[link]]
+between = ["r2:eth1", "b"]
+bandwidth = "0"
+latency = "1ms"
+"#,
+        )
+        .unwrap();
+
+        let mut sim: Sim<()> = Sim::new(topo, 64 * 1024 * 1024);
+        let mut ops = MockLifecycleOps::new(4);
+        let r1_mid = sim.topo.machine_by_name["r1"];
+        let b_mid = sim.topo.machine_by_name["b"];
+
+        // 1. Destination b crashes & restarts while packet is traveling a -> r1
+        sim.enqueue_ingress(0, 0, make_udp([10, 0, 1, 2], [10, 0, 2, 2], 64, b"dst_rst"), MonoTime(0));
+        let ing = sim.pop_event().unwrap();
+        let _ = sim.process_item_with_ops(ing, &mut ops);
+        sim.fault_apply_with_ops(FaultSpec::Crash { machine: "b".into() }, None, MonoTime(100_000), &mut ops)
+            .unwrap();
+        sim.restart_with_ops("b", &mut ops).unwrap();
+        let del1 = drain_with_ops_nic(&mut sim, &mut ops);
+        assert!(del1.is_empty());
+        assert_eq!(sim.machine_stats[r1_mid].drop_crashed, 1);
+
+        // 2. Router r1 crashes & restarts: packets sent BEFORE crash AND DURING outage are both dropped!
+        sim.reset_stats();
+        sim.enqueue_ingress(0, 0, make_udp([10, 0, 1, 2], [10, 0, 2, 2], 64, b"pre_r1"), MonoTime(10_000_000));
+        let ing_pre = sim.pop_event().unwrap();
+        let _ = sim.process_item_with_ops(ing_pre, &mut ops);
+
+        sim.fault_apply_with_ops(FaultSpec::Crash { machine: "r1".into() }, None, MonoTime(10_100_000), &mut ops)
+            .unwrap();
+        // Send another packet WHILE r1 is crashed (arrives after r1 restarts at 10.2ms!)
+        sim.enqueue_ingress(0, 0, make_udp([10, 0, 1, 2], [10, 0, 2, 2], 64, b"during_r1"), MonoTime(10_150_000));
+        let ing_dur = sim.pop_event().unwrap();
+        let _ = sim.process_item_with_ops(ing_dur, &mut ops);
+
+        sim.restart_with_ops("r1", &mut ops).unwrap();
+        let del2 = drain_with_ops_nic(&mut sim, &mut ops);
+        assert!(del2.is_empty());
+        assert_eq!(sim.machine_stats[r1_mid].drop_crashed, 2);
+
+        // 3. Adjacent-router partition [r1] [r2] cuts r1:eth1 -> r2:eth0
+        sim.reset_stats();
+        sim.fault_apply_with_ops(
+            FaultSpec::Partition { groups: vec![vec!["r1".into()], vec!["r2".into()]] },
+            None,
+            MonoTime(20_000_000),
+            &mut ops,
+        )
+        .unwrap();
+        sim.enqueue_ingress(r1_mid, 1, make_udp([10, 0, 1, 2], [10, 0, 2, 2], 64, b"part"), MonoTime(20_001_000));
+        assert!(drain_with_ops_nic(&mut sim, &mut ops).is_empty());
+        assert_eq!(sim.machine_stats[r1_mid].drop_partition, 1);
+        let _ = b_mid;
+    }
+
+    #[test]
+    fn router_isolate_vs_down_and_overlapping_clear_orders() {
+        // Alternate-path topology: sw1 --(100)-- fw:eth0, sw1 --(1)-- sw2 --(1)-- fw:eth1, plus a -- sw1
+        let topo_str = r#"
+reconverge = "10ms"
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.3.2/24"
+[[node]]
+name = "sw1"
+kind = "switch"
+[[node]]
+name = "sw2"
+kind = "switch"
+[[node]]
+name = "fw"
+kind = "machine"
+ip_forward = true
+  [[node.nic]]
+  name = "eth0"
+  ip = "10.0.1.1/24"
+  [[node.nic]]
+  name = "eth1"
+  ip = "10.0.2.1/24"
+[[link]]
+between = ["a", "sw1"]
+[[link]]
+between = ["sw1", "fw:eth0"]
+cost = 100
+[[link]]
+between = ["sw1", "sw2"]
+cost = 1
+[[link]]
+between = ["sw2", "fw:eth1"]
+cost = 1
+"#;
+        let topo1 = Topology::parse_str("iso_fw.toml", topo_str).unwrap();
+        let mut sim1: Sim<()> = Sim::new(topo1, 64 * 1024 * 1024);
+        let fw_mid = sim1.topo.machine_by_name["fw"];
+        let fw_links = sim1.topo.machine_links(fw_mid);
+        assert_eq!(fw_links.len(), 2);
+
+        // 1. fault isolate fw cuts ALL links of fw WITHOUT reconverging routes
+        let r_iso = sim1
+            .fault_apply_with_ops(
+                FaultSpec::Isolate { machine: "fw".into() },
+                None,
+                MonoTime(0),
+                &mut NoopLifecycleOps,
+            )
+            .unwrap();
+        assert_eq!(r_iso.link_ids, fw_links);
+        assert_eq!(r_iso.route_epoch, 0);
+        assert_eq!(r_iso.reconverge_in_ns, None);
+        for &lid in &fw_links {
+            let l = &sim1.topo.links[lid];
+            assert!(sim1.ports[l.port_ab].is_down());
+            assert!(sim1.ports[l.port_ba].is_down());
+            assert!(!sim1.port_route_down[l.port_ab]);
+        }
+
+        // 2. Overlapping down on sw2 <-> fw:eth1 + isolate fw:
+        //    Clear order A: clear down first, then clear isolate
+        let r_down = sim1.fault_down("sw2", "fw:eth1", None, MonoTime(1_000_000)).unwrap();
+        assert_eq!(r_down.route_epoch, 1);
+        let sw1_nid = sim1.topo.node_by_name["sw1"];
+        let sw1_to_fw = sim1.topo.ports.iter().position(|p| p.name == "sw1->fw").unwrap();
+        drain_all_nic(&mut sim1);
+        // Route reconverged to sw1->fw (via eth0) even though isolate keeps dataplane down!
+        assert_eq!(sim1.routes.next_hops(sw1_nid, [10, 0, 2, 1]), &[sw1_to_fw]);
+
+        let clr_down = sim1.fault_clear(Some(r_down.id), MonoTime(20_000_000)).unwrap();
+        assert_eq!(clr_down.route_epoch, 2);
+        drain_all_nic(&mut sim1);
+        // Isolate still holds both fw links down in dataplane
+        for &lid in &fw_links {
+            assert!(sim1.ports[sim1.topo.links[lid].port_ab].is_down());
+        }
+        let clr_iso = sim1.fault_clear(Some(r_iso.id), MonoTime(40_000_000)).unwrap();
+        assert!(clr_iso.changed);
+        for &lid in &fw_links {
+            assert!(!sim1.ports[sim1.topo.links[lid].port_ab].is_down());
+        }
+
+        // 3. Clear order B: clear isolate first, then clear down
+        let topo2 = Topology::parse_str("iso_fw2.toml", topo_str).unwrap();
+        let mut sim2: Sim<()> = Sim::new(topo2, 64 * 1024 * 1024);
+        let iso2 = sim2
+            .fault_apply_with_ops(
+                FaultSpec::Isolate { machine: "fw".into() },
+                None,
+                MonoTime(0),
+                &mut NoopLifecycleOps,
+            )
+            .unwrap();
+        let down2 = sim2.fault_down("sw2", "fw:eth1", None, MonoTime(1_000_000)).unwrap();
+        let clr_iso2 = sim2.fault_clear(Some(iso2.id), MonoTime(2_000_000)).unwrap();
+        assert!(clr_iso2.changed); // sw1<->fw:eth0 came back up
+        let l_eth0 = sim2.topo.resolve_link("sw1", "fw:eth0", None).unwrap();
+        let l_eth1 = sim2.topo.resolve_link("sw2", "fw:eth1", None).unwrap();
+        assert!(!sim2.ports[sim2.topo.links[l_eth0].port_ab].is_down());
+        assert!(sim2.ports[sim2.topo.links[l_eth1].port_ab].is_down()); // down2 still keeps eth1 down
+        let clr_down2 = sim2.fault_clear(Some(down2.id), MonoTime(3_000_000)).unwrap();
+        assert!(clr_down2.changed);
+        assert!(!sim2.ports[sim2.topo.links[l_eth1].port_ab].is_down());
     }
 }

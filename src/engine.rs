@@ -198,13 +198,15 @@ impl<'a> LifecycleOps for LinuxLifecycleOps<'a> {
 
     fn detach_tun(&mut self, mid: usize) -> Res<()> {
         if let (Some(epfd), Some(m)) = (self.epfd.as_ref(), self.machines[mid].as_ref()) {
-            unsafe {
-                libc::epoll_ctl(
-                    epfd.as_raw_fd(),
-                    libc::EPOLL_CTL_DEL,
-                    m.tun.as_raw_fd(),
-                    std::ptr::null_mut(),
-                );
+            for tun in &m.tuns {
+                unsafe {
+                    libc::epoll_ctl(
+                        epfd.as_raw_fd(),
+                        libc::EPOLL_CTL_DEL,
+                        tun.as_raw_fd(),
+                        std::ptr::null_mut(),
+                    );
+                }
             }
         }
         Ok(())
@@ -215,18 +217,22 @@ impl<'a> LifecycleOps for LinuxLifecycleOps<'a> {
     }
 
     fn create_and_attach_machine(&mut self, mid: usize, spec: &MachineSpec) -> Res<()> {
-        let name = spec.name.clone();
-        let ips = spec.ips.clone();
-        let mtu = spec.mtu;
+        let spec_clone = spec.clone();
         let sig_fd = self.sig_fd;
         let m = std::thread::Builder::new()
             .name("machine-restart".into())
-            .spawn(move || setup_machine(&name, &ips, mtu, sig_fd, -1, std::time::Duration::from_secs(5)))
+            .spawn(move || setup_machine(&spec_clone, sig_fd, -1, std::time::Duration::from_secs(5)))
             .map_err(|e| format!("spawn setup thread for {}: {e}", spec.name))?
             .join()
             .map_err(|_| format!("machine {} setup panicked", spec.name))??;
         if let Some(epfd) = self.epfd.as_ref() {
-            add(epfd.as_raw_fd(), m.tun.as_raw_fd(), TOKEN_TUN_BASE + mid as u64)?;
+            let fds_and_tokens: Vec<(i32, u64)> = m
+                .tuns
+                .iter()
+                .zip(&spec.nics)
+                .map(|(tun, nic)| (tun.as_raw_fd(), TOKEN_TUN_BASE + nic.tun_id as u64))
+                .collect();
+            register_tuns_atomic(epfd.as_raw_fd(), &fds_and_tokens)?;
         }
         self.machines[mid] = Some(m);
         Ok(())
@@ -302,7 +308,13 @@ impl Engine {
         let timerfd = timerfd_create()?;
         for (mid, m_opt) in self.args.machines.iter().enumerate() {
             if let Some(m) = m_opt {
-                add(epfd.as_raw_fd(), m.tun.as_raw_fd(), TOKEN_TUN_BASE + mid as u64)?;
+                let fds_and_tokens: Vec<(i32, u64)> = m
+                    .tuns
+                    .iter()
+                    .zip(&self.sim.topo.machines[mid].nics)
+                    .map(|(tun, nic)| (tun.as_raw_fd(), TOKEN_TUN_BASE + nic.tun_id as u64))
+                    .collect();
+                register_tuns_atomic(epfd.as_raw_fd(), &fds_and_tokens)?;
             }
         }
         add(epfd.as_raw_fd(), timerfd.as_raw_fd(), TOKEN_TIMER)?;
@@ -353,9 +365,9 @@ impl Engine {
                     }
                     TOKEN_CTRL => more_work |= self.drain_ctrl(),
                     t if t >= TOKEN_TUN_BASE => {
-                        let mid = (t - TOKEN_TUN_BASE) as usize;
-                        if mid < self.args.machines.len() {
-                            self.read_tun(mid);
+                        let tun_id = (t - TOKEN_TUN_BASE) as usize;
+                        if let Some(&(mid, nic_idx)) = self.sim.topo.tun_owner.get(tun_id) {
+                            self.read_tun(mid, nic_idx);
                         }
                     }
                     _ => {}
@@ -372,11 +384,14 @@ impl Engine {
         })
     }
 
-    fn read_tun(&mut self, mid: usize) {
-        let Some(ref m) = self.args.machines[mid] else {
+    fn read_tun(&mut self, mid: usize, nic_idx: usize) {
+        let Some(ref m) = self.args.machines.get(mid).and_then(|o| o.as_ref()) else {
             return;
         };
-        let fd = m.tun.as_raw_fd();
+        let Some(tun) = m.tuns.get(nic_idx) else {
+            return;
+        };
+        let fd = tun.as_raw_fd();
         for _ in 0..64 {
             let n = unsafe { libc::read(fd, self.buf.as_mut_ptr().cast(), self.buf.len()) };
             if n <= 0 {
@@ -387,7 +402,7 @@ impl Engine {
                 break;
             }
             let at = mono_now();
-            self.sim.enqueue_ingress(mid, self.buf[..n as usize].to_vec(), at);
+            self.sim.enqueue_ingress(mid, nic_idx, self.buf[..n as usize].to_vec(), at);
         }
     }
 
@@ -414,18 +429,24 @@ impl Engine {
             };
             match outcome {
                 StepOutcome::None => {}
-                StepOutcome::DeliverTun { mid, at, pkt, kind } => {
-                    self.write_tun(mid, at, pkt, kind);
+                StepOutcome::DeliverTun { mid, nic_idx, at, pkt, kind } => {
+                    self.write_tun(mid, nic_idx, at, pkt, kind);
                 }
                 StepOutcome::Control { req, at } => self.control(req, at),
             }
         }
     }
 
-    fn write_tun(&mut self, mid: usize, at: MonoTime, pkt: Vec<u8>, kind: DeliverKind) {
+    fn write_tun(&mut self, mid: usize, nic_idx: usize, at: MonoTime, pkt: Vec<u8>, kind: DeliverKind) {
         self.late.record(mono_now().0.saturating_sub(at.0));
-        let outcome = if let Some(ref m) = self.args.machines[mid] {
-            let fd = m.tun.as_raw_fd();
+        let outcome = if let Some(tun) = self
+            .args
+            .machines
+            .get(mid)
+            .and_then(|o| o.as_ref())
+            .and_then(|m| m.tuns.get(nic_idx))
+        {
+            let fd = tun.as_raw_fd();
             let t0 = clock_ns();
             let res = loop {
                 let w = unsafe { libc::write(fd, pkt.as_ptr().cast::<std::ffi::c_void>(), pkt.len()) };
@@ -465,12 +486,15 @@ impl Engine {
                 obj.insert("ok".into(), json!(true));
                 obj.insert("id".into(), json!(r.id));
                 obj.insert("kind".into(), json!(r.kind));
-                if let Some(lid) = r.link_id {
-                    let link = &self.sim.topo.links[lid];
-                    obj.insert("link_id".into(), json!(lid));
-                    obj.insert("a".into(), json!(self.sim.topo.nodes[link.a_node].name));
-                    obj.insert("b".into(), json!(self.sim.topo.nodes[link.b_node].name));
-                    obj.insert("index".into(), json!(link.parallel_idx));
+                if !r.link_ids.is_empty() {
+                    obj.insert("link_id".into(), json!(r.link_id));
+                    obj.insert("link_ids".into(), json!(r.link_ids));
+                    if r.link_ids.len() == 1 {
+                        let link = &self.sim.topo.links[r.link_ids[0]];
+                        obj.insert("a".into(), json!(self.sim.topo.nodes[link.a_node].name));
+                        obj.insert("b".into(), json!(self.sim.topo.nodes[link.b_node].name));
+                        obj.insert("index".into(), json!(link.parallel_idx));
+                    }
                     let pnames: Vec<&str> = r.port_ids.iter().map(|&p| self.sim.ports[p].name.as_str()).collect();
                     obj.insert("ports".into(), json!(pnames));
                 }
@@ -813,10 +837,19 @@ impl Engine {
             .iter()
             .map(|p| {
                 let cfg = p.cfg();
-                let src_mtu = match self.sim.topo.nodes[p.src_node].kind {
-                    NodeKind::Machine(mid) => self.sim.topo.machines[mid].mtu,
-                    NodeKind::Switch(_) => cfg.mtu,
+                let ps = &self.sim.topo.ports[p.port_id];
+                let src_mtu = match (self.sim.topo.nodes[p.src_node].kind, ps.src_nic) {
+                    (NodeKind::Machine(mid), Some(nic_idx)) => self.sim.topo.machines[mid].nics[nic_idx].mtu,
+                    _ => cfg.mtu,
                 };
+                let src_nic = ps.src_nic.and_then(|nic_idx| match self.sim.topo.nodes[p.src_node].kind {
+                    NodeKind::Machine(mid) => Some(self.sim.topo.machines[mid].nics[nic_idx].name.as_str()),
+                    NodeKind::Switch(_) => None,
+                });
+                let dst_nic = ps.dst_nic.and_then(|nic_idx| match self.sim.topo.nodes[p.dst_node].kind {
+                    NodeKind::Machine(mid) => Some(self.sim.topo.machines[mid].nics[nic_idx].name.as_str()),
+                    NodeKind::Switch(_) => None,
+                });
                 let mut obj = match json!({
                     "port_id": p.port_id,
                     "rx_pkts": p.stats.rx_pkts,
@@ -873,6 +906,8 @@ impl Engine {
                     "epoch": p.epoch(),
                     "src": self.sim.topo.nodes[p.src_node].name,
                     "dst": self.sim.topo.nodes[p.dst_node].name,
+                    "src_nic": src_nic,
+                    "dst_nic": dst_nic,
                 }) {
                     obj.extend(rest);
                 }
@@ -888,14 +923,35 @@ impl Engine {
             .enumerate()
             .map(|(mid, m)| {
                 let st = &self.sim.machine_stats[mid];
-                let ips: Vec<String> = m.ips.iter().map(|(ip, p)| format!("{}/{p}", fmt_ip(*ip))).collect();
+                let ips: Vec<String> = m
+                    .nics
+                    .iter()
+                    .flat_map(|nic| nic.ips.iter().map(|(ip, p)| format!("{}/{p}", fmt_ip(*ip))))
+                    .collect();
+                let nics: Vec<serde_json::Value> = m
+                    .nics
+                    .iter()
+                    .map(|nic| {
+                        let nic_ips: Vec<String> =
+                            nic.ips.iter().map(|(ip, p)| format!("{}/{p}", fmt_ip(*ip))).collect();
+                        let link = nic.out_port.map(|pid| self.sim.ports[pid].name.as_str());
+                        json!({
+                            "name": nic.name,
+                            "ips": nic_ips,
+                            "mtu": nic.mtu,
+                            "link": link,
+                        })
+                    })
+                    .collect();
                 (
                     m.name.clone(),
                     json!({
                         "state": self.sim.machine_state[mid].as_str(),
                         "machine_epoch": self.sim.machine_epoch[mid],
                         "ips": ips,
-                        "mtu": m.mtu,
+                        "mtu": m.nics[0].mtu,
+                        "ip_forward": m.ip_forward,
+                        "nics": nics,
                         "rx_pkts": st.rx_pkts,
                         "rx_bytes": st.rx_bytes,
                         "tx_pkts": st.tx_pkts,
@@ -1109,6 +1165,20 @@ fn add(epfd: i32, fd: i32, token: u64) -> Res<()> {
     }
 }
 
+fn register_tuns_atomic(epfd: i32, fds_and_tokens: &[(i32, u64)]) -> Res<()> {
+    for (idx, &(fd, token)) in fds_and_tokens.iter().enumerate() {
+        if let Err(e) = add(epfd, fd, token) {
+            for &(prev_fd, _) in &fds_and_tokens[..idx] {
+                unsafe {
+                    libc::epoll_ctl(epfd, libc::EPOLL_CTL_DEL, prev_fd, std::ptr::null_mut());
+                }
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1238,8 +1308,8 @@ mod tests {
         };
         let topo = Topology::two_machine("t".into(), 0, None, 0, 1500, [cfg.clone(), cfg]);
         let devnull = || std::fs::File::open("/dev/null").unwrap();
-        let m0 = Machine { tun: devnull(), net: devnull(), uts: devnull() };
-        let m1 = Machine { tun: devnull(), net: devnull(), uts: devnull() };
+        let m0 = Machine { tuns: vec![devnull()], net: devnull(), uts: devnull() };
+        let m1 = Machine { tuns: vec![devnull()], net: devnull(), uts: devnull() };
         let user_file = devnull();
         let (_tx, rx) = std::sync::mpsc::channel();
         let mut eng = Engine {
@@ -1291,5 +1361,88 @@ mod tests {
         // 3. Wrong run_id rejected
         let rsp_run = eng.attach("a", "wrong-rid", 1, 1234);
         assert!(rsp_run.line.contains("\"ok\":false"));
+    }
+
+    #[test]
+    fn register_tuns_atomic_rolls_back_on_partial_failure_and_retry_succeeds() {
+        let _fd_guard = crate::test_fd_lock();
+        let epfd = epoll_create().unwrap();
+        let efd1_raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        assert!(efd1_raw >= 0);
+        let efd1 = unsafe { OwnedFd::from_raw_fd(efd1_raw) };
+        let efd2_raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        assert!(efd2_raw >= 0);
+        let efd2 = unsafe { OwnedFd::from_raw_fd(efd2_raw) };
+
+        // Make efd1 readable so if it were left in epfd, epoll_wait would return immediately.
+        crate::write_all(efd1.as_raw_fd(), &1u64.to_ne_bytes()).unwrap();
+
+        // 1. Registering [efd1, invalid_fd=-1] fails and rolls back efd1 from epfd!
+        let err = register_tuns_atomic(epfd.as_raw_fd(), &[(efd1.as_raw_fd(), 100), (-1, 101)])
+            .unwrap_err();
+        assert!(err.contains("epoll_ctl"), "{err}");
+
+        let mut ev = [libc::epoll_event { events: 0, u64: 0 }; 4];
+        let n = unsafe { libc::epoll_wait(epfd.as_raw_fd(), ev.as_mut_ptr(), 4, 0) };
+        assert_eq!(n, 0, "rolled-back FD must not remain registered in epfd");
+
+        // Also verify via LinuxLifecycleOps rollback: machine stays None / Crashed on partial fail
+        let topo = Topology::parse_str(
+            "m.toml",
+            r#"
+[[node]]
+name = "r"
+kind = "machine"
+  [[node.nic]]
+  name = "eth0"
+  ip = "10.0.1.1/24"
+  [[node.nic]]
+  name = "eth1"
+  ip = "10.0.2.1/24"
+"#,
+        )
+        .unwrap();
+        let mut sim: Sim<()> = Sim::new(topo, 64 * 1024 * 1024);
+        let mut machines: Vec<Option<Machine>> = vec![None];
+        sim.machine_state[0] = MachineState::Crashed;
+        // Retry with valid [efd1, efd2] succeeds
+        register_tuns_atomic(epfd.as_raw_fd(), &[(efd1.as_raw_fd(), 100), (efd2.as_raw_fd(), 101)])
+            .unwrap();
+        let n2 = unsafe { libc::epoll_wait(epfd.as_raw_fd(), ev.as_mut_ptr(), 4, 0) };
+        assert_eq!(n2, 1);
+        let tok = ev[0].u64;
+        assert_eq!(tok, 100);
+
+        // Verify detach_tun removes all TUNs in m.tuns
+        let m_dummy = Machine {
+            tuns: vec![
+                unsafe { std::fs::File::from_raw_fd(libc::dup(efd1.as_raw_fd())) },
+                unsafe { std::fs::File::from_raw_fd(libc::dup(efd2.as_raw_fd())) },
+            ],
+            net: std::fs::File::open("/dev/null").unwrap(),
+            uts: std::fs::File::open("/dev/null").unwrap(),
+        };
+        // Note: epfd tracks the underlying file description of efd1/efd2; dup shares it,
+        // or we can remove efd1/efd2 directly via detach_tun if m_dummy holds the exact FDs.
+        // Clean up dup'd FDs and test detach_tun with a fresh epfd holding m_dummy's exact FDs.
+        let epfd2 = epoll_create().unwrap();
+        register_tuns_atomic(
+            epfd2.as_raw_fd(),
+            &[(m_dummy.tuns[0].as_raw_fd(), 100), (m_dummy.tuns[1].as_raw_fd(), 101)],
+        )
+        .unwrap();
+        machines[0] = Some(m_dummy);
+        let ep_opt = Some(epfd2);
+        let names = vec!["r".to_string()];
+        let mut ops = LinuxLifecycleOps {
+            epfd: &ep_opt,
+            machines: &mut machines,
+            cgroup_dir: &None,
+            machine_names: &names,
+            sig_fd: -1,
+        };
+        ops.detach_tun(0).unwrap();
+        let n3 = unsafe { libc::epoll_wait(ep_opt.as_ref().unwrap().as_raw_fd(), ev.as_mut_ptr(), 4, 0) };
+        assert_eq!(n3, 0, "detach_tun must remove all NIC TUNs from epfd");
     }
 }

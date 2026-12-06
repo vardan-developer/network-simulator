@@ -41,6 +41,7 @@ const RTPROT_BOOT: u8 = 3;
 const RT_SCOPE_UNIVERSE: u8 = 0;
 const RT_SCOPE_LINK: u8 = 253;
 const RTN_UNICAST: u8 = 1;
+const RTNH_F_ONLINK: u32 = 0x04;
 
 const IFF_UP: u32 = 0x1;
 const AF_UNSPEC: u8 = 0;
@@ -141,6 +142,7 @@ pub(crate) fn encode_route_add_v4(
     seq: u32,
     dst: Option<([u8; 4], u8)>,
     gw: Option<[u8; 4]>,
+    onlink: bool,
     oif: u32,
 ) -> Vec<u8> {
     let mut buf = Vec::with_capacity(64);
@@ -159,7 +161,8 @@ pub(crate) fn encode_route_add_v4(
     buf.push(RTPROT_BOOT);
     buf.push(if gw.is_some() { RT_SCOPE_UNIVERSE } else { RT_SCOPE_LINK });
     buf.push(RTN_UNICAST);
-    buf.extend_from_slice(&0u32.to_ne_bytes());
+    let rtm_flags = if onlink { RTNH_F_ONLINK } else { 0u32 };
+    buf.extend_from_slice(&rtm_flags.to_ne_bytes());
     if let Some((net, p)) = dst {
         if p > 0 {
             push_rtattr(&mut buf, RTA_DST, &net);
@@ -587,13 +590,77 @@ impl NetlinkSocket {
         &mut self,
         dst: Option<([u8; 4], u8)>,
         gw: Option<[u8; 4]>,
+        onlink: bool,
         oif: u32,
         ctx: &CancelCtx,
     ) -> Result<(), NetlinkError> {
         let seq = self.alloc_seq();
-        let msg = encode_route_add_v4(seq, dst, gw, oif);
+        let msg = encode_route_add_v4(seq, dst, gw, onlink, oif);
         self.send_and_ack("RTM_NEWROUTE", &msg, seq, ctx)
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct NicNetConfig<'a> {
+    pub ifname: &'a str,
+    pub ips: &'a [([u8; 4], u8)],
+    pub mtu: usize,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct RouteNetConfig {
+    pub dst: Option<([u8; 4], u8)>,
+    pub gw: Option<[u8; 4]>,
+    pub onlink: bool,
+    pub nic_idx: usize,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn configure_machine_nics(
+    name: &str,
+    nics: &[NicNetConfig<'_>],
+    routes: &[RouteNetConfig],
+    ctx: &CancelCtx,
+) -> Result<(), NetlinkError> {
+    let lo_idx = if_index("lo")?;
+    let lo_i32 = i32::try_from(lo_idx).map_err(|_| NetlinkError {
+        op: "if_nametoindex",
+        errno: Some(libc::ERANGE),
+        detail: format!("{name}: lo ifindex {lo_idx} overflows i32"),
+    })?;
+
+    let mut nic_mtus = Vec::with_capacity(nics.len());
+    let mut nic_u32s = Vec::with_capacity(nics.len());
+    let mut nic_i32s = Vec::with_capacity(nics.len());
+    for nic in nics {
+        let mtu_u32 = u32::try_from(nic.mtu).map_err(|_| NetlinkError {
+            op: "RTM_NEWLINK",
+            errno: Some(libc::EINVAL),
+            detail: format!("{name}: {} mtu {} overflows u32", nic.ifname, nic.mtu),
+        })?;
+        let if_idx = if_index(nic.ifname)?;
+        let if_i32 = i32::try_from(if_idx).map_err(|_| NetlinkError {
+            op: "if_nametoindex",
+            errno: Some(libc::ERANGE),
+            detail: format!("{name}: {} ifindex {if_idx} overflows i32", nic.ifname),
+        })?;
+        nic_mtus.push(mtu_u32);
+        nic_u32s.push(if_idx);
+        nic_i32s.push(if_i32);
+    }
+
+    let mut nl = NetlinkSocket::open()?;
+    nl.link_set_up(lo_i32, None, ctx)?;
+    for (idx, nic) in nics.iter().enumerate() {
+        nl.link_set_up(nic_i32s[idx], Some(nic_mtus[idx]), ctx)?;
+        for &(ip, prefix) in nic.ips {
+            nl.addr_add_v4(nic_u32s[idx], ip, prefix, ctx)?;
+        }
+    }
+    for r in routes {
+        nl.route_add_v4(r.dst, r.gw, r.onlink, nic_u32s[r.nic_idx], ctx)?;
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -604,31 +671,12 @@ pub(crate) fn configure_machine_net(
     mtu: usize,
     ctx: &CancelCtx,
 ) -> Result<(), NetlinkError> {
-    let mtu_u32 = u32::try_from(mtu).map_err(|_| NetlinkError {
-        op: "RTM_NEWLINK",
-        errno: Some(libc::EINVAL),
-        detail: format!("{name}: mtu {mtu} overflows u32"),
-    })?;
-    let lo_idx = if_index("lo")?;
-    let if_idx = if_index(ifname)?;
-    let lo_i32 = i32::try_from(lo_idx).map_err(|_| NetlinkError {
-        op: "if_nametoindex",
-        errno: Some(libc::ERANGE),
-        detail: format!("{name}: lo ifindex {lo_idx} overflows i32"),
-    })?;
-    let if_i32 = i32::try_from(if_idx).map_err(|_| NetlinkError {
-        op: "if_nametoindex",
-        errno: Some(libc::ERANGE),
-        detail: format!("{name}: {ifname} ifindex {if_idx} overflows i32"),
-    })?;
-    let mut nl = NetlinkSocket::open()?;
-    nl.link_set_up(lo_i32, None, ctx)?;
-    nl.link_set_up(if_i32, Some(mtu_u32), ctx)?;
-    for &(ip, prefix) in ips {
-        nl.addr_add_v4(if_idx, ip, prefix, ctx)?;
-    }
-    nl.route_add_v4(None, None, if_idx, ctx)?;
-    Ok(())
+    configure_machine_nics(
+        name,
+        &[NicNetConfig { ifname, ips, mtu }],
+        &[RouteNetConfig { dst: None, gw: None, onlink: false, nic_idx: 0 }],
+        ctx,
+    )
 }
 
 #[cfg(test)]
@@ -703,8 +751,8 @@ mod tests {
 
     #[test]
     fn encodes_route_add_v4_default_prefix_and_gateway() {
-        // Default route: no RTA_DST, RT_SCOPE_LINK, RTA_OIF
-        let def = encode_route_add_v4(4, None, None, 2);
+        // Default route: no RTA_DST, RT_SCOPE_LINK, RTA_OIF, rtm_flags = 0
+        let def = encode_route_add_v4(4, None, None, false, 2);
         assert_eq!(def.len(), 36);
         assert_eq!(u16::from_ne_bytes(def[4..6].try_into().unwrap()), RTM_NEWROUTE);
         assert_eq!(def[16], AF_INET_U8);
@@ -713,19 +761,21 @@ mod tests {
         assert_eq!(def[21], RTPROT_BOOT);
         assert_eq!(def[22], RT_SCOPE_LINK);
         assert_eq!(def[23], RTN_UNICAST);
+        assert_eq!(u32::from_ne_bytes(def[24..28].try_into().unwrap()), 0);
         assert_eq!(u16::from_ne_bytes(def[28..30].try_into().unwrap()), 8);
         assert_eq!(u16::from_ne_bytes(def[30..32].try_into().unwrap()), RTA_OIF);
         assert_eq!(u32::from_ne_bytes(def[32..36].try_into().unwrap()), 2);
 
         // Zero-len dst omits RTA_DST
-        let def2 = encode_route_add_v4(4, Some(([0, 0, 0, 0], 0)), None, 2);
+        let def2 = encode_route_add_v4(4, Some(([0, 0, 0, 0], 0)), None, false, 2);
         assert_eq!(def, def2);
 
-        // Prefix route + gateway -> RT_SCOPE_UNIVERSE + RTA_DST + RTA_GATEWAY + RTA_OIF
-        let r = encode_route_add_v4(5, Some(([10, 2, 0, 0], 16)), Some([10, 1, 0, 1]), 3);
+        // Prefix route + gateway + onlink=false -> rtm_flags = 0
+        let r = encode_route_add_v4(5, Some(([10, 2, 0, 0], 16)), Some([10, 1, 0, 1]), false, 3);
         assert_eq!(r.len(), 52);
         assert_eq!(r[17], 16);
         assert_eq!(r[22], RT_SCOPE_UNIVERSE);
+        assert_eq!(u32::from_ne_bytes(r[24..28].try_into().unwrap()), 0);
         assert_eq!(u16::from_ne_bytes(r[28..30].try_into().unwrap()), 8);
         assert_eq!(u16::from_ne_bytes(r[30..32].try_into().unwrap()), RTA_DST);
         assert_eq!(&r[32..36], &[10, 2, 0, 0]);
@@ -735,6 +785,10 @@ mod tests {
         assert_eq!(u16::from_ne_bytes(r[44..46].try_into().unwrap()), 8);
         assert_eq!(u16::from_ne_bytes(r[46..48].try_into().unwrap()), RTA_OIF);
         assert_eq!(u32::from_ne_bytes(r[48..52].try_into().unwrap()), 3);
+
+        // Prefix route + gateway + onlink=true -> rtm_flags = RTNH_F_ONLINK at bytes 24..28
+        let r_on = encode_route_add_v4(6, Some(([10, 2, 0, 0], 16)), Some([10, 1, 0, 1]), true, 3);
+        assert_eq!(u32::from_ne_bytes(r_on[24..28].try_into().unwrap()), RTNH_F_ONLINK);
     }
 
     #[test]

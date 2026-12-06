@@ -21,9 +21,9 @@ pub(crate) struct Config {
     pub no_gui: bool,
 }
 
-/// One simulated machine: a tun plus the namespaces its programs must join.
+/// One simulated machine: its per-NIC TUNs plus the namespaces its programs must join.
 pub(crate) struct Machine {
-    pub tun: File,
+    pub tuns: Vec<File>,
     pub net: File,
     pub uts: File,
 }
@@ -403,18 +403,35 @@ fn read_u64_sysctl(path: &str) -> Option<u64> {
     std::fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
 }
 
-fn needed_fds_for_up(limits: &Limits, machines: usize, no_gui: bool) -> crate::Res<(usize, libc::rlim_t)> {
+fn needed_fds_for_up(
+    limits: &Limits,
+    machines: usize,
+    total_nics: usize,
+    no_gui: bool,
+) -> crate::Res<(usize, libc::rlim_t)> {
     let open = std::fs::read_dir("/proc/self/fd")
         .map_err(|e| format!("/proc/self/fd: {e}"))?
         .count();
-    let needed = compute_needed_fds(open, machines, limits.max_clients, limits.max_http_conns, no_gui);
+    let needed = compute_needed_fds(
+        open,
+        machines,
+        total_nics,
+        limits.max_clients,
+        limits.max_http_conns,
+        no_gui,
+    );
     let needed_rlim = libc::rlim_t::try_from(needed)
         .map_err(|_| format!("needed fd count {needed} overflows rlim_t"))?;
     Ok((needed, needed_rlim))
 }
 
-fn check_fd_hard_limit(limits: &Limits, machines: usize, no_gui: bool) -> crate::Res<()> {
-    let (needed, needed_rlim) = needed_fds_for_up(limits, machines, no_gui)?;
+fn check_fd_hard_limit(
+    limits: &Limits,
+    machines: usize,
+    total_nics: usize,
+    no_gui: bool,
+) -> crate::Res<()> {
+    let (needed, needed_rlim) = needed_fds_for_up(limits, machines, total_nics, no_gui)?;
     let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } != 0 {
         return Err(format!("getrlimit(RLIMIT_NOFILE): {}", io_err(&std::io::Error::last_os_error())));
@@ -424,29 +441,34 @@ fn check_fd_hard_limit(limits: &Limits, machines: usize, no_gui: bool) -> crate:
         if let Some(nr) = nr_open {
             if (needed as u64) > nr {
                 return Err(format!(
-                    "need {needed} open fds for {machines} machines, but RLIMIT_NOFILE hard limit is {} and fs.nr_open is {nr}; raise fs.nr_open (`sudo sysctl -w fs.nr_open={}`) and raise RLIMIT_NOFILE (`sudo prlimit --pid $$ --nofile={needed}:{needed}` or /etc/security/limits.conf)",
+                    "need {needed} open fds for {machines} machines ({total_nics} NICs), but RLIMIT_NOFILE hard limit is {} and fs.nr_open is {nr}; raise fs.nr_open (`sudo sysctl -w fs.nr_open={}`) and raise RLIMIT_NOFILE (`sudo prlimit --pid $$ --nofile={needed}:{needed}` or /etc/security/limits.conf)",
                     rlim.rlim_max,
                     needed.saturating_add(4096)
                 ));
             }
         }
         return Err(format!(
-            "need {needed} open fds for {machines} machines, but RLIMIT_NOFILE hard limit is {}; raise hard limit via `sudo prlimit --pid $$ --nofile={needed}:{needed}` or /etc/security/limits.conf (or lower [limits].max_clients / pass --no-gui)",
+            "need {needed} open fds for {machines} machines ({total_nics} NICs), but RLIMIT_NOFILE hard limit is {}; raise hard limit via `sudo prlimit --pid $$ --nofile={needed}:{needed}` or /etc/security/limits.conf (or lower [limits].max_clients / pass --no-gui)",
             rlim.rlim_max
         ));
     }
     Ok(())
 }
 
-fn ensure_fd_limit(limits: &Limits, machines: usize, no_gui: bool) -> crate::Res<()> {
-    let (_needed, needed_rlim) = needed_fds_for_up(limits, machines, no_gui)?;
+fn ensure_fd_limit(
+    limits: &Limits,
+    machines: usize,
+    total_nics: usize,
+    no_gui: bool,
+) -> crate::Res<()> {
+    let (_needed, needed_rlim) = needed_fds_for_up(limits, machines, total_nics, no_gui)?;
     let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } != 0 {
         return Err(format!("getrlimit(RLIMIT_NOFILE): {}", io_err(&std::io::Error::last_os_error())));
     }
     if needed_rlim > rlim.rlim_cur {
         if rlim.rlim_max != libc::RLIM_INFINITY && needed_rlim > rlim.rlim_max {
-            check_fd_hard_limit(limits, machines, no_gui)?;
+            check_fd_hard_limit(limits, machines, total_nics, no_gui)?;
         }
         let old_cur = rlim.rlim_cur;
         rlim.rlim_cur = needed_rlim;
@@ -571,7 +593,12 @@ fn cgroup_scope() -> std::io::Result<PathBuf> {
 
 pub(crate) fn up(cfg: Config) -> crate::Res<()> {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
-    check_fd_hard_limit(&cfg.topo.limits, cfg.topo.machines.len(), cfg.no_gui)?;
+    check_fd_hard_limit(
+        &cfg.topo.limits,
+        cfg.topo.machines.len(),
+        cfg.topo.total_nics,
+        cfg.no_gui,
+    )?;
     check_ns_limits(cfg.topo.machines.len())?;
 
     let scoped = std::env::var_os("NETSIM_SCOPED").map(|v| v == "1").unwrap_or(false);
@@ -604,7 +631,12 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
         }
     }
 
-    ensure_fd_limit(&cfg.topo.limits, cfg.topo.machines.len(), cfg.no_gui)?;
+    ensure_fd_limit(
+        &cfg.topo.limits,
+        cfg.topo.machines.len(),
+        cfg.topo.total_nics,
+        cfg.no_gui,
+    )?;
 
     let mut cg = SimCleanup::new();
 
@@ -803,7 +835,7 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
             fmt_ip(cfg.topo.machines[1].primary_ip()),
             cfg.bw_s,
             cfg.delay_s,
-            cfg.topo.machines[0].mtu,
+            cfg.topo.machines[0].nics[0].mtu,
             cfg.topo.ports[0].cfg.mtu,
             if cgroup.is_some() { "enabled" } else { "disabled" },
             gui_str
@@ -906,19 +938,27 @@ impl Drop for ParallelMachines {
     }
 }
 
-/// Tear down machine TUN/netns/utsns FDs concurrently so the kernel shares RCU grace periods.
+/// Tear down machine TUN FDs concurrently so the kernel shares RCU grace periods,
+/// retaining net/uts FDs on the calling thread until all TUN-close workers join.
 pub(crate) fn close_machines_parallel(machines: Vec<Option<Machine>>) {
-    let mut list: Vec<Machine> = machines.into_iter().flatten().collect();
-    if list.len() < 8 {
+    let list: Vec<Machine> = machines.into_iter().flatten().collect();
+    let total_tuns: usize = list.iter().map(|m| m.tuns.len()).sum();
+    if total_tuns < 8 {
         drop(list);
         return;
     }
-    let workers = list.len().min(64);
-    let chunk_size = list.len().div_ceil(workers);
+    let mut ns_fds: Vec<(File, File)> = Vec::with_capacity(list.len());
+    let mut all_tuns: Vec<File> = Vec::with_capacity(total_tuns);
+    for m in list {
+        ns_fds.push((m.net, m.uts));
+        all_tuns.extend(m.tuns);
+    }
+    let workers = total_tuns.min(64);
+    let chunk_size = all_tuns.len().div_ceil(workers);
     let mut handles = Vec::with_capacity(workers);
-    while !list.is_empty() {
-        let take = list.len().min(chunk_size);
-        let chunk: Vec<Machine> = list.drain(..take).collect();
+    while !all_tuns.is_empty() {
+        let take = all_tuns.len().min(chunk_size);
+        let chunk: Vec<File> = all_tuns.drain(..take).collect();
         match std::thread::Builder::new()
             .name("teardown".into())
             .stack_size(256 * 1024)
@@ -926,7 +966,7 @@ pub(crate) fn close_machines_parallel(machines: Vec<Option<Machine>>) {
         {
             Ok(h) => handles.push(h),
             Err(_) => {
-                drop(list);
+                drop(all_tuns);
                 break;
             }
         }
@@ -934,6 +974,7 @@ pub(crate) fn close_machines_parallel(machines: Vec<Option<Machine>>) {
     for h in handles {
         let _ = h.join();
     }
+    drop(ns_fds);
 }
 
 struct SetupShared {
@@ -1007,14 +1048,7 @@ fn setup_machines_parallel(machines: &[MachineSpec], sig_fd: i32) -> crate::Res<
                         break;
                     }
                     let spec = &sh.specs[mid];
-                    match setup_machine(
-                        &spec.name,
-                        &spec.ips,
-                        spec.mtu,
-                        sh.sig_fd,
-                        sh.cancel_efd,
-                        Duration::from_secs(5),
-                    ) {
+                    match setup_machine(spec, sh.sig_fd, sh.cancel_efd, Duration::from_secs(5)) {
                         Ok(m) => local.push((mid, m)),
                         Err(e) => {
                             sh.trip_cancel(e);
@@ -1071,13 +1105,12 @@ fn setup_machines_parallel(machines: &[MachineSpec], sig_fd: i32) -> crate::Res<
 }
 
 pub(crate) fn setup_machine(
-    name: &str,
-    ips: &[([u8; 4], u8)],
-    mtu: usize,
+    spec: &MachineSpec,
     sig_fd: i32,
     cancel_fd: i32,
     timeout: Duration,
 ) -> crate::Res<Machine> {
+    let name = &spec.name;
     if unsafe { libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWUTS) } != 0 {
         let e = std::io::Error::last_os_error();
         let hint = if e.raw_os_error() == Some(libc::ENOSPC) {
@@ -1087,26 +1120,9 @@ pub(crate) fn setup_machine(
         };
         return Err(format!("unshare(CLONE_NEWNET | CLONE_NEWUTS) for {name}: {e}{hint}"));
     }
-    let hn = CString::new(name).map_err(|_| format!("bad hostname {name}"))?;
+    let hn = CString::new(name.as_str()).map_err(|_| format!("bad hostname {name}"))?;
     if unsafe { libc::sethostname(hn.as_ptr(), name.len()) } != 0 {
         return Err(format!("sethostname({name}): {}", io_err(&std::io::Error::last_os_error())));
-    }
-    let tun = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open("/dev/net/tun")
-        .map_err(|e| format!("/dev/net/tun: {e}"))?;
-    let mut ifr: IfReq = unsafe { std::mem::zeroed() };
-    ifr.name[..5].copy_from_slice(b"tun0\0");
-    ifr.flags = (libc::IFF_TUN | libc::IFF_NO_PI) as u16;
-    let rc = unsafe { libc::ioctl(tun.as_raw_fd(), TUNSETIFF, &mut ifr as *mut IfReq) };
-    if rc != 0 {
-        return Err(format!("TUNSETIFF for {name}: {}", io_err(&std::io::Error::last_os_error())));
-    }
-    let rc = unsafe { libc::ioctl(tun.as_raw_fd(), TUNSETOFFLOAD, 0u64 as libc::c_ulong) };
-    if rc != 0 {
-        return Err(format!("TUNSETOFFLOAD for {name}: {}", io_err(&std::io::Error::last_os_error())));
     }
     for p in [
         "/proc/sys/net/ipv6/conf/all/disable_ipv6",
@@ -1114,16 +1130,83 @@ pub(crate) fn setup_machine(
     ] {
         write_file(Path::new(p), "1\n").map_err(|e| format!("{p}: {e}"))?;
     }
-    write_file(Path::new("/proc/sys/net/ipv4/ip_forward"), "0\n").map_err(|e| format!("ip_forward: {e}"))?;
+    write_file(
+        Path::new("/proc/sys/net/ipv4/ip_forward"),
+        if spec.ip_forward { "1\n" } else { "0\n" },
+    )
+    .map_err(|e| format!("ip_forward: {e}"))?;
+    if spec.nics.len() > 1 || spec.ip_forward {
+        for p in [
+            "/proc/sys/net/ipv4/conf/all/rp_filter",
+            "/proc/sys/net/ipv4/conf/default/rp_filter",
+        ] {
+            write_file(Path::new(p), "0\n").map_err(|e| format!("{p}: {e}"))?;
+        }
+    }
+
+    let mut tuns = Vec::with_capacity(spec.nics.len());
+    for nic in &spec.nics {
+        let tun = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open("/dev/net/tun")
+            .map_err(|e| format!("/dev/net/tun: {e}"))?;
+        let mut ifr: IfReq = unsafe { std::mem::zeroed() };
+        let nb = nic.name.as_bytes();
+        if nb.len() > 15 {
+            return Err(format!("NIC name '{}' on {name} exceeds 15 bytes", nic.name));
+        }
+        ifr.name[..nb.len()].copy_from_slice(nb);
+        ifr.name[nb.len()] = 0;
+        ifr.flags = (libc::IFF_TUN | libc::IFF_NO_PI) as u16;
+        let rc = unsafe { libc::ioctl(tun.as_raw_fd(), TUNSETIFF, &mut ifr as *mut IfReq) };
+        if rc != 0 {
+            return Err(format!(
+                "TUNSETIFF({}) for {name}: {}",
+                nic.name,
+                io_err(&std::io::Error::last_os_error())
+            ));
+        }
+        let rc = unsafe { libc::ioctl(tun.as_raw_fd(), TUNSETOFFLOAD, 0u64 as libc::c_ulong) };
+        if rc != 0 {
+            return Err(format!(
+                "TUNSETOFFLOAD({}) for {name}: {}",
+                nic.name,
+                io_err(&std::io::Error::last_os_error())
+            ));
+        }
+        tuns.push(tun);
+    }
+
     let ctx = crate::netlink::CancelCtx {
         sig_fd,
         cancel_fd,
         deadline: Instant::now() + timeout,
     };
-    crate::netlink::configure_machine_net(name, "tun0", ips, mtu, &ctx)
+    let nic_cfgs: Vec<crate::netlink::NicNetConfig<'_>> = spec
+        .nics
+        .iter()
+        .map(|nic| crate::netlink::NicNetConfig {
+            ifname: &nic.name,
+            ips: &nic.ips,
+            mtu: nic.mtu,
+        })
+        .collect();
+    let route_cfgs: Vec<crate::netlink::RouteNetConfig> = spec
+        .routes
+        .iter()
+        .map(|r| crate::netlink::RouteNetConfig {
+            dst: r.dst,
+            gw: r.gw,
+            onlink: r.onlink,
+            nic_idx: r.nic_idx,
+        })
+        .collect();
+    crate::netlink::configure_machine_nics(name, &nic_cfgs, &route_cfgs, &ctx)
         .map_err(|e| format!("netlink config for {name}: {e}"))?;
     Ok(Machine {
-        tun,
+        tuns,
         net: open_ns("/proc/thread-self/ns/net")?,
         uts: open_ns("/proc/thread-self/ns/uts")?,
     })
@@ -1163,12 +1246,22 @@ fn unix_listen(path: &Path) -> crate::Res<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::topo::{NicSpec, RouteSpec};
 
     fn mk_spec(name: &str) -> MachineSpec {
         MachineSpec {
             name: name.into(),
-            ips: vec![([10, 0, 0, 1], 24)],
-            mtu: 1500,
+            nics: vec![NicSpec {
+                name: "tun0".into(),
+                ips: vec![([10, 0, 0, 1], 24)],
+                mtu: 1500,
+                out_port: None,
+                link_id: None,
+                tun_id: 0,
+                default_route: None,
+            }],
+            ip_forward: false,
+            routes: vec![RouteSpec { dst: None, gw: None, onlink: false, nic_idx: 0 }],
         }
     }
 

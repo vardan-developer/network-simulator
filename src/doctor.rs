@@ -113,6 +113,7 @@ pub fn compute_capacity(inp: &CapacityInput) -> CapacityEstimate {
     let fixed_fds = compute_needed_fds(
         inp.open_fds_baseline,
         0,
+        0,
         DEFAULT_MAX_CLIENTS,
         DEFAULT_MAX_HTTP_CONNS,
         false,
@@ -935,7 +936,7 @@ mod linux {
             status: if lim_warns.is_empty() { CheckStatus::Ok } else { CheckStatus::Warn },
             summary: if lim_warns.is_empty() {
                 format!(
-                    "upper-bound estimate ~{} machines (bottleneck: {}, NOFILE soft/hard={}/{})",
+                    "single-NIC upper-bound estimate ~{} machines (bottleneck: {}, NOFILE soft/hard={}/{})",
                     cap.est_max_machines_upper_bound,
                     cap.bottleneck,
                     cap.rlimit_nofile_soft,
@@ -945,7 +946,7 @@ mod linux {
                 format!("tight host limits: {}", lim_warns.join(", "))
             },
             detail: Some(format!(
-                "conditional upper-bound estimate (depends on topology, routing size & in-machine workloads); per-user ns ceilings shared across all processes (net={:?}, uts={:?}, user={:?})",
+                "conditional single-NIC upper-bound estimate (depends on topology, NIC count, routing size & in-machine workloads); per-user ns ceilings shared across all processes (net={:?}, uts={:?}, user={:?})",
                 cap.max_net_ns, cap.max_uts_ns, cap.max_user_ns
             )),
             fix: if lim_fixes.is_empty() { None } else { Some(lim_fixes.join("; ")) },
@@ -1236,7 +1237,7 @@ mod linux {
         }
         if let Some(ref cap) = report.capacity {
             println!(
-                "\nCapacity (upper-bound estimate, conditional on topology/routes/workloads): ~{} machines (bottleneck: {})",
+                "\nCapacity (single-NIC upper-bound estimate, conditional on topology/routes/workloads): ~{} machines (bottleneck: {})",
                 cap.est_max_machines_upper_bound, cap.bottleneck
             );
             println!(
@@ -2306,12 +2307,14 @@ mod tests {
 
     #[test]
     fn compute_needed_fds_and_capacity_bottlenecks() {
-        // 16 open, 0 machines, 64 clients, 64 http, gui enabled -> 16 + 0 + 256 + 64 + 128 = 464
-        assert_eq!(compute_needed_fds(16, 0, 64, 64, false), 464);
+        // 16 open, 0 machines, 0 nics, 64 clients, 64 http, gui enabled -> 16 + 0 + 256 + 64 + 128 = 464
+        assert_eq!(compute_needed_fds(16, 0, 0, 64, 64, false), 464);
         // --no-gui drops gui_fds -> 400
-        assert_eq!(compute_needed_fds(16, 0, 64, 64, true), 400);
-        // 1000 machines -> 464 + 3000 = 3464
-        assert_eq!(compute_needed_fds(16, 1000, 64, 64, false), 3464);
+        assert_eq!(compute_needed_fds(16, 0, 0, 64, 64, true), 400);
+        // 1000 single-NIC machines -> 464 + 3000 = 3464
+        assert_eq!(compute_needed_fds(16, 1000, 1000, 64, 64, false), 3464);
+        // 10 multi-NIC machines with 64 NICs each -> 464 + 20 + 640 = 1124
+        assert_eq!(compute_needed_fds(16, 10, 640, 64, 64, false), 1124);
 
         let base = CapacityInput {
             open_fds_baseline: 16,

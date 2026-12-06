@@ -1926,7 +1926,7 @@ mod tests {
                     p[16..20].copy_from_slice(&[10, 0, 0, 2]);
                     let c = crate::packet::checksum(&p[..20]);
                     p[10..12].copy_from_slice(&c.to_be_bytes());
-                    sim.enqueue_ingress(0, p, MonoTime(1_000));
+                    sim.enqueue_ingress(0, 0, p, MonoTime(1_000));
                     while let Some(item) = sim.pop_event() {
                         if let StepOutcome::DeliverTun { mid, kind, pkt, .. } = sim.process_item(item) {
                             sim.record_tun_write(mid, kind, WriteOutcome::Ok(pkt.len()));

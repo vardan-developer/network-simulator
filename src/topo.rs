@@ -15,6 +15,7 @@ use crate::port::{Framing, JitterDist, LossModel, PortConfig};
 
 pub(crate) const MAX_BW_BPS: u64 = 1_000_000_000_000;
 pub(crate) const LEGACY_ROUTER_IP: [u8; 4] = [100, 64, 0, 1];
+pub(crate) const MAX_NICS_PER_MACHINE: usize = 64;
 pub(crate) const MAX_NODES: usize = 4_096;
 pub(crate) const MAX_SWITCHES: usize = 512;
 pub(crate) const MAX_LINKS: usize = 16_384;
@@ -75,19 +76,21 @@ impl Default for Limits {
 pub(crate) fn compute_needed_fds(
     open: usize,
     machines: usize,
+    total_nics: usize,
     max_clients: usize,
     max_http_conns: usize,
     no_gui: bool,
 ) -> usize {
     let gui_fds = if no_gui { 0 } else { max_http_conns };
-    // 3 persistent fds/machine (tun, netns, utsns)
+    // Persistent FDs: 2/machine (netns, utsns) + 1/NIC (tun)
     // + 4 fds/control client (1 unix socket + up to 3 temp dup'd ns fds on exec_attach)
     // + gui_fds (HTTP/SSE sockets)
     // + 128 runtime reserve: covers fixed startup FDs (listen_fd, gui_listener, lock_fd,
     //   sig_fd, user_ns, cancel_efd = ~6), up to 16 parallel setup workers * 2 transient FDs
     //   each (netlink socket + if_nametoindex/sysctl FD = <= 32, ~38 peak during setup),
     //   and later epoll + timerfd + ctrl_efd + tokio reactor + accept transients.
-    open.saturating_add(machines.saturating_mul(3))
+    open.saturating_add(machines.saturating_mul(2))
+        .saturating_add(total_nics)
         .saturating_add(max_clients.saturating_mul(4))
         .saturating_add(gui_fds)
         .saturating_add(128)
@@ -106,6 +109,7 @@ pub struct NodeSpec {
     pub ips: Vec<[u8; 4]>,
     #[allow(dead_code)]
     pub tier: Option<u8>,
+    pub is_transit: bool,
 }
 
 impl NodeSpec {
@@ -115,19 +119,53 @@ impl NodeSpec {
 }
 
 #[derive(Debug, Clone)]
-pub struct MachineSpec {
+pub struct NicSpec {
     pub name: String,
     pub ips: Vec<([u8; 4], u8)>,
     pub mtu: usize,
+    pub out_port: Option<usize>,
+    pub link_id: Option<usize>,
+    pub tun_id: usize,
+    pub default_route: Option<bool>,
 }
 
-impl MachineSpec {
+impl NicSpec {
     pub fn primary_ip(&self) -> [u8; 4] {
         self.ips[0].0
     }
 
     pub fn has_ip(&self, ip: [u8; 4]) -> bool {
         self.ips.iter().any(|(a, _)| *a == ip)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteSpec {
+    pub dst: Option<([u8; 4], u8)>,
+    pub gw: Option<[u8; 4]>,
+    pub onlink: bool,
+    pub nic_idx: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct MachineSpec {
+    pub name: String,
+    pub nics: Vec<NicSpec>,
+    pub ip_forward: bool,
+    pub routes: Vec<RouteSpec>,
+}
+
+impl MachineSpec {
+    pub fn primary_ip(&self) -> [u8; 4] {
+        self.nics[0].ips[0].0
+    }
+
+    pub fn has_ip(&self, ip: [u8; 4]) -> bool {
+        self.nics.iter().any(|n| n.has_ip(ip))
+    }
+
+    pub fn nic_by_name(&self, name: &str) -> Option<usize> {
+        self.nics.iter().position(|n| n.name == name)
     }
 }
 
@@ -144,6 +182,8 @@ pub struct PortSpec {
     pub name: String,
     pub src_node: usize,
     pub dst_node: usize,
+    pub src_nic: Option<usize>,
+    pub dst_nic: Option<usize>,
     pub cost: u32,
     pub cfg: PortConfig,
 }
@@ -153,6 +193,8 @@ pub struct LinkSpec {
     pub id: usize,
     pub a_node: usize,
     pub b_node: usize,
+    pub a_nic: Option<usize>,
+    pub b_nic: Option<usize>,
     pub port_ab: usize,
     pub port_ba: usize,
     pub parallel_idx: Option<usize>,
@@ -186,15 +228,32 @@ pub struct Topology {
     pub ports: Vec<PortSpec>,
     pub links: Vec<LinkSpec>,
     pub link_count: usize,
+    pub total_nics: usize,
+    pub tun_owner: Vec<(usize, usize)>,
     pub node_by_name: HashMap<String, usize>,
     pub machine_by_name: HashMap<String, usize>,
-    pub machine_out_port: Vec<Option<usize>>,
-    pub machine_link: Vec<Option<usize>>,
-    pub ip_to_machine: HashMap<u32, usize>,
+    pub ip_to_nic: HashMap<u32, (usize, usize)>,
     pub broadcast_ips: HashSet<[u8; 4]>,
 }
 
 impl Topology {
+    pub fn ip_to_machine(&self, ip: [u8; 4]) -> Option<usize> {
+        self.ip_to_nic.get(&u32::from_be_bytes(ip)).map(|&(mid, _)| mid)
+    }
+
+    #[allow(dead_code)]
+    pub fn ip_to_nic(&self, ip: [u8; 4]) -> Option<(usize, usize)> {
+        self.ip_to_nic.get(&u32::from_be_bytes(ip)).copied()
+    }
+
+    pub fn machine_links(&self, mid: usize) -> Vec<usize> {
+        self.machines[mid]
+            .nics
+            .iter()
+            .filter_map(|nic| nic.link_id)
+            .collect()
+    }
+
     pub fn two_machine(
         sim: String,
         seed: u64,
@@ -205,18 +264,54 @@ impl Topology {
     ) -> Self {
         let m0 = MachineSpec {
             name: "a".into(),
-            ips: vec![([10, 0, 0, 1], 24)],
-            mtu,
+            nics: vec![NicSpec {
+                name: "tun0".into(),
+                ips: vec![([10, 0, 0, 1], 24)],
+                mtu,
+                out_port: Some(0),
+                link_id: Some(0),
+                tun_id: 0,
+                default_route: None,
+            }],
+            ip_forward: false,
+            routes: vec![RouteSpec { dst: None, gw: None, onlink: false, nic_idx: 0 }],
         };
         let m1 = MachineSpec {
             name: "b".into(),
-            ips: vec![([10, 0, 0, 2], 24)],
-            mtu,
+            nics: vec![NicSpec {
+                name: "tun0".into(),
+                ips: vec![([10, 0, 0, 2], 24)],
+                mtu,
+                out_port: Some(1),
+                link_id: Some(0),
+                tun_id: 1,
+                default_route: None,
+            }],
+            ip_forward: false,
+            routes: vec![RouteSpec { dst: None, gw: None, onlink: false, nic_idx: 0 }],
         };
         let [c0, c1] = port_cfgs;
         let ports = vec![
-            PortSpec { id: 0, name: "a->b".into(), src_node: 0, dst_node: 1, cost: 1, cfg: c0 },
-            PortSpec { id: 1, name: "b->a".into(), src_node: 1, dst_node: 0, cost: 1, cfg: c1 },
+            PortSpec {
+                id: 0,
+                name: "a->b".into(),
+                src_node: 0,
+                dst_node: 1,
+                src_nic: Some(0),
+                dst_nic: Some(0),
+                cost: 1,
+                cfg: c0,
+            },
+            PortSpec {
+                id: 1,
+                name: "b->a".into(),
+                src_node: 1,
+                dst_node: 0,
+                src_nic: Some(0),
+                dst_nic: Some(0),
+                cost: 1,
+                cfg: c1,
+            },
         ];
         Topology {
             sim,
@@ -230,8 +325,20 @@ impl Topology {
             legacy_router_ip: LEGACY_ROUTER_IP,
             limits: Limits::default(),
             nodes: vec![
-                NodeSpec { name: "a".into(), kind: NodeKind::Machine(0), ips: vec![[10, 0, 0, 1]], tier: None },
-                NodeSpec { name: "b".into(), kind: NodeKind::Machine(1), ips: vec![[10, 0, 0, 2]], tier: None },
+                NodeSpec {
+                    name: "a".into(),
+                    kind: NodeKind::Machine(0),
+                    ips: vec![[10, 0, 0, 1]],
+                    tier: None,
+                    is_transit: false,
+                },
+                NodeSpec {
+                    name: "b".into(),
+                    kind: NodeKind::Machine(1),
+                    ips: vec![[10, 0, 0, 2]],
+                    tier: None,
+                    is_transit: false,
+                },
             ],
             machines: vec![m0, m1],
             switches: Vec::new(),
@@ -240,20 +347,48 @@ impl Topology {
                 id: 0,
                 a_node: 0,
                 b_node: 1,
+                a_nic: Some(0),
+                b_nic: Some(0),
                 port_ab: 0,
                 port_ba: 1,
                 parallel_idx: None,
             }],
             link_count: 1,
+            total_nics: 2,
+            tun_owner: vec![(0, 0), (1, 0)],
             node_by_name: HashMap::from([("a".into(), 0), ("b".into(), 1)]),
             machine_by_name: HashMap::from([("a".into(), 0), ("b".into(), 1)]),
-            machine_out_port: vec![Some(0), Some(1)],
-            machine_link: vec![Some(0), Some(0)],
-            ip_to_machine: HashMap::from([
-                (u32::from_be_bytes([10, 0, 0, 1]), 0),
-                (u32::from_be_bytes([10, 0, 0, 2]), 1),
+            ip_to_nic: HashMap::from([
+                (u32::from_be_bytes([10, 0, 0, 1]), (0, 0)),
+                (u32::from_be_bytes([10, 0, 0, 2]), (1, 0)),
             ]),
             broadcast_ips: HashSet::from([[10, 0, 0, 255]]),
+        }
+    }
+
+    pub fn resolve_endpoint(&self, spec: &str) -> Result<(usize, Option<usize>), String> {
+        let (node_name, nic_opt) = parse_endpoint(spec);
+        let Some(&nid) = self.node_by_name.get(node_name) else {
+            return Err(format!("unknown node '{node_name}'"));
+        };
+        let Some(nic_name) = nic_opt else {
+            return Ok((nid, None));
+        };
+        match self.nodes[nid].kind {
+            NodeKind::Switch(_) => Err(format!("switch '{node_name}' does not have NICs")),
+            NodeKind::Machine(mid) => {
+                let m = &self.machines[mid];
+                match m.nic_by_name(nic_name) {
+                    Some(idx) => Ok((nid, Some(idx))),
+                    None => {
+                        let avail: Vec<&str> = m.nics.iter().map(|n| n.name.as_str()).collect();
+                        Err(format!(
+                            "unknown NIC '{nic_name}' on machine '{node_name}' (available: {})",
+                            avail.join(", ")
+                        ))
+                    }
+                }
+            }
         }
     }
 
@@ -264,9 +399,9 @@ impl Topology {
         index: Option<usize>,
         dir: LinkDir,
     ) -> Result<(usize, Vec<usize>), String> {
+        let (a_nid, _) = self.resolve_endpoint(a)?;
         let link_id = self.resolve_link(a, b, index)?;
         let link = &self.links[link_id];
-        let a_nid = self.node_by_name[a];
         let (ab, ba) = if link.a_node == a_nid {
             (link.port_ab, link.port_ba)
         } else {
@@ -281,16 +416,21 @@ impl Topology {
     }
 
     pub fn resolve_link(&self, a: &str, b: &str, index: Option<usize>) -> Result<usize, String> {
-        let Some(&a_nid) = self.node_by_name.get(a) else {
-            return Err(format!("unknown node '{a}'"));
-        };
-        let Some(&b_nid) = self.node_by_name.get(b) else {
-            return Err(format!("unknown node '{b}'"));
-        };
+        let (a_nid, a_nic) = self.resolve_endpoint(a)?;
+        let (b_nid, b_nic) = self.resolve_endpoint(b)?;
         let matches: Vec<&LinkSpec> = self
             .links
             .iter()
-            .filter(|l| (l.a_node == a_nid && l.b_node == b_nid) || (l.a_node == b_nid && l.b_node == a_nid))
+            .filter(|l| {
+                (l.a_node == a_nid
+                    && l.b_node == b_nid
+                    && (a_nic.is_none() || l.a_nic == a_nic)
+                    && (b_nic.is_none() || l.b_nic == b_nic))
+                    || (l.a_node == b_nid
+                        && l.b_node == a_nid
+                        && (b_nic.is_none() || l.a_nic == b_nic)
+                        && (a_nic.is_none() || l.b_nic == a_nic))
+            })
             .collect();
         match matches.len() {
             0 => Err(format!("no link between '{a}' and '{b}'")),
@@ -327,16 +467,39 @@ impl Topology {
 
     pub fn hosts_for(&self, mid: usize) -> String {
         let mut out = String::from("127.0.0.1 localhost\n");
-        if self.dns_machine.is_some() {
-            let m = &self.machines[mid];
-            for (ip, _) in &m.ips {
-                out.push_str(&format!("{} {}\n", fmt_ip(*ip), m.name));
+        let mut used_aliases: HashSet<String> = self
+            .node_by_name
+            .keys()
+            .map(|k| k.to_ascii_lowercase())
+            .collect();
+
+        let mut emit_machine = |m: &MachineSpec| {
+            let multi = m.nics.len() > 1;
+            for nic in &m.nics {
+                let alias = if multi {
+                    let cand = format!("{}.{}", nic.name, m.name);
+                    if used_aliases.insert(cand.to_ascii_lowercase()) {
+                        Some(cand)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                for &(ip, _) in &nic.ips {
+                    out.push_str(&format!("{} {}\n", fmt_ip(ip), m.name));
+                    if let Some(ref al) = alias {
+                        out.push_str(&format!("{} {}\n", fmt_ip(ip), al));
+                    }
+                }
             }
+        };
+
+        if self.dns_machine.is_some() {
+            emit_machine(&self.machines[mid]);
         } else {
             for m in &self.machines {
-                for (ip, _) in &m.ips {
-                    out.push_str(&format!("{} {}\n", fmt_ip(*ip), m.name));
-                }
+                emit_machine(m);
             }
             for s in &self.switches {
                 out.push_str(&format!("{} {}\n", fmt_ip(s.infra_ip), s.name));
@@ -504,6 +667,26 @@ struct LinkRaw {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct NicRaw {
+    name: Option<Spanned<String>>,
+    ip: Option<Spanned<String>>,
+    ips: Option<Spanned<Vec<Spanned<String>>>>,
+    subnet: Option<Spanned<String>>,
+    mtu: Option<Spanned<i64>>,
+    default_route: Option<Spanned<bool>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouteRaw {
+    dst: Option<Spanned<String>>,
+    dev: Option<Spanned<String>>,
+    gw: Option<Spanned<String>>,
+    onlink: Option<Spanned<bool>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NodeRaw {
     name: Option<Spanned<String>>,
     kind: Option<Spanned<String>>,
@@ -512,6 +695,9 @@ struct NodeRaw {
     subnet: Option<Spanned<String>>,
     mtu: Option<Spanned<i64>>,
     fwd_delay: Option<Spanned<Scalar>>,
+    ip_forward: Option<Spanned<bool>>,
+    nic: Option<Vec<Spanned<NicRaw>>>,
+    route: Option<Vec<Spanned<RouteRaw>>>,
 }
 
 // ---------------------------------------------------------------- layer parsing & merge
@@ -799,6 +985,24 @@ enum PendingMachineIps {
     FromSubnet { net: Ipv4Net, mode: IpMode, min_host: u32 },
 }
 
+struct PendingNic {
+    line_start: usize,
+    name: String,
+    ips: PendingMachineIps,
+    mtu: Option<usize>,
+    default_route: Option<bool>,
+}
+
+struct PendingRoute {
+    line_start: usize,
+    dst: Option<([u8; 4], u8)>,
+    dst_span: usize,
+    nic_idx: usize,
+    dev_name: String,
+    gw: Option<([u8; 4], usize)>,
+    onlink: bool,
+}
+
 struct PendingNode {
     line_start: usize,
     name: String,
@@ -808,8 +1012,10 @@ struct PendingNode {
 
 enum PendingNodeKind {
     Machine {
-        ips: PendingMachineIps,
-        mtu: Option<usize>,
+        nics: Vec<PendingNic>,
+        ip_forward: bool,
+        explicit_nics: bool,
+        routes: Vec<PendingRoute>,
     },
     Switch {
         explicit_ip: Option<[u8; 4]>,
@@ -841,6 +1047,8 @@ struct PendingGenLink {
 struct ResolvedLink {
     a_node: usize,
     b_node: usize,
+    a_nic: Option<usize>,
+    b_nic: Option<usize>,
     eff_ab: EffectivePort,
     eff_ba: EffectivePort,
     line_start: usize,
@@ -893,6 +1101,8 @@ fn resolve_link_ports(
     src: &str,
     a_node: usize,
     b_node: usize,
+    a_nic: Option<usize>,
+    b_nic: Option<usize>,
     a_span: usize,
     b_span: usize,
     between_span: usize,
@@ -902,10 +1112,12 @@ fn resolve_link_ports(
     ab_layer: Option<&PortLayer>,
     ba_layer: Option<&PortLayer>,
     nodes: &[NodeSpec],
+    machines: &[MachineSpec],
+    machine_explicit_nics: &[bool],
     switches: &[SwitchSpec],
     profiles: &HashMap<String, PortLayer>,
     used_profiles: &mut HashSet<String>,
-    machine_link_count: &mut [usize],
+    nic_link_count: &mut [Vec<usize>],
     pair_totals: &mut HashMap<(usize, usize), usize>,
 ) -> Result<ResolvedLink, String> {
     if a_node == b_node {
@@ -916,15 +1128,27 @@ fn resolve_link_ports(
             &format!("self-link on '{}' is not allowed", nodes[a_node].name),
         ));
     }
-    for (nid, sp_end) in [(a_node, a_span), (b_node, b_span)] {
+    for (nid, nic_opt, sp_end) in [(a_node, a_nic, a_span), (b_node, b_nic, b_span)] {
         if let NodeKind::Machine(mid) = nodes[nid].kind {
-            machine_link_count[mid] += 1;
-            if machine_link_count[mid] > 1 {
+            let nic_idx = nic_opt.expect("machine link endpoint must resolve to a NIC index");
+            nic_link_count[mid][nic_idx] += 1;
+            if nic_link_count[mid][nic_idx] > 1 {
+                if machines[mid].nics.len() == 1 && !machine_explicit_nics[mid] {
+                    return Err(at_err(
+                        file,
+                        src,
+                        sp_end,
+                        &format!("machine '{}' cannot have more than 1 link", nodes[nid].name),
+                    ));
+                }
                 return Err(at_err(
                     file,
                     src,
                     sp_end,
-                    &format!("machine '{}' cannot have more than 1 link", nodes[nid].name),
+                    &format!(
+                        "machine '{}' NIC '{}' cannot have more than 1 link",
+                        nodes[nid].name, machines[mid].nics[nic_idx].name
+                    ),
                 ));
             }
         }
@@ -974,7 +1198,7 @@ fn resolve_link_ports(
 
     let pair = (a_node.min(b_node), a_node.max(b_node));
     *pair_totals.entry(pair).or_insert(0) += 1;
-    Ok(ResolvedLink { a_node, b_node, eff_ab, eff_ba, line_start: link_start })
+    Ok(ResolvedLink { a_node, b_node, a_nic, b_nic, eff_ab, eff_ba, line_start: link_start })
 }
 
 fn parse_limit_usize(
@@ -1432,8 +1656,16 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                     name: node_name,
                     tier: Some(2),
                     kind: PendingNodeKind::Machine {
-                        ips: PendingMachineIps::FromSubnet { net: leaf_net, mode: sl.ip_mode, min_host: 10 },
-                        mtu: None,
+                        nics: vec![PendingNic {
+                            line_start: sl.line_start,
+                            name: "tun0".into(),
+                            ips: PendingMachineIps::FromSubnet { net: leaf_net, mode: sl.ip_mode, min_host: 10 },
+                            mtu: None,
+                            default_route: None,
+                        }],
+                        ip_forward: false,
+                        explicit_nics: false,
+                        routes: Vec::new(),
                     },
                 });
             }
@@ -1477,124 +1709,264 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                 if let Some(fd) = nr.fwd_delay {
                     return Err(at_err(file, src, fd.span().start, "fwd_delay is only valid on switches"));
                 }
-                if nr.ip.is_some() && nr.ips.is_some() {
-                    return Err(at_err(
-                        file,
-                        src,
-                        nr.ips.unwrap().span().start,
-                        &format!("machine '{name}' cannot specify both 'ip' and 'ips'"),
-                    ));
-                }
-                let mtu = match nr.mtu {
-                    Some(m) => {
-                        let v = *m.get_ref();
-                        if !(68..=65535).contains(&v) {
-                            return Err(at_err(file, src, m.span().start, &format!("mtu must be in 68..=65535, got {v}")));
-                        }
-                        Some(v as usize)
-                    }
-                    None => None,
-                };
-                let subnet = match nr.subnet {
-                    Some(sp_sub) => {
-                        let sub = Ipv4Net::from_str(sp_sub.get_ref()).map_err(|e| {
-                            at_err(file, src, sp_sub.span().start, &format!("invalid subnet '{}': {e}", sp_sub.get_ref()))
-                        })?;
-                        if sub.prefix_len() == 0 {
-                            return Err(at_err(file, src, sp_sub.span().start, "subnet prefix must be 1..=32"));
-                        }
-                        if is_all_martian_net(sub) {
-                            return Err(at_err(file, src, sp_sub.span().start, &format!("martian subnet '{sub}' is not allowed")));
-                        }
-                        if sub.prefix_len() <= 30 {
-                            broadcast_ips.insert(sub.broadcast().octets());
-                        }
-                        Some((sub, sp_sub.span().start))
-                    }
-                    None => None,
-                };
+                let ip_forward = nr.ip_forward.map(|sp| *sp.get_ref()).unwrap_or(false);
+                let mut default_route_true_span: Option<usize> = None;
 
-                let mut raw_ip_list: Vec<(String, usize)> = Vec::new();
-                if let Some(sp_ip) = nr.ip {
-                    let start = sp_ip.span().start;
-                    raw_ip_list.push((sp_ip.into_inner(), start));
-                } else if let Some(sp_ips) = nr.ips {
-                    let list_start = sp_ips.span().start;
-                    let vec = sp_ips.into_inner();
-                    if vec.is_empty() {
-                        return Err(at_err(file, src, list_start, &format!("machine '{name}' cannot have empty 'ips'")));
+                let (nics, explicit_nics) = if let Some(raw_nics) = nr.nic {
+                    if raw_nics.is_empty() {
+                        return Err(at_err(file, src, node_start, &format!("machine '{name}' cannot have empty 'nic'")));
                     }
-                    for item in vec {
-                        let start = item.span().start;
-                        raw_ip_list.push((item.into_inner(), start));
+                    if raw_nics.len() > MAX_NICS_PER_MACHINE {
+                        return Err(at_err(
+                            file,
+                            src,
+                            raw_nics[MAX_NICS_PER_MACHINE].span().start,
+                            &format!("machine '{name}' has {} NICs, max is {MAX_NICS_PER_MACHINE}", raw_nics.len()),
+                        ));
                     }
-                }
+                    if let Some(sp) = nr.ip {
+                        return Err(at_err(file, src, sp.span().start, &format!("machine '{name}' cannot specify top-level 'ip' when [[node.nic]] is used")));
+                    }
+                    if let Some(sp) = nr.ips {
+                        return Err(at_err(file, src, sp.span().start, &format!("machine '{name}' cannot specify top-level 'ips' when [[node.nic]] is used")));
+                    }
+                    if let Some(sp) = nr.subnet {
+                        return Err(at_err(file, src, sp.span().start, &format!("machine '{name}' cannot specify top-level 'subnet' when [[node.nic]] is used")));
+                    }
+                    if let Some(sp) = nr.mtu {
+                        return Err(at_err(file, src, sp.span().start, &format!("machine '{name}' cannot specify top-level 'mtu' when [[node.nic]] is used")));
+                    }
 
-                let ips = if !raw_ip_list.is_empty() {
-                    let mut parsed = Vec::with_capacity(raw_ip_list.len());
-                    for (ip_str, ip_start) in raw_ip_list {
-                        let net = Ipv4Net::from_str(&ip_str).map_err(|e| {
-                            at_err(file, src, ip_start, &format!("invalid IP/prefix '{ip_str}' on machine '{name}': {e}"))
-                        })?;
-                        if net.prefix_len() == 0 {
-                            return Err(at_err(file, src, ip_start, "prefix length must be 1..=32"));
-                        }
-                        if let Some((sub, _)) = subnet {
-                            if !sub.contains(&net.addr()) {
-                                return Err(at_err(
-                                    file,
-                                    src,
-                                    ip_start,
-                                    &format!("IP {} does not lie inside subnet {sub}", net.addr()),
-                                ));
+                    let mut seen_nic_names: HashMap<String, usize> = HashMap::new();
+                    let mut parsed_nics = Vec::with_capacity(raw_nics.len());
+                    for (nic_idx, sp_nic) in raw_nics.into_iter().enumerate() {
+                        let nic_start = sp_nic.span().start;
+                        let nic_raw = sp_nic.into_inner();
+                        let (nic_name, nic_name_span) = match nic_raw.name {
+                            Some(sp) => {
+                                let st = sp.span().start;
+                                (sp.into_inner(), st)
                             }
-                        }
-                        let octs = net.addr().octets();
-                        if is_martian(octs) {
-                            return Err(at_err(file, src, ip_start, &format!("martian IP {} is not allowed", net.addr())));
-                        }
-                        if net.prefix_len() <= 30 {
-                            let u = u32::from(net.addr());
-                            let net_u = u32::from(net.network());
-                            let bcast_u = u32::from(net.broadcast());
-                            if u == net_u || u == bcast_u {
-                                return Err(at_err(
-                                    file,
-                                    src,
-                                    ip_start,
-                                    &format!("IP {} is network or broadcast address of {net}", net.addr()),
-                                ));
-                            }
-                            broadcast_ips.insert(net.broadcast().octets());
-                        }
-                        if let Some(&prev) = reserved_ips.get(&octs) {
+                            None => (format!("tun{nic_idx}"), nic_start),
+                        };
+                        if !valid_nic_name(&nic_name) {
                             return Err(at_err(
                                 file,
                                 src,
-                                ip_start,
-                                &format!("duplicate IP {} (already used at line {})", net.addr(), line_at(src, prev)),
+                                nic_name_span,
+                                &format!("invalid NIC name '{nic_name}' on machine '{name}' (1..=15 [A-Za-z0-9._-], no leading/trailing '.' or '-', not 'lo')"),
                             ));
                         }
-                        reserved_ips.insert(octs, ip_start);
-                        parsed.push((octs, net.prefix_len()));
+                        let lower_nic = nic_name.to_ascii_lowercase();
+                        if let Some(&prev) = seen_nic_names.get(&lower_nic) {
+                            return Err(at_err(
+                                file,
+                                src,
+                                nic_name_span,
+                                &format!("duplicate NIC name '{nic_name}' on machine '{name}' (case-insensitive match with line {})", line_at(src, prev)),
+                            ));
+                        }
+                        seen_nic_names.insert(lower_nic, nic_name_span);
+
+                        let mtu = parse_opt_mtu(file, src, nic_raw.mtu)?;
+                        let default_route = match nic_raw.default_route {
+                            Some(sp) => {
+                                let v = *sp.get_ref();
+                                if v {
+                                    if let Some(prev) = default_route_true_span {
+                                        return Err(at_err(
+                                            file,
+                                            src,
+                                            sp.span().start,
+                                            &format!("machine '{name}' cannot set default_route = true on more than one NIC (already set at line {})", line_at(src, prev)),
+                                        ));
+                                    }
+                                    default_route_true_span = Some(sp.span().start);
+                                }
+                                Some(v)
+                            }
+                            None => None,
+                        };
+                        let owner = format!("NIC '{nic_name}' on machine '{name}'");
+                        let ips = parse_nic_ips(
+                            file,
+                            src,
+                            nic_start,
+                            &owner,
+                            nic_raw.ip,
+                            nic_raw.ips,
+                            nic_raw.subnet,
+                            ip_mode,
+                            &mut reserved_ips,
+                            &mut broadcast_ips,
+                        )?;
+                        parsed_nics.push(PendingNic {
+                            line_start: nic_start,
+                            name: nic_name,
+                            ips,
+                            mtu,
+                            default_route,
+                        });
                     }
-                    PendingMachineIps::Explicit(parsed)
-                } else if let Some((sub, _)) = subnet {
-                    PendingMachineIps::FromSubnet { net: sub, mode: ip_mode, min_host: 1 }
+                    (parsed_nics, true)
                 } else {
-                    return Err(at_err(
+                    let mtu = parse_opt_mtu(file, src, nr.mtu)?;
+                    let owner = format!("machine '{name}'");
+                    let ips = parse_nic_ips(
                         file,
                         src,
                         node_start,
-                        &format!("machine '{name}' must specify 'ip', 'ips', or 'subnet'"),
-                    ));
+                        &owner,
+                        nr.ip,
+                        nr.ips,
+                        nr.subnet,
+                        ip_mode,
+                        &mut reserved_ips,
+                        &mut broadcast_ips,
+                    )?;
+                    (
+                        vec![PendingNic {
+                            line_start: node_start,
+                            name: "tun0".into(),
+                            ips,
+                            mtu,
+                            default_route: None,
+                        }],
+                        false,
+                    )
                 };
+
+                let mut parsed_routes: Vec<PendingRoute> = Vec::new();
+                if let Some(raw_routes) = nr.route {
+                    let mut seen_dsts: HashMap<Option<([u8; 4], u8)>, usize> = HashMap::new();
+                    let avail_nics: Vec<&str> = nics.iter().map(|n| n.name.as_str()).collect();
+                    for sp_r in raw_routes {
+                        let r_start = sp_r.span().start;
+                        let rr = sp_r.into_inner();
+                        let dst_sp = rr.dst.ok_or_else(|| {
+                            at_err(file, src, r_start, &format!("route on machine '{name}' is missing 'dst'"))
+                        })?;
+                        let dst_span = dst_sp.span().start;
+                        let dst_str = dst_sp.get_ref();
+                        let dst = if dst_str == "default" {
+                            None
+                        } else {
+                            let net = Ipv4Net::from_str(dst_str).map_err(|e| {
+                                at_err(file, src, dst_span, &format!("invalid route dst '{dst_str}' on machine '{name}': {e}"))
+                            })?;
+                            if net.addr() != net.network() {
+                                return Err(at_err(
+                                    file,
+                                    src,
+                                    dst_span,
+                                    &format!("route dst '{dst_str}' on machine '{name}' must use canonical network address '{}'", net.network()),
+                                ));
+                            }
+                            if net.prefix_len() == 0 {
+                                if net.addr() == Ipv4Addr::UNSPECIFIED {
+                                    None
+                                } else {
+                                    return Err(at_err(
+                                        file,
+                                        src,
+                                        dst_span,
+                                        &format!("route dst '{dst_str}' prefix length 0 is only valid for 0.0.0.0/0"),
+                                    ));
+                                }
+                            } else {
+                                Some((net.network().octets(), net.prefix_len()))
+                            }
+                        };
+                        if dst.is_none() && default_route_true_span.is_some() {
+                            return Err(at_err(
+                                file,
+                                src,
+                                dst_span,
+                                &format!("machine '{name}' cannot specify both default_route = true and an explicit default route"),
+                            ));
+                        }
+                        if let Some(&prev) = seen_dsts.get(&dst) {
+                            return Err(at_err(
+                                file,
+                                src,
+                                dst_span,
+                                &format!("duplicate route dst '{dst_str}' on machine '{name}' (already declared at line {})", line_at(src, prev)),
+                            ));
+                        }
+                        seen_dsts.insert(dst, dst_span);
+
+                        let dev_sp = rr.dev.ok_or_else(|| {
+                            at_err(file, src, r_start, &format!("route on machine '{name}' is missing 'dev'"))
+                        })?;
+                        let dev_span = dev_sp.span().start;
+                        let dev_name = dev_sp.into_inner();
+                        let nic_idx = nics.iter().position(|n| n.name == dev_name).ok_or_else(|| {
+                            at_err(
+                                file,
+                                src,
+                                dev_span,
+                                &format!(
+                                    "route on machine '{name}' references unknown dev '{dev_name}' (available: {})",
+                                    avail_nics.join(", ")
+                                ),
+                            )
+                        })?;
+
+                        let onlink_sp = rr.onlink;
+                        let onlink = onlink_sp.as_ref().map(|sp| *sp.get_ref()).unwrap_or(false);
+                        let gw = match rr.gw {
+                            Some(gw_sp) => {
+                                let gw_span = gw_sp.span().start;
+                                let ip = Ipv4Addr::from_str(gw_sp.get_ref()).map_err(|e| {
+                                    at_err(file, src, gw_span, &format!("invalid route gw '{}' via dev '{dev_name}' on machine '{name}': {e}", gw_sp.get_ref()))
+                                })?;
+                                let octs = ip.octets();
+                                if is_martian(octs) {
+                                    return Err(at_err(
+                                        file,
+                                        src,
+                                        gw_span,
+                                        &format!("martian route gw {ip} via dev '{dev_name}' on machine '{name}' is not allowed"),
+                                    ));
+                                }
+                                Some((octs, gw_span))
+                            }
+                            None => {
+                                if onlink {
+                                    let onlink_span = onlink_sp.map(|sp| sp.span().start).unwrap_or(r_start);
+                                    return Err(at_err(
+                                        file,
+                                        src,
+                                        onlink_span,
+                                        &format!("route via dev '{dev_name}' on machine '{name}': onlink requires gw"),
+                                    ));
+                                }
+                                None
+                            }
+                        };
+
+                        parsed_routes.push(PendingRoute {
+                            line_start: r_start,
+                            dst,
+                            dst_span,
+                            nic_idx,
+                            dev_name,
+                            gw,
+                            onlink,
+                        });
+                    }
+                }
 
                 pending_nodes.push(PendingNode {
                     line_start: node_start,
                     name,
                     tier: None,
-                    kind: PendingNodeKind::Machine { ips, mtu },
+                    kind: PendingNodeKind::Machine {
+                        nics,
+                        ip_forward,
+                        explicit_nics,
+                        routes: parsed_routes,
+                    },
                 });
             }
             "switch" => {
@@ -1606,6 +1978,17 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                 }
                 if let Some(s) = nr.mtu {
                     return Err(at_err(file, src, s.span().start, "mtu is only valid on machines (set link mtu instead)"));
+                }
+                if let Some(s) = nr.ip_forward {
+                    return Err(at_err(file, src, s.span().start, "ip_forward is only valid on machines"));
+                }
+                if let Some(nics) = nr.nic {
+                    let sp = nics.first().map(|s| s.span().start).unwrap_or(node_start);
+                    return Err(at_err(file, src, sp, "[[node.nic]] is only valid on machines"));
+                }
+                if let Some(routes) = nr.route {
+                    let sp = routes.first().map(|s| s.span().start).unwrap_or(node_start);
+                    return Err(at_err(file, src, sp, "[[node.route]] is only valid on machines"));
                 }
                 let fwd_delay_ns = match nr.fwd_delay {
                     Some(sp) => parse_duration(&sp.get_ref().as_str()).map_err(|e| at_err(file, src, sp.span().start, &e))?,
@@ -1671,7 +2054,10 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
     let mut switches = Vec::new();
     let mut node_by_name = HashMap::with_capacity(pending_nodes.len());
     let mut machine_by_name = HashMap::new();
-    let mut machine_explicit_mtu: Vec<Option<usize>> = Vec::new();
+    let mut nic_explicit_mtu: Vec<Vec<Option<usize>>> = Vec::new();
+    let mut machine_explicit_nics: Vec<bool> = Vec::new();
+    let mut pending_routes_per_machine: Vec<Vec<PendingRoute>> = Vec::new();
+    let mut tun_owner: Vec<(usize, usize)> = Vec::new();
 
     for (nid, pn) in pending_nodes.into_iter().enumerate() {
         node_by_name.insert(pn.name.clone(), nid);
@@ -1697,44 +2083,204 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                     infra_ip,
                     fwd_delay_ns,
                 });
-                nodes.push(NodeSpec { name: pn.name, kind: NodeKind::Switch(sid), ips: vec![infra_ip], tier: pn.tier });
+                nodes.push(NodeSpec {
+                    name: pn.name,
+                    kind: NodeKind::Switch(sid),
+                    ips: vec![infra_ip],
+                    tier: pn.tier,
+                    is_transit: true,
+                });
             }
-            PendingNodeKind::Machine { ips, mtu } => {
+            PendingNodeKind::Machine { nics, ip_forward, explicit_nics, routes } => {
                 let mid = machines.len();
-                let resolved_ips = match ips {
-                    PendingMachineIps::Explicit(v) => v,
-                    PendingMachineIps::FromSubnet { net, mode, min_host } => {
-                        let ip = match mode {
-                            IpMode::Sequential => {
-                                let key = (u32::from(net.network()), net.prefix_len(), min_host);
-                                let cur = subnet_cursors.entry(key).or_insert_with(|| SubnetCursor::new_from_offset(net, min_host));
-                                cur.next_sequential(&reserved_ips, &broadcast_ips)
+                let mut resolved_nics = Vec::with_capacity(nics.len());
+                let mut explicit_mtus = Vec::with_capacity(nics.len());
+                let mut plain_ips = Vec::new();
+
+                for (nic_idx, pnic) in nics.into_iter().enumerate() {
+                    let resolved_ips = match pnic.ips {
+                        PendingMachineIps::Explicit(v) => v,
+                        PendingMachineIps::FromSubnet { net, mode, min_host } => {
+                            let ip = match mode {
+                                IpMode::Sequential => {
+                                    let key = (u32::from(net.network()), net.prefix_len(), min_host);
+                                    let cur = subnet_cursors.entry(key).or_insert_with(|| SubnetCursor::new_from_offset(net, min_host));
+                                    cur.next_sequential(&reserved_ips, &broadcast_ips)
+                                }
+                                IpMode::Random => {
+                                    if !explicit_nics {
+                                        alloc_random_host(net, min_host, seed, nid, &reserved_ips, &broadcast_ips)
+                                    } else {
+                                        alloc_random_nic_host(net, min_host, seed, nid, nic_idx, &reserved_ips, &broadcast_ips)
+                                    }
+                                }
                             }
-                            IpMode::Random => alloc_random_host(net, min_host, seed, nid, &reserved_ips, &broadcast_ips),
+                            .ok_or_else(|| {
+                                at_err(
+                                    file,
+                                    src,
+                                    pnic.line_start,
+                                    &format!("subnet {net} exhausted while allocating IP for machine '{}'", pn.name),
+                                )
+                            })?;
+                            reserved_ips.insert(ip, pnic.line_start);
+                            vec![(ip, net.prefix_len())]
                         }
-                        .ok_or_else(|| {
-                            at_err(
-                                file,
-                                src,
-                                pn.line_start,
-                                &format!("subnet {net} exhausted while allocating IP for machine '{}'", pn.name),
-                            )
-                        })?;
-                        reserved_ips.insert(ip, pn.line_start);
-                        vec![(ip, net.prefix_len())]
+                    };
+                    for &(ip, _) in &resolved_ips {
+                        plain_ips.push(ip);
                     }
-                };
+                    let tun_id = tun_owner.len();
+                    tun_owner.push((mid, nic_idx));
+                    explicit_mtus.push(pnic.mtu);
+                    resolved_nics.push(NicSpec {
+                        name: pnic.name,
+                        ips: resolved_ips,
+                        mtu: pnic.mtu.unwrap_or(1500),
+                        out_port: None,
+                        link_id: None,
+                        tun_id,
+                        default_route: pnic.default_route,
+                    });
+                }
+
                 machine_by_name.insert(pn.name.clone(), mid);
-                machine_explicit_mtu.push(mtu);
-                let plain_ips: Vec<[u8; 4]> = resolved_ips.iter().map(|(ip, _)| *ip).collect();
+                nic_explicit_mtu.push(explicit_mtus);
+                machine_explicit_nics.push(explicit_nics);
+                pending_routes_per_machine.push(routes);
                 machines.push(MachineSpec {
                     name: pn.name.clone(),
-                    ips: resolved_ips,
-                    mtu: mtu.unwrap_or(1500),
+                    nics: resolved_nics,
+                    ip_forward,
+                    routes: Vec::new(),
                 });
-                nodes.push(NodeSpec { name: pn.name, kind: NodeKind::Machine(mid), ips: plain_ips, tier: pn.tier });
+                nodes.push(NodeSpec {
+                    name: pn.name,
+                    kind: NodeKind::Machine(mid),
+                    ips: plain_ips,
+                    tier: pn.tier,
+                    is_transit: ip_forward,
+                });
             }
         }
+    }
+
+    // Post-allocation route feasibility validation (after Pass 2 so all allocated IPs & broadcasts are known).
+    for (mid, pending_routes) in pending_routes_per_machine.into_iter().enumerate() {
+        let m = &machines[mid];
+        let mut connected_all: HashSet<([u8; 4], u8)> = HashSet::new();
+        for nic in &m.nics {
+            for &(ip, prefix) in &nic.ips {
+                if prefix < 32 {
+                    let net = Ipv4Net::new(Ipv4Addr::from(ip), prefix).unwrap().network().octets();
+                    connected_all.insert((net, prefix));
+                }
+            }
+        }
+
+        for pr in &pending_routes {
+            if let Some((dst_net, dst_p)) = pr.dst {
+                if dst_p < 32 && connected_all.contains(&(dst_net, dst_p)) {
+                    return Err(at_err(
+                        file,
+                        src,
+                        pr.dst_span,
+                        &format!(
+                            "route dst {}/{dst_p} via dev '{}' collides with kernel connected subnet route on machine '{}'",
+                            fmt_ip(dst_net),
+                            pr.dev_name,
+                            m.name
+                        ),
+                    ));
+                }
+            }
+            if let Some((gw_ip, gw_span)) = pr.gw {
+                if m.has_ip(gw_ip) {
+                    return Err(at_err(
+                        file,
+                        src,
+                        gw_span,
+                        &format!(
+                            "route gw {} via dev '{}' is a local IP on machine '{}'",
+                            fmt_ip(gw_ip),
+                            pr.dev_name,
+                            m.name
+                        ),
+                    ));
+                }
+                if broadcast_ips.contains(&gw_ip) {
+                    return Err(at_err(
+                        file,
+                        src,
+                        gw_span,
+                        &format!(
+                            "route gw {} via dev '{}' collides with a subnet broadcast address on machine '{}'",
+                            fmt_ip(gw_ip),
+                            pr.dev_name,
+                            m.name
+                        ),
+                    ));
+                }
+                if !pr.onlink {
+                    let gw_addr = Ipv4Addr::from(gw_ip);
+                    let in_connected = m.nics[pr.nic_idx].ips.iter().any(|&(nic_ip, nic_p)| {
+                        if nic_p >= 32 {
+                            return false;
+                        }
+                        let net = Ipv4Net::new(Ipv4Addr::from(nic_ip), nic_p).unwrap();
+                        net.contains(&gw_addr)
+                            && (nic_p == 31 || (gw_addr != net.network() && gw_addr != net.broadcast()))
+                    });
+                    let in_scope_link_route = pending_routes.iter().any(|r2| {
+                        r2.nic_idx == pr.nic_idx
+                            && r2.gw.is_none()
+                            && match r2.dst {
+                                None => true,
+                                Some((r2_net, r2_p)) => {
+                                    Ipv4Net::new(Ipv4Addr::from(r2_net), r2_p).unwrap().contains(&gw_addr)
+                                }
+                            }
+                    });
+                    if !in_connected && !in_scope_link_route {
+                        return Err(at_err(
+                            file,
+                            src,
+                            gw_span,
+                            &format!(
+                                "route on line {} gw {} is not reachable via dev '{}' on machine '{}' (set onlink = true if using /32 unnumbered link)",
+                                line_at(src, pr.line_start),
+                                fmt_ip(gw_ip),
+                                pr.dev_name,
+                                m.name
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let mut routes: Vec<RouteSpec> = pending_routes
+            .into_iter()
+            .map(|pr| RouteSpec {
+                dst: pr.dst,
+                gw: pr.gw.map(|(ip, _)| ip),
+                onlink: pr.onlink,
+                nic_idx: pr.nic_idx,
+            })
+            .collect();
+        let has_explicit_default = routes.iter().any(|r| r.dst.is_none());
+        if !has_explicit_default {
+            if m.nics.len() == 1 {
+                if m.nics[0].default_route != Some(false) {
+                    routes.push(RouteSpec { dst: None, gw: None, onlink: false, nic_idx: 0 });
+                }
+            } else if let Some(k) = m.nics.iter().position(|n| n.default_route == Some(true)) {
+                routes.push(RouteSpec { dst: None, gw: None, onlink: false, nic_idx: k });
+            }
+        }
+        // Scope-link routes (gw == None) must be installed before gateway routes.
+        routes.sort_by_key(|r| r.gw.is_some());
+        machines[mid].routes = routes;
     }
 
     let route_span = limits_span.or(last_switch_or_node_span).unwrap_or(0);
@@ -1776,7 +2322,7 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
             };
             match nodes[nid].kind {
                 NodeKind::Machine(mid) => {
-                    if machines[mid].ips.is_empty() {
+                    if machines[mid].nics.iter().all(|n| n.ips.is_empty()) {
                         return Err(at_err(file, src, start, &format!("dns machine '{target}' has no IPs")));
                     }
                     Some(mid)
@@ -1789,19 +2335,23 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         None => None,
     };
 
-    // Parse links, compute effective configs, enforce <=1 link per machine, parallel link naming.
+    // Parse links, compute effective configs, enforce <=1 link per NIC, parallel link naming.
     let mut pair_totals: HashMap<(usize, usize), usize> = HashMap::new();
     let mut resolved_links: Vec<ResolvedLink> = Vec::with_capacity(total_links);
-    let mut machine_link_count = vec![0usize; machines.len()];
+    let mut nic_link_count: Vec<Vec<usize>> = machines.iter().map(|m| vec![0usize; m.nics.len()]).collect();
 
     for gl in pending_gen_links {
         let a_node = node_by_name[&gl.a_name];
         let b_node = node_by_name[&gl.b_name];
+        let a_nic = matches!(nodes[a_node].kind, NodeKind::Machine(_)).then_some(0);
+        let b_nic = matches!(nodes[b_node].kind, NodeKind::Machine(_)).then_some(0);
         resolved_links.push(resolve_link_ports(
             file,
             src,
             a_node,
             b_node,
+            a_nic,
+            b_nic,
             gl.line_start,
             gl.line_start,
             gl.line_start,
@@ -1811,10 +2361,12 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
             None,
             None,
             &nodes,
+            &machines,
+            &machine_explicit_nics,
             &switches,
             &profiles,
             &mut used_profiles,
-            &mut machine_link_count,
+            &mut nic_link_count,
             &mut pair_totals,
         )?);
     }
@@ -1828,16 +2380,12 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         if ends.len() != 2 {
             return Err(at_err(file, src, between_start, "link 'between' must have exactly 2 node names"));
         }
-        let a_name = ends[0].get_ref();
-        let b_name = ends[1].get_ref();
+        let a_raw = ends[0].get_ref();
+        let b_raw = ends[1].get_ref();
         let a_span = ends[0].span().start;
         let b_span = ends[1].span().start;
-        let a_node = *node_by_name.get(a_name).ok_or_else(|| {
-            at_err(file, src, a_span, &format!("unknown node '{a_name}' in link"))
-        })?;
-        let b_node = *node_by_name.get(b_name).ok_or_else(|| {
-            at_err(file, src, b_span, &format!("unknown node '{b_name}' in link"))
-        })?;
+        let (a_node, a_nic) = resolve_toml_link_endpoint(file, src, a_raw, a_span, &node_by_name, &nodes, &machines)?;
+        let (b_node, b_nic) = resolve_toml_link_endpoint(file, src, b_raw, b_span, &node_by_name, &nodes, &machines)?;
 
         let prof_spec = lr.profile.as_ref().map(|sp| (sp.get_ref().clone(), sp.span().start));
         let link_layer = parse_port_layer(file, src, as_port_fields!(lr))?;
@@ -1854,6 +2402,8 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
             src,
             a_node,
             b_node,
+            a_nic,
+            b_nic,
             a_span,
             b_span,
             between_start,
@@ -1863,10 +2413,12 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
             ab_layer.as_ref(),
             ba_layer.as_ref(),
             &nodes,
+            &machines,
+            &machine_explicit_nics,
             &switches,
             &profiles,
             &mut used_profiles,
-            &mut machine_link_count,
+            &mut nic_link_count,
             &mut pair_totals,
         )?);
     }
@@ -1880,13 +2432,11 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         }
     }
 
-    // Build ports, links, machine_out_port, and apply machine default MTU from outgoing port.
+    // Build ports, links, per-NIC out_port/link_id, and apply per-NIC default MTU from outgoing port.
     let mut pair_seen: HashMap<(usize, usize), usize> = HashMap::new();
     let mut ports = Vec::with_capacity(resolved_links.len() * 2);
     let mut links = Vec::with_capacity(resolved_links.len());
     let link_count = resolved_links.len();
-    let mut machine_out_port = vec![None; machines.len()];
-    let mut machine_link = vec![None; machines.len()];
 
     for rl in resolved_links {
         let _ = rl.line_start;
@@ -1905,6 +2455,8 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
             name: name_ab,
             src_node: rl.a_node,
             dst_node: rl.b_node,
+            src_nic: rl.a_nic,
+            dst_nic: rl.b_nic,
             cost: rl.eff_ab.cost,
             cfg: rl.eff_ab.cfg,
         });
@@ -1914,6 +2466,8 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
             name: name_ba,
             src_node: rl.b_node,
             dst_node: rl.a_node,
+            src_nic: rl.b_nic,
+            dst_nic: rl.a_nic,
             cost: rl.eff_ba.cost,
             cfg: rl.eff_ba.cfg,
         });
@@ -1923,34 +2477,39 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
             id: link_id,
             a_node: rl.a_node,
             b_node: rl.b_node,
+            a_nic: rl.a_nic,
+            b_nic: rl.b_nic,
             port_ab: pid_ab,
             port_ba: pid_ba,
             parallel_idx,
         });
 
-        if let NodeKind::Machine(mid) = nodes[rl.a_node].kind {
-            machine_out_port[mid] = Some(pid_ab);
-            machine_link[mid] = Some(link_id);
+        if let (NodeKind::Machine(mid), Some(nic_idx)) = (nodes[rl.a_node].kind, rl.a_nic) {
+            machines[mid].nics[nic_idx].out_port = Some(pid_ab);
+            machines[mid].nics[nic_idx].link_id = Some(link_id);
         }
-        if let NodeKind::Machine(mid) = nodes[rl.b_node].kind {
-            machine_out_port[mid] = Some(pid_ba);
-            machine_link[mid] = Some(link_id);
+        if let (NodeKind::Machine(mid), Some(nic_idx)) = (nodes[rl.b_node].kind, rl.b_nic) {
+            machines[mid].nics[nic_idx].out_port = Some(pid_ba);
+            machines[mid].nics[nic_idx].link_id = Some(link_id);
         }
     }
 
-    let mut ip_to_machine = HashMap::new();
+    let mut ip_to_nic = HashMap::new();
     for (mid, m) in machines.iter_mut().enumerate() {
-        if let Some(mtu) = machine_explicit_mtu[mid] {
-            m.mtu = mtu;
-        } else if let Some(pid) = machine_out_port[mid] {
-            m.mtu = ports[pid].cfg.mtu;
-        } else {
-            m.mtu = 1500;
-        }
-        for &(ip, _) in &m.ips {
-            ip_to_machine.insert(u32::from_be_bytes(ip), mid);
+        for (nic_idx, nic) in m.nics.iter_mut().enumerate() {
+            if let Some(mtu) = nic_explicit_mtu[mid][nic_idx] {
+                nic.mtu = mtu;
+            } else if let Some(pid) = nic.out_port {
+                nic.mtu = ports[pid].cfg.mtu;
+            } else {
+                nic.mtu = 1500;
+            }
+            for &(ip, _) in &nic.ips {
+                ip_to_nic.insert(u32::from_be_bytes(ip), (mid, nic_idx));
+            }
         }
     }
+    let total_nics = tun_owner.len();
 
     Ok(Topology {
         sim,
@@ -1969,13 +2528,218 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         ports,
         links,
         link_count,
+        total_nics,
+        tun_owner,
         node_by_name,
         machine_by_name,
-        machine_out_port,
-        machine_link,
-        ip_to_machine,
+        ip_to_nic,
         broadcast_ips,
     })
+}
+
+fn parse_opt_mtu(file: &str, src: &str, raw: Option<Spanned<i64>>) -> Result<Option<usize>, String> {
+    match raw {
+        Some(m) => {
+            let v = *m.get_ref();
+            if !(68..=65535).contains(&v) {
+                return Err(at_err(file, src, m.span().start, &format!("mtu must be in 68..=65535, got {v}")));
+            }
+            Ok(Some(v as usize))
+        }
+        None => Ok(None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_nic_ips(
+    file: &str,
+    src: &str,
+    block_start: usize,
+    owner_desc: &str,
+    ip_sp: Option<Spanned<String>>,
+    ips_sp: Option<Spanned<Vec<Spanned<String>>>>,
+    sub_sp: Option<Spanned<String>>,
+    ip_mode: IpMode,
+    reserved_ips: &mut HashMap<[u8; 4], usize>,
+    broadcast_ips: &mut HashSet<[u8; 4]>,
+) -> Result<PendingMachineIps, String> {
+    if ip_sp.is_some() && ips_sp.is_some() {
+        return Err(at_err(
+            file,
+            src,
+            ips_sp.unwrap().span().start,
+            &format!("{owner_desc} cannot specify both 'ip' and 'ips'"),
+        ));
+    }
+    let subnet = match sub_sp {
+        Some(sp_sub) => {
+            let sub = Ipv4Net::from_str(sp_sub.get_ref()).map_err(|e| {
+                at_err(file, src, sp_sub.span().start, &format!("invalid subnet '{}': {e}", sp_sub.get_ref()))
+            })?;
+            if sub.prefix_len() == 0 {
+                return Err(at_err(file, src, sp_sub.span().start, "subnet prefix must be 1..=32"));
+            }
+            if is_all_martian_net(sub) {
+                return Err(at_err(file, src, sp_sub.span().start, &format!("martian subnet '{sub}' is not allowed")));
+            }
+            if sub.prefix_len() <= 30 {
+                broadcast_ips.insert(sub.broadcast().octets());
+            }
+            Some((sub, sp_sub.span().start))
+        }
+        None => None,
+    };
+
+    let mut raw_ip_list: Vec<(String, usize)> = Vec::new();
+    if let Some(sp_ip) = ip_sp {
+        let start = sp_ip.span().start;
+        raw_ip_list.push((sp_ip.into_inner(), start));
+    } else if let Some(sp_ips) = ips_sp {
+        let list_start = sp_ips.span().start;
+        let vec = sp_ips.into_inner();
+        if vec.is_empty() {
+            return Err(at_err(file, src, list_start, &format!("{owner_desc} cannot have empty 'ips'")));
+        }
+        for item in vec {
+            let start = item.span().start;
+            raw_ip_list.push((item.into_inner(), start));
+        }
+    }
+
+    if !raw_ip_list.is_empty() {
+        let mut parsed = Vec::with_capacity(raw_ip_list.len());
+        for (ip_str, ip_start) in raw_ip_list {
+            let net = Ipv4Net::from_str(&ip_str).map_err(|e| {
+                at_err(file, src, ip_start, &format!("invalid IP/prefix '{ip_str}' on {owner_desc}: {e}"))
+            })?;
+            if net.prefix_len() == 0 {
+                return Err(at_err(file, src, ip_start, "prefix length must be 1..=32"));
+            }
+            if let Some((sub, _)) = subnet {
+                if !sub.contains(&net.addr()) {
+                    return Err(at_err(
+                        file,
+                        src,
+                        ip_start,
+                        &format!("IP {} does not lie inside subnet {sub}", net.addr()),
+                    ));
+                }
+            }
+            let octs = net.addr().octets();
+            if is_martian(octs) {
+                return Err(at_err(file, src, ip_start, &format!("martian IP {} is not allowed", net.addr())));
+            }
+            if net.prefix_len() <= 30 {
+                let u = u32::from(net.addr());
+                let net_u = u32::from(net.network());
+                let bcast_u = u32::from(net.broadcast());
+                if u == net_u || u == bcast_u {
+                    return Err(at_err(
+                        file,
+                        src,
+                        ip_start,
+                        &format!("IP {} is network or broadcast address of {net}", net.addr()),
+                    ));
+                }
+                broadcast_ips.insert(net.broadcast().octets());
+            }
+            if let Some(&prev) = reserved_ips.get(&octs) {
+                return Err(at_err(
+                    file,
+                    src,
+                    ip_start,
+                    &format!("duplicate IP {} (already used at line {})", net.addr(), line_at(src, prev)),
+                ));
+            }
+            reserved_ips.insert(octs, ip_start);
+            parsed.push((octs, net.prefix_len()));
+        }
+        Ok(PendingMachineIps::Explicit(parsed))
+    } else if let Some((sub, _)) = subnet {
+        Ok(PendingMachineIps::FromSubnet { net: sub, mode: ip_mode, min_host: 1 })
+    } else {
+        Err(at_err(
+            file,
+            src,
+            block_start,
+            &format!("{owner_desc} must specify 'ip', 'ips', or 'subnet'"),
+        ))
+    }
+}
+
+fn resolve_toml_link_endpoint(
+    file: &str,
+    src: &str,
+    raw: &str,
+    span: usize,
+    node_by_name: &HashMap<String, usize>,
+    nodes: &[NodeSpec],
+    machines: &[MachineSpec],
+) -> Result<(usize, Option<usize>), String> {
+    let (node_name, nic_opt) = parse_endpoint(raw);
+    let nid = *node_by_name.get(node_name).ok_or_else(|| {
+        at_err(file, src, span, &format!("unknown node '{node_name}' in link"))
+    })?;
+    match nodes[nid].kind {
+        NodeKind::Switch(_) => {
+            if nic_opt.is_some() {
+                return Err(at_err(
+                    file,
+                    src,
+                    span,
+                    &format!("switch '{node_name}' does not have NICs (got '{raw}')"),
+                ));
+            }
+            Ok((nid, None))
+        }
+        NodeKind::Machine(mid) => {
+            let m = &machines[mid];
+            if m.nics.len() == 1 {
+                match nic_opt {
+                    None => Ok((nid, Some(0))),
+                    Some(nic_name) if m.nics[0].name == nic_name => Ok((nid, Some(0))),
+                    Some(nic_name) => Err(at_err(
+                        file,
+                        src,
+                        span,
+                        &format!("unknown NIC '{nic_name}' on machine '{node_name}' (available: {})", m.nics[0].name),
+                    )),
+                }
+            } else {
+                let avail: Vec<&str> = m.nics.iter().map(|n| n.name.as_str()).collect();
+                match nic_opt {
+                    None => Err(at_err(
+                        file,
+                        src,
+                        span,
+                        &format!(
+                            "multi-NIC machine '{node_name}' requires '<node>:<nic>' in link (available: {})",
+                            avail.join(", ")
+                        ),
+                    )),
+                    Some(nic_name) => match m.nic_by_name(nic_name) {
+                        Some(idx) => Ok((nid, Some(idx))),
+                        None => Err(at_err(
+                            file,
+                            src,
+                            span,
+                            &format!(
+                                "unknown NIC '{nic_name}' on machine '{node_name}' (available: {})",
+                                avail.join(", ")
+                            ),
+                        )),
+                    },
+                }
+            }
+        }
+    }
+}
+
+fn parse_endpoint(s: &str) -> (&str, Option<&str>) {
+    match s.split_once(':') {
+        Some((node, nic)) => (node, Some(nic)),
+        None => (s, None),
+    }
 }
 
 // ---------------------------------------------------------------- IP allocation helpers
@@ -2025,14 +2789,41 @@ fn alloc_random_host(
     reserved: &HashMap<[u8; 4], usize>,
     broadcast_ips: &HashSet<[u8; 4]>,
 ) -> Option<[u8; 4]> {
-    let cur = SubnetCursor::new_from_offset(net, min_host);
-    if cur.count == 0 {
-        return None;
-    }
     let mut seed = [0u8; 32];
     seed[..8].copy_from_slice(&sim_seed.to_le_bytes());
     seed[8..16].copy_from_slice(&(node_id as u64).to_le_bytes());
     seed[16..24].copy_from_slice(b"ip_alloc");
+    alloc_random_with_seed(net, min_host, seed, reserved, broadcast_ips)
+}
+
+fn alloc_random_nic_host(
+    net: Ipv4Net,
+    min_host: u32,
+    sim_seed: u64,
+    node_id: usize,
+    nic_idx: usize,
+    reserved: &HashMap<[u8; 4], usize>,
+    broadcast_ips: &HashSet<[u8; 4]>,
+) -> Option<[u8; 4]> {
+    let mut seed = [0u8; 32];
+    seed[..8].copy_from_slice(&sim_seed.to_le_bytes());
+    seed[8..16].copy_from_slice(&(node_id as u64).to_le_bytes());
+    seed[16..24].copy_from_slice(b"nic_ip_a");
+    seed[24..32].copy_from_slice(&(nic_idx as u64).to_le_bytes());
+    alloc_random_with_seed(net, min_host, seed, reserved, broadcast_ips)
+}
+
+fn alloc_random_with_seed(
+    net: Ipv4Net,
+    min_host: u32,
+    seed: [u8; 32],
+    reserved: &HashMap<[u8; 4], usize>,
+    broadcast_ips: &HashSet<[u8; 4]>,
+) -> Option<[u8; 4]> {
+    let cur = SubnetCursor::new_from_offset(net, min_host);
+    if cur.count == 0 {
+        return None;
+    }
     let mut rng = ChaCha8Rng::from_seed(seed);
 
     for _ in 0..4096 {
@@ -2120,6 +2911,17 @@ pub(crate) fn valid_node_name(name: &str) -> bool {
         && !name.starts_with('-')
         && !name.ends_with('-')
         && !name.eq_ignore_ascii_case("localhost")
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+pub(crate) fn valid_nic_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 15
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && !name.eq_ignore_ascii_case("lo")
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
@@ -2493,14 +3295,14 @@ ip = "10.3.0.5/32"
         assert_eq!(topo.switches[0].infra_ip, [100, 64, 0, 2]);
         assert_eq!(topo.switches[1].infra_ip, [100, 64, 0, 1]);
         // m1 random IP in 10.1.0.1..=10.1.0.254
-        assert_eq!(topo.machines[0].ips[0].1, 24);
-        assert_eq!(topo.machines[0].ips[0].0[..2], [10, 1]);
-        assert!((1..=254).contains(&topo.machines[0].ips[0].0[3]));
+        assert_eq!(topo.machines[0].nics[0].ips[0].1, 24);
+        assert_eq!(topo.machines[0].nics[0].ips[0].0[..2], [10, 1]);
+        assert!((1..=254).contains(&topo.machines[0].nics[0].ips[0].0[3]));
         assert!(topo.broadcast_ips.contains(&[10, 1, 0, 255]));
         // /31 and /32 allowed
-        assert_eq!(topo.machines[1].ips[0], ([10, 2, 0, 0], 31));
-        assert_eq!(topo.machines[2].ips[0], ([10, 2, 0, 1], 31));
-        assert_eq!(topo.machines[3].ips[0], ([10, 3, 0, 5], 32));
+        assert_eq!(topo.machines[1].nics[0].ips[0], ([10, 2, 0, 0], 31));
+        assert_eq!(topo.machines[2].nics[0].ips[0], ([10, 2, 0, 1], 31));
+        assert_eq!(topo.machines[3].nics[0].ips[0], ([10, 3, 0, 5], 32));
 
         // Switch IP colliding with machine's directed broadcast is rejected
         let eb = parse_err(
@@ -2584,11 +3386,11 @@ between = ["r2", "r1"]
 "#,
         );
         // web has no explicit mtu -> takes its own outgoing directional port (b_to_a) = 1420
-        assert_eq!(topo.machines[0].mtu, 1420);
+        assert_eq!(topo.machines[0].nics[0].mtu, 1420);
         // dns-1 has explicit mtu = 1400 overriding link mtu = 9000
-        assert_eq!(topo.machines[1].mtu, 1400);
+        assert_eq!(topo.machines[1].nics[0].mtu, 1400);
         // lone isolated -> 1500
-        assert_eq!(topo.machines[2].mtu, 1500);
+        assert_eq!(topo.machines[2].nics[0].mtu, 1500);
 
         // Parallel links between r1 & r2 regardless of [r1, r2] vs [r2, r1]
         assert_eq!(topo.ports[4].name, "r1->r2#0");
@@ -2699,11 +3501,11 @@ between = ["ext", "dc1.spine-1"]
 
         // fwd_delay & MTU inheritance
         assert_eq!(topo.switches[0].fwd_delay_ns, 3_000);
-        assert_eq!(topo.machines[0].ips, vec![([10, 0, 0, 10], 24)]);
-        assert_eq!(topo.machines[3].ips, vec![([10, 0, 0, 13], 24)]);
-        assert_eq!(topo.machines[4].ips, vec![([10, 0, 1, 10], 24)]);
-        assert_eq!(topo.machines[11].ips, vec![([10, 0, 2, 13], 24)]);
-        assert_eq!(topo.machines[0].mtu, 1500);
+        assert_eq!(topo.machines[0].nics[0].ips, vec![([10, 0, 0, 10], 24)]);
+        assert_eq!(topo.machines[3].nics[0].ips, vec![([10, 0, 0, 13], 24)]);
+        assert_eq!(topo.machines[4].nics[0].ips, vec![([10, 0, 1, 10], 24)]);
+        assert_eq!(topo.machines[11].nics[0].ips, vec![([10, 0, 2, 13], 24)]);
+        assert_eq!(topo.machines[0].nics[0].mtu, 1500);
 
         // Generated links ordered before manual links
         assert_eq!(topo.ports[0].name, "dc1.leaf-1->dc1.spine-1");
@@ -2725,8 +3527,8 @@ ips = "random"
         let r1 = parse_ok(rand_toml);
         let r2 = parse_ok(rand_toml);
         for i in 0..r1.machines.len() {
-            assert_eq!(r1.machines[i].ips, r2.machines[i].ips);
-            let oct = r1.machines[i].ips[0].0[3];
+            assert_eq!(r1.machines[i].nics[0].ips, r2.machines[i].nics[0].ips);
+            let oct = r1.machines[i].nics[0].ips[0].0[3];
             assert!((10..=254).contains(&oct), "host octet {oct} out of .10..=.254");
         }
     }
@@ -2804,7 +3606,7 @@ subnet = "10.0.0.0/8"
         assert!(parse_err("[[spine_leaf]]\nname=\"a\"\nspines=1\nleaves=1\nhosts_per_leaf=246\nsubnet=\"10.0.0.0/24\"\n").contains("1..=245"));
         assert!(parse_err("[[spine_leaf]]\nname=\"a\"\nspines=1\nleaves=1\nhosts_per_leaf=245\nsubnet=\"10.0.0.0/24\"\n[[node]]\nname=\"m\"\nkind=\"machine\"\nip=\"10.0.0.10/24\"\n").contains("exhausted"));
         let skipped = parse_ok("[[spine_leaf]]\nname=\"a\"\nspines=1\nleaves=1\nhosts_per_leaf=2\nsubnet=\"10.0.0.0/24\"\n[[node]]\nname=\"m\"\nkind=\"machine\"\nip=\"10.0.0.10/24\"\n");
-        assert_eq!(skipped.machines[0].ips[0].0, [10, 0, 0, 11]);
+        assert_eq!(skipped.machines[0].nics[0].ips[0].0, [10, 0, 0, 11]);
 
         // 5. Invalid effective settings on generated-only profile -> exact line number
         let bad_prof = parse_err(
@@ -3065,5 +3867,395 @@ ip = "10.0.0.1/24"
         );
         assert!(e_rt_with_lim.starts_with("test.toml:2:"), "{e_rt_with_lim}");
         assert!(e_rt_with_lim.contains("raise [limits].max_route_entries in TOML"), "{e_rt_with_lim}");
+    }
+
+    #[test]
+    fn multi_nic_parsing_routes_links_mtu_and_fds() {
+        let topo = parse_ok(
+            r#"
+[[spine_leaf]]
+name = "dc"
+spines = 1
+leaves = 1
+hosts_per_leaf = 1
+subnet = "10.10.0.0/16"
+
+[[node]]
+name = "fw"
+kind = "machine"
+ip_forward = true
+
+  [[node.nic]]
+  name = "eth0"
+  ip = "10.0.1.1/24"
+  default_route = true
+
+  [[node.nic]]
+  ip = "10.0.2.0/31"
+  mtu = 1400
+
+  [[node.nic]]
+  name = "wan"
+  ip = "10.0.3.1/32"
+
+  [[node.route]]
+  dst = "10.99.0.0/24"
+  dev = "eth0"
+  gw = "10.0.1.254"
+
+  [[node.route]]
+  dst = "10.88.0.0/24"
+  dev = "tun1"
+  gw = "10.0.2.1"
+
+  [[node.route]]
+  dst = "10.77.0.0/24"
+  dev = "wan"
+  gw = "10.0.3.2"
+  onlink = true
+
+  [[node.route]]
+  dst = "10.66.0.0/24"
+  dev = "eth0"
+  gw = "10.55.0.2"
+
+  [[node.route]]
+  dst = "10.55.0.0/24"
+  dev = "eth0"
+
+[[node]]
+name = "sw1"
+kind = "switch"
+
+[[link]]
+between = ["fw:eth0", "sw1"]
+mtu = 9000
+
+[[link]]
+between = ["fw:tun1", "sw1"]
+mtu = 1450
+
+[[link]]
+between = ["fw:wan", "dc.leaf-1"]
+"#,
+        );
+        let fw_mid = topo.machine_by_name["fw"];
+        let fw = &topo.machines[fw_mid];
+        assert!(fw.ip_forward);
+        assert_eq!(fw.nics.len(), 3);
+        assert_eq!(fw.nics[0].name, "eth0");
+        assert_eq!(fw.nics[1].name, "tun1");
+        assert_eq!(fw.nics[2].name, "wan");
+        // Per-NIC MTU inheritance vs explicit
+        assert_eq!(fw.nics[0].mtu, 9000);
+        assert_eq!(fw.nics[1].mtu, 1400);
+        assert_eq!(fw.nics[2].mtu, 1500);
+        assert_eq!(topo.total_nics, 1 + 3);
+        assert_eq!(topo.tun_owner.len(), 4);
+        assert_eq!(compute_needed_fds(16, 2, topo.total_nics, 64, 64, false), 16 + 4 + 4 + 256 + 64 + 128);
+
+        // Scope-link routes (gw == None) sorted BEFORE gateway routes
+        let first_gw = fw.routes.iter().position(|r| r.gw.is_some()).unwrap();
+        assert!(fw.routes[..first_gw].iter().all(|r| r.gw.is_none()));
+        assert!(fw.routes[first_gw..].iter().all(|r| r.gw.is_some()));
+        // default_route = true on eth0 appended as scope-link default route
+        assert!(fw.routes[..first_gw].iter().any(|r| r.dst.is_none() && r.nic_idx == 0));
+
+        // Same-switch dual-NIC links produce unique pair-wide #0 / #1 port names
+        let l0 = topo.resolve_link("fw:eth0", "sw1", None).unwrap();
+        let l1 = topo.resolve_link("fw:tun1", "sw1", None).unwrap();
+        assert_ne!(l0, l1);
+        assert_eq!(topo.ports[topo.links[l0].port_ab].name, "fw->sw1#0");
+        assert_eq!(topo.ports[topo.links[l1].port_ab].name, "fw->sw1#1");
+        assert_eq!(topo.resolve_link("fw", "sw1", Some(1)).unwrap(), l1);
+        assert!(topo.resolve_link("fw", "sw1", None).unwrap_err().contains("multiple parallel links"));
+
+        // resolve_link_ports in normal and reversed order with qualified node:nic
+        let (_, p_fwd) = topo.resolve_link_ports("fw:eth0", "sw1", None, LinkDir::A2b).unwrap();
+        assert_eq!(p_fwd, vec![topo.links[l0].port_ab]);
+        let (_, p_rev) = topo.resolve_link_ports("sw1", "fw:eth0", None, LinkDir::B2a).unwrap();
+        assert_eq!(p_rev, vec![topo.links[l0].port_ab]);
+        let (_, p_rev_a2b) = topo.resolve_link_ports("sw1", "fw:eth0", None, LinkDir::A2b).unwrap();
+        assert_eq!(p_rev_a2b, vec![topo.links[l0].port_ba]);
+    }
+
+    #[test]
+    fn multi_nic_hosts_for_dns_and_alias_collisions() {
+        // 1. DNS mode hides remote machines and remote aliases
+        let dns_topo = parse_ok(
+            r#"
+dns = "dnsbox"
+[[node]]
+name = "dnsbox"
+kind = "machine"
+ip = "10.0.0.53/24"
+[[node]]
+name = "app"
+kind = "machine"
+  [[node.nic]]
+  name = "eth0"
+  ip = "10.0.1.10/24"
+  [[node.nic]]
+  name = "eth1"
+  ip = "10.0.2.10/24"
+"#,
+        );
+        let dns_hosts = dns_topo.hosts_for(0);
+        assert!(dns_hosts.contains("10.0.0.53 dnsbox\n"));
+        assert!(!dns_hosts.contains("app"));
+        assert!(!dns_hosts.contains("eth0.app"));
+        let app_hosts = dns_topo.hosts_for(1);
+        assert!(app_hosts.contains("10.0.1.10 app\n"));
+        assert!(app_hosts.contains("10.0.1.10 eth0.app\n"));
+        assert!(app_hosts.contains("10.0.2.10 eth1.app\n"));
+        assert!(!app_hosts.contains("dnsbox"));
+
+        // 2. Alias-vs-node collision and alias-vs-alias collision
+        let col_topo = parse_ok(
+            r#"
+[[node]]
+name = "eth0.gw"
+kind = "machine"
+ip = "10.0.9.9/24"
+
+[[node]]
+name = "gw"
+kind = "machine"
+  [[node.nic]]
+  name = "eth0"
+  ip = "10.0.1.1/24"
+  [[node.nic]]
+  name = "lan"
+  ip = "10.0.2.1/24"
+
+[[node]]
+name = "b.c"
+kind = "machine"
+  [[node.nic]]
+  name = "eth0"
+  ip = "10.0.3.1/24"
+  [[node.nic]]
+  name = "a"
+  ip = "10.0.4.1/24"
+
+[[node]]
+name = "c"
+kind = "machine"
+  [[node.nic]]
+  name = "a.b"
+  ip = "10.0.5.1/24"
+  [[node.nic]]
+  name = "eth1"
+  ip = "10.0.6.1/24"
+"#,
+        );
+        let h = col_topo.hosts_for(0);
+        // eth0.gw is a node name -> gw's eth0.gw alias must NOT shadow node eth0.gw
+        assert!(h.contains("10.0.9.9 eth0.gw\n"));
+        assert!(!h.contains("10.0.1.1 eth0.gw\n"));
+        assert!(h.contains("10.0.2.1 lan.gw\n"));
+        // Alias-vs-alias: a.b.c (from machine b.c, nic a) collides with a.b.c (from machine c, nic a.b)
+        assert!(h.contains("10.0.4.1 a.b.c\n"));
+        assert!(!h.contains("10.0.5.1 a.b.c\n"));
+    }
+
+    #[test]
+    fn multi_nic_route_and_schema_rejections() {
+        // gw == local IP
+        assert!(parse_err(
+            r#"
+[[node]]
+name = "r"
+kind = "machine"
+ip = "10.0.1.1/24"
+  [[node.route]]
+  dst = "10.0.2.0/24"
+  dev = "tun0"
+  gw = "10.0.1.1"
+"#,
+        ).contains("local IP"));
+
+        // gw == directed broadcast
+        assert!(parse_err(
+            r#"
+[[node]]
+name = "r"
+kind = "machine"
+ip = "10.0.1.1/24"
+  [[node.route]]
+  dst = "10.0.2.0/24"
+  dev = "tun0"
+  gw = "10.0.1.255"
+"#,
+        ).contains("broadcast"));
+
+        // off-prefix gw with onlink = false
+        assert!(parse_err(
+            r#"
+[[node]]
+name = "r"
+kind = "machine"
+ip = "10.0.1.1/24"
+  [[node.route]]
+  dst = "10.0.2.0/24"
+  dev = "tun0"
+  gw = "10.0.99.1"
+"#,
+        ).contains("not reachable via dev 'tun0'"));
+
+        // dst colliding with kernel connected route
+        assert!(parse_err(
+            r#"
+[[node]]
+name = "r"
+kind = "machine"
+  [[node.nic]]
+  name = "eth0"
+  ip = "10.0.1.1/24"
+  [[node.nic]]
+  name = "eth1"
+  ip = "10.0.2.1/24"
+  [[node.route]]
+  dst = "10.0.2.0/24"
+  dev = "eth0"
+"#,
+        ).contains("collides with kernel connected subnet route"));
+
+        // onlink without gw
+        assert!(parse_err(
+            r#"
+[[node]]
+name = "r"
+kind = "machine"
+ip = "10.0.1.1/24"
+  [[node.route]]
+  dst = "10.0.2.0/24"
+  dev = "tun0"
+  onlink = true
+"#,
+        ).contains("onlink requires gw"));
+
+        // duplicate route dst
+        assert!(parse_err(
+            r#"
+[[node]]
+name = "r"
+kind = "machine"
+ip = "10.0.1.1/24"
+  [[node.route]]
+  dst = "10.0.2.0/24"
+  dev = "tun0"
+  [[node.route]]
+  dst = "10.0.2.0/24"
+  dev = "tun0"
+"#,
+        ).contains("duplicate route dst"));
+
+        // mixing [[node.nic]] with top-level ip / mtu
+        assert!(parse_err(
+            r#"
+[[node]]
+name = "r"
+kind = "machine"
+ip = "10.0.1.1/24"
+  [[node.nic]]
+  ip = "10.0.2.1/24"
+"#,
+        ).contains("cannot specify top-level 'ip'"));
+        assert!(parse_err(
+            r#"
+[[node]]
+name = "r"
+kind = "machine"
+mtu = 1400
+  [[node.nic]]
+  ip = "10.0.2.1/24"
+"#,
+        ).contains("cannot specify top-level 'mtu'"));
+
+        // bad IFNAMSIZ names
+        assert!(!valid_nic_name("too_long_nic_name_16"));
+        assert!(!valid_nic_name("lo"));
+        assert!(!valid_nic_name("LO"));
+        assert!(!valid_nic_name("eth0:1"));
+        assert!(!valid_nic_name("-eth0"));
+        assert!(!valid_nic_name("eth0."));
+
+        // omitting :nic on multi-NIC TOML link
+        assert!(parse_err(
+            r#"
+[[node]]
+name = "sw"
+kind = "switch"
+[[node]]
+name = "r"
+kind = "machine"
+  [[node.nic]]
+  name = "eth0"
+  ip = "10.0.1.1/24"
+  [[node.nic]]
+  name = "eth1"
+  ip = "10.0.2.1/24"
+[[link]]
+between = ["r", "sw"]
+"#,
+        ).contains("requires '<node>:<nic>'"));
+
+        // :nic on switch
+        assert!(parse_err(
+            r#"
+[[node]]
+name = "sw"
+kind = "switch"
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.1.1/24"
+[[link]]
+between = ["a", "sw:eth0"]
+"#,
+        ).contains("does not have NICs"));
+
+        // >1 link on same NIC
+        assert!(parse_err(
+            r#"
+[[node]]
+name = "s1"
+kind = "switch"
+[[node]]
+name = "s2"
+kind = "switch"
+[[node]]
+name = "r"
+kind = "machine"
+  [[node.nic]]
+  name = "eth0"
+  ip = "10.0.1.1/24"
+  [[node.nic]]
+  name = "eth1"
+  ip = "10.0.2.1/24"
+[[link]]
+between = ["r:eth0", "s1"]
+[[link]]
+between = ["r:eth0", "s2"]
+"#,
+        ).contains("NIC 'eth0' cannot have more than 1 link"));
+
+        // multiple default_route = true
+        assert!(parse_err(
+            r#"
+[[node]]
+name = "r"
+kind = "machine"
+  [[node.nic]]
+  name = "eth0"
+  ip = "10.0.1.1/24"
+  default_route = true
+  [[node.nic]]
+  name = "eth1"
+  ip = "10.0.2.1/24"
+  default_route = true
+"#,
+        ).contains("default_route = true on more than one NIC"));
     }
 }
