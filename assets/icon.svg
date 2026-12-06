@@ -1,4 +1,31 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#7c3aed"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="26" font-weight="600" fill="#ffffff">NS</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <linearGradient id="ns-link" x1="16" y1="16" x2="48" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34FAC8"/>
+      <stop offset="55%" stop-color="#22C55E"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="ns-bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1D1D22"/>
+      <stop offset="100%" stop-color="#141417"/>
+    </linearGradient>
+  </defs>
+  <!-- Concentric dark enclosure -->
+  <rect x="1" y="1" width="62" height="62" rx="14" fill="url(#ns-bg)" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1.5"/>
+  <!-- Subtle technical inner frame (radius = 14 - 5 = 9) -->
+  <rect x="6" y="6" width="52" height="52" rx="9" stroke="#FFFFFF" stroke-opacity="0.06" stroke-width="1"/>
+  <!-- Secondary alternate ECMP path (dashed subtle cross-link) -->
+  <line x1="19" y1="45" x2="45" y2="19" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="2.5" stroke-dasharray="3 3" stroke-linecap="round"/>
+  <!-- Left & right fabric rails forming the N monogram -->
+  <line x1="19" y1="19" x2="19" y2="45" stroke="#F6F4F2" stroke-width="4.2" stroke-linecap="round"/>
+  <line x1="45" y1="19" x2="45" y2="45" stroke="#F6F4F2" stroke-width="4.2" stroke-linecap="round"/>
+  <!-- Active diagonal packet path -->
+  <line x1="19" y1="19" x2="45" y2="45" stroke="url(#ns-link)" stroke-width="4.4" stroke-linecap="round"/>
+  <!-- 4 fabric nodes (spine/leaf endpoints) -->
+  <circle cx="19" cy="19" r="4.8" fill="#141417" stroke="#34FAC8" stroke-width="2.6"/>
+  <circle cx="19" cy="45" r="4.4" fill="#141417" stroke="#F6F4F2" stroke-width="2.4"/>
+  <circle cx="45" cy="19" r="4.4" fill="#141417" stroke="#F6F4F2" stroke-width="2.4"/>
+  <circle cx="45" cy="45" r="4.8" fill="#141417" stroke="#38BDF8" stroke-width="2.6"/>
+  <!-- In-flight packet pulse -->
+  <circle cx="32" cy="32" r="3.2" fill="#34FAC8"/>
 </svg>

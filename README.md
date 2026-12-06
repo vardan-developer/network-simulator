@@ -1,33 +1,138 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
+  <img alt="netsim — Rootless Linux Network Simulator" src="assets/logo-dark.svg" width="380">
+</picture>
+
+**Run real, unmodified Linux binaries inside isolated kernel namespaces connected by a fast, deterministic L3 network & chaos engine — no `sudo`, no Docker, no VMs.**
+
+[![Rust](https://img.shields.io/badge/Rust-2021-141417?style=flat-square&logo=rust&logoColor=F6F4F2)](Cargo.toml)
+[![Platform](https://img.shields.io/badge/Platform-Linux-141417?style=flat-square&logo=linux&logoColor=34FAC8)](#requirements)
+[![Rootless](https://img.shields.io/badge/Privileges-Rootless%20(Zero%20Sudo)-16A34A?style=flat-square)](#how-it-works)
+[![License: MIT](https://img.shields.io/badge/License-MIT-2563EB?style=flat-square)](LICENSE)
+
+[Quickstart](#-30-second-quickstart) · [Why netsim](#-how-netsim-compares) · [Examples](#-ready-to-run-examples) · [Benchmarks](#-benchmarks) · [CLI & TOML Reference](#-reference) · [Architecture](ARCHITECTURE.md)
+
+</div>
+
+---
+
 <p align="center">
-  <img src="assets/icon.svg" width="64" height="64" alt="netsim icon">
+  <img src="assets/gui-preview.png" alt="netsim embedded SVG GUI rendering a 512-machine Clos spine-leaf topology with rack clustering, live link utilization, services, and fault telemetry" width="100%">
 </p>
-
-# netsim
-
-**Rootless Linux network simulator in Rust.** Run real, unmodified Linux binaries (`curl`, `nginx`, `redis`, `iperf3`, `iptables`, `tshark`, your own services) inside isolated kernel namespaces connected by a deterministic L3 Clos/WAN simulation engine — no `sudo`, no Docker, no VMs.
-
-Programs use the real Linux TCP/UDP/ICMP stack; only the wires, switches, queues, and faults are simulated.
+<p align="center"><sub>Built-in read-only SVG GUI (<code>127.0.0.1:7700</code>): 512-machine Clos fabric auto-clustered into 36 interactive rack cards with live utilization, services, search, pan/zoom, and event stream.</sub></p>
 
 ---
 
-## Highlights
+## What is `netsim`?
 
-- **Rootless & leak-free:** Runs as an ordinary user via `CLONE_NEWUSER` + `CLONE_NEWNET` + `CLONE_NEWUTS` + `CLONE_NEWNS` and systemd-delegated cgroup v2 (`cgroup.kill` teardown guarantees zero stray processes, namespaces, or files).
-- **Fast at scale:** Pure-Rust rtnetlink + parallel machine setup & teardown — boots **250 machines in ~611 ms** and **500 machines in ~1.3 s** (~10 MiB engine RSS, ~20 KiB/machine). Tested up to **4,000+ machines** on a 16-vCPU Linux VM.
-- **Faithful port & link model:** Per-direction bandwidth, Ethernet/raw framing, explicit byte backlogs, tail-drop buffers, ECN CE marking, Bernoulli & Gilbert–Elliott burst loss, correlated jitter (`exp`, `pareto`, `uniform`), packet corruption, duplication, reordering, MTU & RFC 1812 ICMP fragmentation-needed / TTL-exceeded.
-- **Multi-NIC machines & Linux routers:** Attach multiple TUN interfaces (`[[node.nic]]`), enable `ip_forward = true`, configure explicit Linux routes (`[[node.route]]`), and run real `iptables`/`nftables` firewalls inside simulated machines.
-- **Container-grade isolation & resource faults:** Opt-in per-machine per-epoch private `/tmp` & `/var/run`, optional multi-UID `subuid` (`newuidmap`/`newgidmap`), cgroup v2 `cpu`/`memory`/`pids` caps, and live `fault pause`, `crash`, `restart`, `cpu`, `memory`, `partition`, `isolate`, and timed TOML chaos scenarios.
-- **Built-in rootless NAT gateway:** `kind = "gateway"` gives simulated machines optional outbound internet/DNS access with zero extra crates and an SSRF/RFC1918/IMDS/host-IP blocklist by default.
-- **Declarative `[[service]]` runner:** Declare services directly in topology TOML with `workdir`, `env`, `start_after`, `ready_tcp`, `restart` policies, automatic crash/restart revival, `netsim services`, and `netsim logs`.
-- **Observability built in:** Live `netsim stats --watch`, raw-IP `netsim pcap` (`| wireshark -k -i -`), Prometheus `GET /metrics` (on the GUI port or headless `--no-gui --metrics-port`), structured JSONL `--events-log` + `/api/events` SSE, and a zero-dependency embedded SVG GUI with pan/zoom and collapsible rack clustering for 500+ node fabrics.
+Most network testing forces an ugly choice: either spin up heavyweight VMs/Docker containers (slow boot, high RAM, awkward `tc netem` scripts) or mock the network in code (missing real kernel TCP congestion control, PMTU, `iptables`, and socket timeouts).
+
+**`netsim` gives you real Linux networking at userspace speed:**
+- **Real Linux kernel stack:** Every simulated machine is a real Linux network + UTS namespace with real TUN interfaces. Programs like `curl`, `nginx`, `redis`, `iperf3`, `iptables`, `tcpdump`, and your own services run completely unmodified.
+- **Fake wires, deterministic physics:** Only the cables, L3 switches, queues, and faults live in `netsim`'s single-threaded Rust `epoll` engine — giving you exact bandwidth limits, tail-drop buffers, ECN marking, correlated jitter, Gilbert–Elliott burst loss, ECMP routing, and live fault injection.
+- **Zero `sudo`, zero leaks:** Runs as an ordinary user via user namespaces + systemd-delegated cgroup v2 (`cgroup.kill`), with strict per-service PID namespaces (`CLONE_NEWPID`) under `--no-cgroup` so even `setsid()` double-forking daemons vanish on `Ctrl-C` or `kill -9`.
 
 ---
 
-## Benchmarks (Linux, Release Build)
+## How `netsim` compares
 
-Measured on a 4 vCPU / 8 GiB Linux VM (`kali`, cgroup v2 enabled) with `scripts/stress_bench.sh`:
+| | **`netsim`** | **Docker + `tc netem`** | **Mininet** | **Cloud / VMs** |
+|---|---|---|---|---|
+| **Root / `sudo` needed?** | **No** (100% rootless) | Usually daemon root | Yes (`sudo`) | VM privileges |
+| **500-node boot time** | **~1.3 s** | Minutes | Minutes | Minutes |
+| **Engine RAM @ 500 nodes** | **~10 MiB** (~20 KiB/node) | Gigabytes | Hundreds of MiB | Tens of GiB |
+| **Real Linux TCP/UDP/`iptables`** | **Yes** | Yes | Yes | Yes |
+| **Built-in Clos ECMP + live faults** | **Yes** (CLI + TOML) | Manual scripting | Partial | Manual |
+| **Built-in GUI, `/metrics`, Pcap** | **Yes** (single binary) | Separate stack | Separate tools | Separate stack |
 
-| Topology Size | Boot Time | Teardown Time | Engine RSS | RSS / Machine | Ping RTT (4-hop) | Fault RPC |
+---
+
+## 30-Second Quickstart
+
+### 1. Build & install on Linux
+
+```bash
+git clone https://github.com/vardan-developer/network-simulator.git
+cd network-simulator
+./scripts/install.sh          # builds release `netsim` + `loadgen` to ~/.local/bin and runs `netsim doctor`
+```
+
+> Or build directly with `cargo build --release --bins` and check host readiness with `./target/release/netsim doctor --bench`.
+
+### 2. Boot a simulated network & run real programs
+
+```bash
+# Terminal 1: boot two machines ("a" and "b") with a 100 Mbps, 20 ms link
+netsim up --bw 100Mbps --delay 20ms
+```
+
+```bash
+# Terminal 2: run any Linux binary inside the simulated machines
+netsim exec a -- ping -c 4 b
+netsim exec a -- python3 -m http.server --bind 0.0.0.0 8080 &
+netsim exec b -- curl -fsS http://a:8080/
+
+# Inject live network chaos & observe
+netsim fault loss a b 5% --duration 10s
+netsim stats --watch
+netsim pcap a b --count 20 | tcpdump -nn -r -
+```
+
+Open **`http://127.0.0.1:7700`** (or tunnel over SSH: `ssh -L 7700:localhost:7700 <host>`) to watch live link load, queues, faults, services, and events. Press **`Ctrl-C`** in Terminal 1 to tear everything down with zero leftover processes or files.
+
+---
+
+## Ready-to-Run Examples
+
+Every example in [`examples/`](examples/) is self-contained and tested end-to-end on Linux:
+
+| Topology | What it shows | Try it |
+|---|---|---|
+| **[`wan_two_node.toml`](examples/wan_two_node.toml)** | Asymmetric WAN (20 Mbps up / 100 Mbps down), correlated jitter & loss | `netsim up examples/wan_two_node.toml` |
+| **[`router_firewall.toml`](examples/router_firewall.toml)** | Multi-NIC Linux router (`fw:eth0`/`eth1`, `ip_forward = true`) + real `iptables` firewall | `netsim up examples/router_firewall.toml` |
+| **[`microservices_nat.toml`](examples/microservices_nat.toml)** | Private `/tmp`+`/var/run`, cgroup CPU/RAM/PID caps, `[[service]]` + `ready_tcp`, built-in NAT gateway | `netsim up examples/microservices_nat.toml` |
+| **[`spine_leaf_dc.toml`](examples/spine_leaf_dc.toml)** | 32-host Clos spine-leaf datacenter (10 Gbps, MTU 9000, ECN, ECMP failover) + `[[service]]` | `netsim up examples/spine_leaf_dc.toml` |
+
+**Example — test a real `iptables` firewall inside `router_firewall.toml`:**
+```bash
+netsim up examples/router_firewall.toml
+netsim exec --sim router-fw fw -- iptables -A FORWARD -p icmp -j DROP
+netsim exec --sim router-fw client -- ping -c 2 -W 1 server    # blocked by real iptables!
+netsim exec --sim router-fw fw -- iptables -F FORWARD
+netsim exec --sim router-fw client -- ping -c 2 -W 1 server    # passes again!
+```
+
+**Example — declarative `[[service]]` + built-in rootless NAT + JSONL events + Prometheus:**
+```bash
+netsim up examples/microservices_nat.toml --events-log /tmp/ms-events.jsonl
+netsim services --sim ms-nat
+netsim logs --sim ms-nat api --tail 20
+netsim exec --sim ms-nat client -- curl -fsS http://api:8080/          # internal service
+netsim exec --sim ms-nat client -- curl -fsS https://example.com/      # outbound NAT gateway
+curl -fsS http://127.0.0.1:7700/metrics | head -n 25                   # Prometheus 0.0.4
+```
+
+---
+
+## Core Capabilities
+
+- **Faithful link physics:** Per-direction bandwidth, Ethernet/raw framing, explicit byte backlogs, tail-drop buffers, ECN CE marking, Bernoulli & Gilbert–Elliott burst loss, correlated jitter (`exp`, `pareto`, `uniform`), corruption, duplication, reordering, MTU & RFC 1812 ICMP fragmentation-needed / TTL-exceeded.
+- **Multi-NIC machines & Linux routers:** Attach multiple TUN interfaces (`[[node.nic]]`), enable `ip_forward = true`, add static/onlink routes (`[[node.route]]`), and run real `iptables`/`nftables` inside simulated routers.
+- **Container-grade isolation & resource faults:** Per-machine per-epoch private `/tmp` & `/var/run`, optional multi-UID `subuid` (`newuidmap`/`newgidmap`), cgroup v2 `cpu`/`memory`/`pids` caps, plus live `fault pause`, `crash`, `restart`, `cpu`, `memory`, `partition`, `isolate`, and timed TOML chaos scenarios.
+- **Built-in rootless NAT gateway:** `kind = "gateway"` gives simulated machines optional outbound internet & DNS access with zero extra crates and an SSRF/RFC1918/IMDS/host-IP blocklist enabled by default.
+- **Declarative `[[service]]` supervision:** Define services in TOML with `workdir`, `env`, `start_after`, `ready_tcp`, and `restart` policies (`never`, `on-failure`, `always`), with automatic recovery after `fault crash`/`restart`.
+- **First-class observability:** `netsim stats --watch`, raw-IP `netsim pcap` (`| wireshark -k -i -`), Prometheus `GET /metrics` (on the GUI port or headless `--no-gui --metrics-port`), structured JSONL `--events-log` + `/api/events` SSE, and an embedded pan/zoom + rack-clustered SVG GUI.
+
+---
+
+## Benchmarks
+
+Measured on a 4 vCPU / 8 GiB Linux VM (release build, cgroup v2 enabled) using `scripts/stress_bench.sh`:
+
+| Topology Size | Boot Time | Teardown Time | Engine RSS | RSS / Machine | 4-Hop Ping RTT | Fault RPC |
 |---|---:|---:|---:|---:|---:|---:|
 | `M = 10` (`S=6`) | `155 ms` | `64 ms` | `7.2 MiB` | `737 KiB` | `0.75 ms` | `11.0 ms` |
 | `M = 50` (`S=4`) | `255 ms` | `165 ms` | `7.1 MiB` | `145 KiB` | `0.85 ms` | `10.5 ms` |
@@ -35,126 +140,78 @@ Measured on a 4 vCPU / 8 GiB Linux VM (`kali`, cgroup v2 enabled) with `scripts/
 | `M = 250` (`S=8`) | `611 ms` | `568 ms` | `8.4 MiB` | `34 KiB` | `1.78 ms` | `8.5 ms` |
 | `M = 500` (`S=12`) | `1325 ms` | `971 ms` | `10.1 MiB` | `20.6 KiB` | `3.18 ms` | `9.7 ms` |
 
-- **2-machine throughput (`mtu=9000`):** `1.99 Gbps` single-sim, `2.80 Gbps` across 2 parallel sims, `0` overload drops.
-- **2-machine `doctor --bench`:** `53.7 ms` boot, `50.9 ms` teardown, `231 µs` p50 RTT floor.
+- **2-machine `doctor --bench`:** `53.7 ms` boot · `50.9 ms` teardown · `231 µs` p50 RTT floor.
+- **TCP throughput (`mtu=9000`):** `1.99 Gbps` single-sim · `2.80 Gbps` across 2 parallel sims · `0` overload drops.
+- **Large-host scaling:** Verified up to **4,000+ machines** on a 16-vCPU cloud Linux VM with auto-raised `RLIMIT_NOFILE`.
 
 ---
 
-## Requirements & Installation
+## How It Works
 
-- **Runtime:** Linux x86_64/arm64 with unprivileged user namespaces, `/dev/net/tun`, and (recommended) systemd user cgroup v2 delegation (`--no-cgroup` works as a fallback when cgroup delegation isn't available).
-- **Development/tests:** Portable unit tests (`topo`, `route`, `port`, `packet`, `netlink`, `gateway`, `metrics`, `events`, `service`, `gui`) also compile and pass on macOS.
+```text
+netsim up topo.toml                        (unprivileged user — no sudo)
+ └─ engine process
+     ├─ main thread (epoll, lock-free)     TUN I/O, timerfd heap, L3 Clos routing, port queues, faults
+     ├─ control thread (tokio)             control.sock (SCM_RIGHTS), HTTP GUI, /metrics, /api/events SSE
+     ├─ service-sup thread                 supervises [[service]] via internal __service-exec (+ PID ns in --no-cgroup)
+     ├─ gateway thread(s)                  optional rootless NAT/DNS bridge (kind = "gateway")
+     └─ event-writer thread                non-blocking bounded queue → 0o600 JSONL file
 
-### Build & Install
-
-```bash
-git clone https://github.com/vardan-developer/network-simulator.git
-cd network-simulator
-./scripts/install.sh              # builds release `netsim` + `loadgen` into ~/.local/bin and runs `netsim doctor`
+netsim exec <machine> -- <cmd...>          joins machine's cgroup + user/net/uts/mount namespaces → execvp
 ```
 
-Or build directly with Cargo:
-
-```bash
-cargo build --release --bins
-./target/release/netsim doctor --bench
-```
+See **[ARCHITECTURE.md](ARCHITECTURE.md)** for full internals, syscall ordering, packet/queue math, and module layout.
 
 ---
 
-## Quickstart
+## Reference
 
-### 1. Instant 2-machine simulation (no TOML required)
+<details>
+<summary><strong>Complete CLI Reference</strong> (click to expand)</summary>
 
-```bash
-# Terminal 1: boot two machines ("a" and "b") with a 100 Mbps, 20 ms link
-netsim up --bw 100Mbps --delay 20ms
+Pass `--sim <name>` when multiple simulations are running concurrently.
 
-# Terminal 2: run real commands inside the simulated machines
-netsim exec a -- ping -c 4 b
-netsim exec a -- python3 -m http.server --bind 0.0.0.0 8080 &
-netsim exec b -- curl -fsS http://a:8080/
+#### Lifecycle & Diagnostics
+- `netsim up [topo.toml] [OPTIONS]` — Boot a simulation in the foreground (`Ctrl-C` = clean teardown).
+  - General: `--sim <name>`, `--core <cpu>`, `--spin <dur>`, `--seed <u64>`, `--no-cgroup`, `--gui-port <port>`, `--no-gui`, `--metrics-port <port>` (requires `--no-gui`), `--events-log <path>`.
+  - 2-machine shorthand (no TOML): `--bw`, `--bw-b2a`, `--delay`, `--delay-b2a`, `--jitter`, `--jitter-dist`, `--jitter-corr`, `--loss`, `--ge-p-bad`/`--ge-p-good`/`--ge-loss-bad`/`--ge-loss-good`, `--buffer`, `--ecn-k`, `--framing`, `--mtu`, `--link-mtu`, `--blackhole`.
+- `netsim exec [--sim <name>] [--workdir <path>] <machine> -- <cmd...>` — Execute a command inside `<machine>`.
+- `netsim ls` — List running simulations, run IDs, GUI/metrics URLs.
+- `netsim doctor [--bench] [--json] [--fix [--yes]]` — Preflight kernel/namespace/cgroup/FD/sysctl/tool check, capacity estimate, and optional benchmark.
 
-# Inject live faults and inspect stats / packets
-netsim fault loss a b 5% --duration 10s
-netsim stats --watch
-netsim pcap a b --count 20 | tcpdump -nn -r -
-```
+#### Services & Logs
+- `netsim services [--sim <name>] [--json]` — Inspect declarative services (`state`, `ready`, `pid`, `restarts`, `last_exit_code`, `log_path`).
+- `netsim logs [--sim <name>] <service> [--tail <n>]` — Print last `n` log lines (default `100`; `--tail 0` streams full file).
 
-Open the printed GUI URL (default `http://127.0.0.1:7700`) in your browser — or forward over SSH: `ssh -L 7700:localhost:7700 <host>`.
-
-### 2. Ready-to-run Example Topologies
-
-| Example | What it demonstrates |
-|---|---|
-| [`examples/wan_two_node.toml`](examples/wan_two_node.toml) | Asymmetric WAN (20 Mbps up / 100 Mbps down), correlated jitter, packet loss |
-| [`examples/router_firewall.toml`](examples/router_firewall.toml) | Multi-NIC Linux router (`fw:eth0`, `fw:eth1`, `ip_forward = true`) with real `iptables` forwarding |
-| [`examples/microservices_nat.toml`](examples/microservices_nat.toml) | Private `/tmp`+`/var/run`, cgroup CPU/memory/PID limits, `[[service]]` + `ready_tcp`, built-in rootless NAT `gateway` |
-| [`examples/spine_leaf_dc.toml`](examples/spine_leaf_dc.toml) | 32-host Clos spine-leaf datacenter (`2 spines × 4 leaves × 8 hosts`), 10 Gbps jumbo frames, ECN, ECMP failover |
-
-```bash
-netsim up examples/microservices_nat.toml --events-log /tmp/ms-events.jsonl
-netsim services --sim ms-nat
-netsim logs --sim ms-nat api --tail 20
-netsim exec --sim ms-nat client -- curl -fsS http://api:8080/
-```
-
----
-
-## CLI Reference
-
-Pass `--sim <name>` to target a specific simulation when multiple sims are running concurrently.
-
-### Lifecycle & Execution
-- `netsim up [topo.toml] [OPTIONS]` — Start a simulation in the foreground (`Ctrl-C` tears everything down cleanly).
-  - Key flags: `--sim <name>`, `--core <cpu>`, `--spin <dur>`, `--seed <u64>`, `--no-cgroup`, `--gui-port <port>`, `--no-gui`, `--metrics-port <port>` (requires `--no-gui`), `--events-log <path>`.
-  - Two-machine shorthand flags (without a TOML file): `--bw`, `--bw-b2a`, `--delay`, `--delay-b2a`, `--jitter`, `--jitter-dist`, `--jitter-corr`, `--loss`, `--ge-p-bad`/`--ge-p-good`/`--ge-loss-bad`/`--ge-loss-good`, `--buffer`, `--ecn-k`, `--framing`, `--mtu`, `--link-mtu`, `--blackhole`.
-- `netsim exec [--sim <name>] [--workdir <path>] <machine> -- <cmd...>` — Run any command inside `<machine>`'s namespaces, cgroup, and private mounts.
-- `netsim ls` — List active simulations, run IDs, GUI/metrics URLs.
-- `netsim doctor [--bench] [--json] [--fix [--yes]]` — Check kernel/namespace/cgroup/FD/sysctl/tool readiness, estimate machine capacity, and optionally run an ephemeral RTT + TCP benchmark.
-
-### Declarative Services & Logs
-- `netsim services [--sim <name>] [--json]` — Show declared services, state (`starting`, `running`, `ready`, `unready`, `restarting`, `exited`, `failed`), PID, restarts, and log path.
-- `netsim logs [--sim <name>] <service> [--tail <n>]` — Print the last `n` lines (default `100`, `--tail 0` streams the full file).
-
-### Faults & Chaos Scenarios
-- **Link faults** (accept `--dir both|a2b|b2a`, `--index <n>` for parallel links, `--duration <dur>`):
-  - `netsim fault down <a> <b>` · `netsim fault flap <a> <b> --up <dur> --down <dur>`
-  - `netsim fault loss <a> <b> <prob|pct>` (or `--ge-p-bad/--ge-p-good/--ge-loss-bad/--ge-loss-good`)
-  - `netsim fault delay <a> <b> <dur>` · `netsim fault jitter <a> <b> <dur> [--dist exp|pareto|uniform] [--corr <rho>]`
-  - `netsim fault throttle <a> <b> <rate>` · `netsim fault mtu <a> <b> <bytes>` · `netsim fault blackhole <a> <b>`
-  - `netsim fault corrupt <a> <b> <prob|pct>` · `netsim fault duplicate <a> <b> <prob|pct>` · `netsim fault reorder <a> <b> <prob|pct> [--delay <dur>]`
+#### Faults & Chaos Scenarios
+- **Link faults** (`--dir both|a2b|b2a`, `--index <n>`, `--duration <dur>`):
+  - `down`, `flap --up <dur> --down <dur>`, `loss <prob|pct>` (or `--ge-*`), `delay <dur>`, `jitter <dur> [--dist exp|pareto|uniform] [--corr <rho>]`, `throttle <rate>`, `mtu <bytes>`, `blackhole`, `corrupt <prob|pct>`, `duplicate <prob|pct>`, `reorder <prob|pct> [--delay <dur>]`
 - **Topology & machine faults:**
-  - `netsim fault partition <group1> <group2> [...] [--duration <dur>]` (comma-separated machine lists)
-  - `netsim fault isolate <machine> [--duration <dur>]`
-  - `netsim fault pause <machine> [--duration <dur>]` · `netsim fault resume <machine>`
-  - `netsim fault crash <machine> [--duration <dur>]` · `netsim fault restart <machine>`
-  - `netsim fault cpu <machine> <quota> [--duration <dur>]` (e.g. `50%`, `0.5`, `200%`)
-  - `netsim fault memory <machine> <size> [--duration <dur>]` (e.g. `64MB`, `128MiB`)
-- **Manage faults & scenarios:**
+  - `partition <group1> <group2> [...] [--duration <dur>]`
+  - `isolate <machine> [--duration <dur>]`
+  - `pause <machine> [--duration <dur>]` · `resume <machine>`
+  - `crash <machine> [--duration <dur>]` · `restart <machine>`
+  - `cpu <machine> <quota> [--duration <dur>]` · `memory <machine> <size> [--duration <dur>]`
+- **Management & scenarios:**
   - `netsim fault ls` · `netsim fault clear [id]`
   - `netsim scenario run <chaos.toml>` · `netsim scenario clear`
 
-### Observability
-- `netsim stats [--reset] [--watch [--interval <dur>] [--count <n>]]` — Dump JSON stats or stream a live terminal table.
-- `netsim pcap <a> <b> [--index <n>] [--snaplen <bytes>] [--duration <dur>] [--count <n>]` — Stream raw-IP libpcap (`DLT_RAW`) to stdout (`| wireshark -k -i -`).
-- **HTTP Endpoints (read-only, bound to `127.0.0.1`):**
-  - `GET /` — Embedded SVG/JS GUI (pan/zoom, search, collapsible rack clusters, Services & Live Events).
-  - `GET /api/topology` — Topology JSON (nodes, NICs, `machine_index`, links, services).
-  - `GET /api/stats` — 4 Hz SSE metrics stream.
-  - `GET /api/events` — Real-time SSE structured event stream (with replay ring buffer & `Last-Event-ID`).
-  - `GET /metrics` — Prometheus text exposition format `0.0.4` (also available standalone via `--no-gui --metrics-port <port>`).
+#### Observability
+- `netsim stats [--reset] [--watch [--interval <dur>] [--count <n>]]`
+- `netsim pcap <a> <b> [--index <n>] [--snaplen <bytes>] [--duration <dur>] [--count <n>]`
+- **HTTP (read-only, `127.0.0.1`):** `GET /`, `GET /api/topology`, `GET /api/stats`, `GET /api/events`, `GET /metrics`.
 
----
+</details>
 
-## Topology TOML Reference
+<details>
+<summary><strong>Complete Topology & Scenario TOML Schema</strong> (click to expand)</summary>
 
 ```toml
 name = "prod-lab"
 seed = 42
 core = 0                         # optional engine CPU pin
 spin = "20us"                    # optional busy-wait before timerfd sleep (<= 500us)
-infra = "100.64.0.0/16"          # switch infrastructure IPs (for traceroute / ICMP)
+infra = "100.64.0.0/16"          # switch infra IPs (for traceroute / ICMP)
 dns = "dns-srv"                  # optional: point /etc/resolv.conf at this machine
 reconverge = "50ms"              # route recompute delay after link up/down
 gui_port = 7700                  # optional explicit GUI port (else first free from 7700)
@@ -196,9 +253,9 @@ downlink = "dc"
 [[node]]
 name = "fw"
 kind = "machine"                 # "machine" | "switch" | "gateway"
-ip_forward = true                # turns this machine into a real Linux router/firewall
+ip_forward = true                # real Linux L3 router/firewall
 private_dirs = true              # overrides top-level private_dirs
-cpu = "100%"                     # cgroup v2 cpu.max quota
+cpu = "100%"                     # cgroup v2 cpu.max
 memory = "256MB"                 # cgroup v2 memory.max
 pids = 128                       # cgroup v2 pids.max
 
@@ -215,22 +272,22 @@ pids = 128                       # cgroup v2 pids.max
   [[node.route]]
   dst = "10.99.0.0/16"
   dev = "eth1"
-  gw = "10.2.0.254"              # optional
-  onlink = true                  # optional RTNH_F_ONLINK
+  gw = "10.2.0.254"
+  onlink = true
 
 [[node]]
 name = "nat"
-kind = "gateway"                 # built-in rootless host/NAT gateway
-allow_internet = true            # allow public IPv4 destinations (RFC1918/IMDS/host blocked)
-allow_host = false               # opt-in to allow host loopback/LAN destinations
-dns = "8.8.8.8"                  # optional upstream resolver override
+kind = "gateway"                 # built-in rootless NAT/host gateway
+allow_internet = true            # public IPv4 allowed; RFC1918/IMDS/host blocked by default
+allow_host = false               # opt-in for host loopback/LAN destinations
+dns = "8.8.8.8"                  # optional upstream DNS override
 max_flows = 512
 
 [[link]]
-between = ["fw:eth0", "dc1.spine-1"]   # `node:nic` syntax targets a specific NIC
+between = ["fw:eth0", "dc1.spine-1"]
 profile = "dc"
-cost = 1                               # Dijkstra link cost (> 0)
-a_to_b = { bandwidth = "1Gbps", latency = "5ms" }   # directional overrides
+cost = 1
+a_to_b = { bandwidth = "1Gbps", latency = "5ms" }
 b_to_a = { loss = "0.2%" }
 
 [[service]]
@@ -242,12 +299,11 @@ workdir = "/tmp"
 restart = "always"               # "never" | "on-failure" | "always"
 restart_delay = "500ms"
 start_after = "0s"
-ready_tcp = 8080                 # machine-level /proc/<pid>/net/tcp[6] LISTEN probe
+ready_tcp = 8080
 ready_timeout = "10s"
 ```
 
-### Scenario TOML Format (`netsim scenario run chaos.toml`)
-
+**Timed Chaos Scenario TOML (`netsim scenario run chaos.toml`):**
 ```toml
 [[event]]
 at = "2s"
@@ -266,16 +322,16 @@ action = "restart"
 machine = "dc1.leaf-1.host-1"
 ```
 
+</details>
+
 ---
 
-## Operational Notes & Scope
+## Requirements & Scope
 
-- **Multi-UID daemons (`subuid`):** By default, a rootless user namespace maps only UID `0 -> your_uid`. Daemons that drop privileges via `setuid()` (e.g. `nginx` switching to `www-data`, `postgres`, `redis`) require multiple UIDs — set `subuid = "auto"` or `"require"` on hosts with `uidmap` (`newuidmap`/`newgidmap`) and `/etc/subuid` + `/etc/subgid` configured.
-- **Cgroup v2 vs `--no-cgroup`:** Under standard systemd user cgroup delegation, `netsim` uses `cgroup.kill` to guarantee zero stray processes. Under `--no-cgroup` (common in Docker/CI/WSL2 containers), `[[service]]` enforces strict zero-stray containment using a **per-service PID namespace (`CLONE_NEWPID`)** with a tiny PID 1 init shim, private `/proc` mount, and an exclusive supervisor control socket — when the main service exits, on `Ctrl-C`, or even if `netsim up` is `kill -9`'d, PID 1 exits and the Linux kernel atomically `SIGKILL`s every remaining descendant (including `setsid()` double-forking daemons). If a locked-down container blocks `CLONE_NEWPID` or procfs mount, launch fails cleanly before executing user code.
-- **Long soak runs:** Service logs (`run_dir/services/<name>.log`, removed on teardown) and `--events-log` append without internal rotation.
-- **Intentional non-goals:** IPv4 L3 only (no IPv6, L2/ARP/VLANs, or BGP/OSPF), read-only HTTP server, Linux runtime only.
-
-See [ARCHITECTURE.md](ARCHITECTURE.md) for full internals, syscall ordering, packet/queue math, and module layout.
+- **Host OS:** Linux (x86_64 / arm64) with unprivileged user namespaces and `/dev/net/tun`. Run `netsim doctor` to check everything automatically. *(Portable unit tests also build and pass on macOS.)*
+- **Cgroup v2 & `--no-cgroup`:** Uses systemd user cgroup v2 delegation (`cgroup.kill`, `pause`/`crash`/`cpu`/`memory`/`pids`) by default. Under `--no-cgroup` (e.g., Docker/CI containers without systemd), `[[service]]` runs inside a strict per-service PID namespace (`CLONE_NEWPID` + private `/proc`) with kernel-enforced teardown of all descendants (including `setsid()` daemons) on exit, `Ctrl-C`, or `kill -9`.
+- **Multi-UID daemons (`subuid`):** Default single-UID mapping covers most apps; daemons that call `setuid()` (e.g. `nginx`, `postgres`, `redis`) can use `subuid = "auto"` or `"require"` on hosts with `uidmap` (`newuidmap`/`newgidmap`) and `/etc/subuid` configured.
+- **Intentional scope boundaries:** IPv4 L3 only (no IPv6, L2/ARP/VLAN, or BGP/OSPF), read-only localhost HTTP server, append-only service/event logs without internal rotation.
 
 ---
 

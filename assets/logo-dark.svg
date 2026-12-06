@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 380 88" width="380" height="88" fill="none">
+  <defs>
+    <linearGradient id="ns-link-d" x1="20" y1="20" x2="68" y2="68" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34FAC8"/>
+      <stop offset="55%" stop-color="#22C55E"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="ns-bg-d" x1="4" y1="8" x2="80" y2="84" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#222228"/>
+      <stop offset="100%" stop-color="#141417"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Symbol mark (72x72 centered vertically at y=8..80) -->
+  <g transform="translate(8, 8)">
+    <rect x="1" y="1" width="70" height="70" rx="16" fill="url(#ns-bg-d)" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="1.5"/>
+    <rect x="6.5" y="6.5" width="59" height="59" rx="10.5" stroke="#FFFFFF" stroke-opacity="0.06" stroke-width="1"/>
+    <line x1="21.5" y1="50.5" x2="50.5" y2="21.5" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="2.6" stroke-dasharray="3.5 3.5" stroke-linecap="round"/>
+    <line x1="21.5" y1="21.5" x2="21.5" y2="50.5" stroke="#F6F4F2" stroke-width="4.6" stroke-linecap="round"/>
+    <line x1="50.5" y1="21.5" x2="50.5" y2="50.5" stroke="#F6F4F2" stroke-width="4.6" stroke-linecap="round"/>
+    <line x1="21.5" y1="21.5" x2="50.5" y2="50.5" stroke="url(#ns-link-d)" stroke-width="4.8" stroke-linecap="round"/>
+    <circle cx="21.5" cy="21.5" r="5.2" fill="#141417" stroke="#34FAC8" stroke-width="2.8"/>
+    <circle cx="21.5" cy="50.5" r="4.8" fill="#141417" stroke="#F6F4F2" stroke-width="2.6"/>
+    <circle cx="50.5" cy="21.5" r="4.8" fill="#141417" stroke="#F6F4F2" stroke-width="2.6"/>
+    <circle cx="50.5" cy="50.5" r="5.2" fill="#141417" stroke="#38BDF8" stroke-width="2.8"/>
+    <circle cx="36" cy="36" r="3.5" fill="#34FAC8"/>
+  </g>
+
+  <!-- Wordmark (Anime.js-inspired heavy + light split + live emerald status indicator) -->
+  <text x="98" y="52" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="44" letter-spacing="-1.6">
+    <tspan font-weight="800" fill="#F6F4F2">net</tspan><tspan font-weight="300" fill="#B4B1AF">sim</tspan>
+  </text>
+  <!-- Live status indicator dot -->
+  <rect x="227" y="21" width="7" height="7" rx="2" fill="#22C55E"/>
+
+  <!-- Technical mono kicker -->
+  <text x="100" y="72" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="500" letter-spacing="1.8" fill="#8C8986">ROOTLESS LINUX NETWORK SIMULATOR</text>
+</svg>
