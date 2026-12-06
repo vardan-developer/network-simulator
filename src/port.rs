@@ -146,6 +146,7 @@ pub struct Port {
     backlog: VecDeque<BacklogEntry>,
     backlog_bytes: u64,
     busy_until: MonoTime,
+    busy_ns_acc: u64,
     tx_rem: u128,
     last_arrive: MonoTime,
     rng: ChaCha8Rng,
@@ -180,6 +181,7 @@ impl Port {
             backlog: VecDeque::new(),
             backlog_bytes: 0,
             busy_until: MonoTime(0),
+            busy_ns_acc: 0,
             tx_rem: 0,
             last_arrive: MonoTime(0),
             rng: ChaCha8Rng::from_seed(seed),
@@ -198,7 +200,7 @@ impl Port {
         &self.cfg
     }
 
-    pub fn apply_effective(&mut self, cfg: PortConfig, down: bool) -> bool {
+    pub fn apply_effective_at(&mut self, cfg: PortConfig, down: bool, at: MonoTime) -> bool {
         if self.cfg.bw_bps != cfg.bw_bps {
             self.set_bw(cfg.bw_bps);
         }
@@ -212,8 +214,13 @@ impl Port {
         }
         self.cfg = cfg;
         let down_changed = self.down != down;
-        self.set_down(down);
+        self.set_down_at(down, at);
         down_changed
+    }
+
+    #[cfg(test)]
+    pub fn apply_effective(&mut self, cfg: PortConfig, down: bool) -> bool {
+        self.apply_effective_at(cfg, down, MonoTime(0))
     }
 
     pub fn epoch(&self) -> u64 {
@@ -224,8 +231,10 @@ impl Port {
         self.down
     }
 
-    pub fn set_down(&mut self, down: bool) {
+    pub fn set_down_at(&mut self, down: bool, at: MonoTime) {
         if down && !self.down {
+            // Clamp busy_ns_acc to `at` BEFORE zeroing busy_until so busy_ns_at never jumps or regresses.
+            self.busy_ns_acc = self.busy_ns_at(at);
             self.epoch = self.epoch.wrapping_add(1);
             self.backlog.clear();
             self.backlog_bytes = 0;
@@ -236,20 +245,43 @@ impl Port {
         self.down = down;
     }
 
+    #[cfg(test)]
+    pub fn set_down(&mut self, down: bool) {
+        self.set_down_at(down, MonoTime(0));
+    }
+
     #[allow(dead_code)]
     pub fn set_bw(&mut self, bw_bps: Option<u64>) {
         self.cfg.bw_bps = bw_bps;
         self.tx_rem = 0;
     }
 
-    /// Strictly read-only queue depth at model time `t`.
-    pub fn backlog_bytes_at(&self, t: MonoTime) -> u64 {
-        self.backlog.iter().filter(|e| e.depart > t).map(|e| e.wire).sum()
+    /// Exact serializer busy nanoseconds elapsed up to model time `t`.
+    pub fn busy_ns_at(&self, t: MonoTime) -> u64 {
+        self.busy_ns_acc.saturating_sub(self.busy_until.0.saturating_sub(t.0))
     }
 
-    /// Zero counters only; queue, RNG, loss state, jitter state, and epoch remain untouched.
-    pub fn reset_stats(&mut self) {
+    /// Strictly read-only queue depth at model time `t`.
+    pub fn backlog_bytes_at(&self, t: MonoTime) -> u64 {
+        if self.backlog.back().is_none_or(|e| e.depart <= t) {
+            return 0;
+        }
+        if self.backlog.front().is_some_and(|e| e.depart > t) {
+            return self.backlog_bytes;
+        }
+        let expired: u64 = self.backlog.iter().take_while(|e| e.depart <= t).map(|e| e.wire).sum();
+        self.backlog_bytes.saturating_sub(expired)
+    }
+
+    /// Zero counters only and rebase `busy_ns_acc` at `at`; queue, RNG, loss, jitter, and epoch stay intact.
+    pub fn reset_stats_at(&mut self, at: MonoTime) {
         self.stats = PortStats::default();
+        self.busy_ns_acc = self.busy_until.0.saturating_sub(at.0);
+    }
+
+    #[cfg(test)]
+    pub fn reset_stats(&mut self) {
+        self.reset_stats_at(MonoTime(0));
     }
 
     pub fn enqueue(
@@ -338,11 +370,13 @@ impl Port {
                 self.busy_until = t;
                 self.tx_rem = 0;
             }
+            let start = self.busy_until;
             let num = (wire as u128) * 8 * 1_000_000_000 + self.tx_rem;
             let tx_ns = (num / bw as u128) as u64;
             self.tx_rem = num % (bw as u128);
             let depart = MonoTime(self.busy_until.0.saturating_add(tx_ns));
             self.busy_until = depart;
+            self.busy_ns_acc = self.busy_ns_acc.saturating_add(depart.0.saturating_sub(start.0));
             self.backlog.push_back(BacklogEntry { depart, wire });
             self.backlog_bytes += wire;
             depart
@@ -1115,5 +1149,53 @@ mod tests {
         // Restoring exact base_cfg works cleanly
         assert!(!p_mut.apply_effective(p_mut.base_cfg().clone(), false));
         assert_eq!(p_mut.cfg(), p_mut.base_cfg());
+    }
+
+    #[test]
+    fn busy_ns_at_tracks_bursts_throttle_down_and_reset_rebase() {
+        let mut cfg = default_cfg();
+        cfg.framing = Framing::None;
+        cfg.bw_bps = Some(8_000_000_000); // 1 B/ns -> 100 B = 100 ns
+        cfg.buffer_bytes = 10_000;
+        let mut port = new_port("a->b", 0, 0, cfg);
+        let mut id = 0;
+
+        assert_eq!(port.busy_ns_at(MonoTime(0)), 0);
+        assert_eq!(port.backlog_bytes_at(MonoTime(0)), 0);
+
+        // Enqueue 2x 100B at t=100 -> busy [100, 300)
+        for _ in 0..2 {
+            let mut p = pkt(100, 0, true);
+            assert!(matches!(port.enqueue(&mut p, MonoTime(100), &bcast(), ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
+        }
+        assert_eq!(port.backlog_bytes_at(MonoTime(99)), 200);
+        assert_eq!(port.backlog_bytes_at(MonoTime(100)), 200);
+        assert_eq!(port.backlog_bytes_at(MonoTime(200)), 100);
+        assert_eq!(port.backlog_bytes_at(MonoTime(300)), 0);
+
+        assert_eq!(port.busy_ns_at(MonoTime(100)), 0);
+        assert_eq!(port.busy_ns_at(MonoTime(200)), 100);
+        assert_eq!(port.busy_ns_at(MonoTime(300)), 200);
+        assert_eq!(port.busy_ns_at(MonoTime(500)), 200); // idle after 300
+
+        // Mid-interval throttle at t=250 (0.5 B/ns = 4Gbps): queued 100B takes 200ns -> [300, 500)
+        port.set_bw(Some(4_000_000_000));
+        let mut p3 = pkt(100, 0, true);
+        assert!(matches!(port.enqueue(&mut p3, MonoTime(250), &bcast(), ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
+        assert_eq!(port.busy_ns_at(MonoTime(250)), 150);
+        assert_eq!(port.busy_ns_at(MonoTime(400)), 300);
+        assert_eq!(port.busy_ns_at(MonoTime(500)), 400);
+
+        // reset_stats_at(350) mid-burst: busy_ns_at(350) == 0, remaining tail [350, 500) = 150ns
+        port.reset_stats_at(MonoTime(350));
+        assert_eq!(port.busy_ns_at(MonoTime(350)), 0);
+        assert_eq!(port.busy_ns_at(MonoTime(400)), 50);
+        assert_eq!(port.busy_ns_at(MonoTime(500)), 150);
+
+        // set_down_at(true, 420) mid-burst clamps busy_ns_at at 70ns without jumping or regressing
+        port.set_down_at(true, MonoTime(420));
+        assert_eq!(port.busy_ns_at(MonoTime(420)), 70);
+        assert_eq!(port.busy_ns_at(MonoTime(600)), 70);
+        assert_eq!(port.backlog_bytes_at(MonoTime(420)), 0);
     }
 }

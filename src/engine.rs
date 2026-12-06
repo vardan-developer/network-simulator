@@ -6,6 +6,7 @@ use serde_json::json;
 
 use crate::Res;
 use crate::control::{CtrlMsg, CtrlReq, CtrlRsp};
+use crate::gui::{HistSummaryJson, PcapSummaryJson, RawPortSample, server::GuiSnapshot};
 use crate::io_err;
 use crate::ns::{
     Machine, cgroup_create_gen, cgroup_kill_and_wait, cgroup_move_pid, cgroup_read_frozen,
@@ -14,8 +15,7 @@ use crate::ns::{
 use crate::port::MonoTime;
 use crate::scenario::FaultSpec;
 use crate::sim::{
-    ActiveFaultKind, DeliverKind, LifecycleOps, MachineState, Sim, SimEvent, StepOutcome,
-    WriteOutcome,
+    DeliverKind, LifecycleOps, MachineState, Sim, SimEvent, StepOutcome, WriteOutcome,
 };
 use crate::topo::{MachineSpec, NodeKind, Topology, fmt_ip};
 
@@ -27,6 +27,7 @@ pub(crate) struct Args {
     pub topo: Topology,
     pub max_inflight_bytes: u64,
     pub run_id: String,
+    pub gui_port: Option<u16>,
     pub cgroup_dir: Option<PathBuf>,
     pub run_dir: PathBuf,
 }
@@ -36,6 +37,13 @@ fn clock_ns() -> u64 {
     // SAFETY: ts is a valid timespec for CLOCK_MONOTONIC.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+fn realtime_ns() -> i128 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: ts is a valid timespec for CLOCK_REALTIME.
+    unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) };
+    (ts.tv_sec as i128) * 1_000_000_000 + (ts.tv_nsec as i128)
 }
 
 fn mono_now() -> MonoTime {
@@ -117,6 +125,9 @@ struct Engine {
     sim: Sim<CtrlMsg>,
     machine_names: Vec<String>,
     late: LatenessHist,
+    tun_write: LatenessHist,
+    reset_gen: u64,
+    gui_snapshots: u64,
     start: u64,
     accepting_exec: bool,
     epfd: Option<OwnedFd>,
@@ -247,6 +258,9 @@ pub(crate) fn run(mut args: Args, req_rx: Receiver<CtrlMsg>) -> Res<()> {
         sim: Sim::new(topo, max_inflight),
         machine_names,
         late: LatenessHist::new(),
+        tun_write: LatenessHist::new(),
+        reset_gen: 0,
+        gui_snapshots: 0,
         start: clock_ns(),
         accepting_exec: true,
         epfd: None,
@@ -285,6 +299,10 @@ impl Engine {
         add(epfd.as_raw_fd(), timerfd.as_raw_fd(), TOKEN_TIMER)?;
         add(epfd.as_raw_fd(), self.args.ctrl_efd, TOKEN_CTRL)?;
         add(epfd.as_raw_fd(), self.args.sig_fd, TOKEN_SIG)?;
+        let m1 = clock_ns() as i128;
+        let r = realtime_ns();
+        let m2 = clock_ns() as i128;
+        self.sim.wall_offset_ns = r - (m1 + (m2 - m1) / 2);
         self.epfd = Some(epfd);
         self.timerfd = Some(timerfd);
         Ok(())
@@ -292,6 +310,7 @@ impl Engine {
 
     fn teardown(&mut self) {
         self.accepting_exec = false;
+        self.sim.clear_pcap_taps();
         self.sim.heap.clear();
         self.sim.inflight_bytes = 0;
         self.sim.inflight_pkts = 0;
@@ -339,24 +358,9 @@ impl Engine {
     }
 
     fn drain_ctrl(&mut self) -> bool {
-        let mut n = 0;
-        loop {
-            match self.req_rx.try_recv() {
-                Ok(req) => {
-                    self.sim.push(SimEvent::Control(req), mono_now());
-                    n += 1;
-                    if n == 64 {
-                        return true;
-                    }
-                }
-                Err(TryRecvError::Empty) => {
-                    let mut b = [0u8; 8];
-                    unsafe { libc::read(self.args.ctrl_efd, b.as_mut_ptr().cast(), 8) };
-                    return false;
-                }
-                Err(TryRecvError::Disconnected) => return false,
-            }
-        }
+        drain_ctrl_inner(&self.req_rx, self.args.ctrl_efd, |msg| {
+            self.sim.push(SimEvent::Control(msg), mono_now());
+        })
     }
 
     fn read_tun(&mut self, mid: usize) {
@@ -413,7 +417,8 @@ impl Engine {
         self.late.record(mono_now().0.saturating_sub(at.0));
         let outcome = if let Some(ref m) = self.args.machines[mid] {
             let fd = m.tun.as_raw_fd();
-            loop {
+            let t0 = clock_ns();
+            let res = loop {
                 let w = unsafe { libc::write(fd, pkt.as_ptr().cast::<std::ffi::c_void>(), pkt.len()) };
                 if w < 0 {
                     if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
@@ -425,7 +430,9 @@ impl Engine {
                     break WriteOutcome::Ok(w as usize);
                 }
                 break WriteOutcome::ShortWrite;
-            }
+            };
+            self.tun_write.record(clock_ns().saturating_sub(t0));
+            res
         } else {
             WriteOutcome::HostErr
         };
@@ -473,7 +480,22 @@ impl Engine {
     }
 
     fn control(&mut self, msg: CtrlMsg, at: MonoTime) {
-        let CtrlMsg { req, rsp_tx } = msg;
+        let (req, rsp_tx) = match msg {
+            CtrlMsg::Rpc { req, rsp_tx } => (req, rsp_tx),
+            CtrlMsg::GuiSnapshot { rsp_tx } => {
+                self.gui_snapshots += 1;
+                let _ = rsp_tx.send(self.gui_snapshot(at));
+                return;
+            }
+            CtrlMsg::PcapStart { a, b, index, snaplen, sink, rsp_tx } => {
+                let _ = rsp_tx.send(self.sim.pcap_start(&a, &b, index, snaplen, sink));
+                return;
+            }
+            CtrlMsg::PcapStop { tap_id } => {
+                self.sim.pcap_stop(tap_id);
+                return;
+            }
+        };
         let rsp = match req {
             CtrlReq::Info => CtrlRsp::json(&json!({
                 "ok": true,
@@ -482,6 +504,8 @@ impl Engine {
                 "machines": self.sim.topo.machines.len(),
                 "switches": self.sim.topo.switches.len(),
                 "links": self.sim.topo.link_count,
+                "gui_port": self.args.gui_port,
+                "gui_url": self.args.gui_port.map(|p| format!("http://127.0.0.1:{p}")),
             })),
             CtrlReq::Stats { reset } => {
                 let snap = self.stats(at);
@@ -566,74 +590,7 @@ impl Engine {
                 }
             }
             CtrlReq::FaultLs => {
-                let faults: Vec<serde_json::Value> = self
-                    .sim
-                    .active_faults
-                    .iter()
-                    .map(|f| {
-                        let mut obj = serde_json::Map::new();
-                        obj.insert("id".into(), json!(f.id));
-                        obj.insert("kind".into(), json!(f.kind.as_str()));
-                        obj.insert("age_ns".into(), json!(at.0.saturating_sub(f.created_at.0)));
-                        obj.insert(
-                            "remaining_ns".into(),
-                            json!(f.expires_at.map(|e| e.0.saturating_sub(at.0))),
-                        );
-                        match &f.kind {
-                            ActiveFaultKind::Down { link_id }
-                            | ActiveFaultKind::Flap { link_id, .. } => {
-                                let link = &self.sim.topo.links[*link_id];
-                                obj.insert("link_id".into(), json!(link_id));
-                                obj.insert("a".into(), json!(self.sim.topo.nodes[link.a_node].name));
-                                obj.insert("b".into(), json!(self.sim.topo.nodes[link.b_node].name));
-                                obj.insert("index".into(), json!(link.parallel_idx));
-                                obj.insert(
-                                    "ports".into(),
-                                    json!([
-                                        self.sim.ports[link.port_ab].name,
-                                        self.sim.ports[link.port_ba].name,
-                                    ]),
-                                );
-                            }
-                            ActiveFaultKind::Isolate { mid, link_id } => {
-                                let link = &self.sim.topo.links[*link_id];
-                                obj.insert("machine".into(), json!(self.sim.topo.machines[*mid].name));
-                                obj.insert("link_id".into(), json!(link_id));
-                                obj.insert(
-                                    "ports".into(),
-                                    json!([
-                                        self.sim.ports[link.port_ab].name,
-                                        self.sim.ports[link.port_ba].name,
-                                    ]),
-                                );
-                            }
-                            ActiveFaultKind::Delay { link_id, ports, .. }
-                            | ActiveFaultKind::Jitter { link_id, ports, .. }
-                            | ActiveFaultKind::Throttle { link_id, ports, .. }
-                            | ActiveFaultKind::Mtu { link_id, ports, .. }
-                            | ActiveFaultKind::Blackhole { link_id, ports }
-                            | ActiveFaultKind::Loss { link_id, ports, .. }
-                            | ActiveFaultKind::Corrupt { link_id, ports, .. }
-                            | ActiveFaultKind::Duplicate { link_id, ports, .. }
-                            | ActiveFaultKind::Reorder { link_id, ports, .. } => {
-                                let link = &self.sim.topo.links[*link_id];
-                                obj.insert("link_id".into(), json!(link_id));
-                                obj.insert("a".into(), json!(self.sim.topo.nodes[link.a_node].name));
-                                obj.insert("b".into(), json!(self.sim.topo.nodes[link.b_node].name));
-                                obj.insert("index".into(), json!(link.parallel_idx));
-                                let pnames: Vec<&str> = ports.iter().map(|&p| self.sim.ports[p].name.as_str()).collect();
-                                obj.insert("ports".into(), json!(pnames));
-                            }
-                            ActiveFaultKind::Partition { group_names, .. } => {
-                                obj.insert("groups".into(), json!(group_names));
-                            }
-                            ActiveFaultKind::Pause { mid } | ActiveFaultKind::Crash { mid } => {
-                                obj.insert("machine".into(), json!(self.sim.topo.machines[*mid].name));
-                            }
-                        }
-                        serde_json::Value::Object(obj)
-                    })
-                    .collect();
+                let faults = self.sim.active_faults_json(at);
                 CtrlRsp::json(&json!({ "ok": true, "faults": faults }))
             }
             CtrlReq::FaultClear { id } => {
@@ -767,9 +724,71 @@ impl Engine {
     }
 
     fn reset(&mut self, at: MonoTime) {
-        self.sim.reset_stats();
+        self.sim.reset_stats_at(at);
         self.late = LatenessHist::new();
+        self.tun_write = LatenessHist::new();
+        self.reset_gen += 1;
         self.start = at.0;
+    }
+
+    fn gui_snapshot(&self, at: MonoTime) -> GuiSnapshot {
+        let ports = self
+            .sim
+            .ports
+            .iter()
+            .map(|p| {
+                let cfg = p.cfg();
+                RawPortSample {
+                    bw_bps: cfg.bw_bps,
+                    buffer_bytes: cfg.buffer_bytes,
+                    backlog_bytes: p.backlog_bytes_at(at),
+                    serialized_wire_bytes: p.stats.serialized_wire_bytes,
+                    serialized_pkts: p.stats.serialized_pkts,
+                    busy_ns: p.busy_ns_at(at),
+                    down: p.is_down(),
+                    drop_queue: p.stats.drop_queue,
+                    drop_loss: p.stats.drop_loss,
+                    drop_mtu: p.stats.drop_mtu,
+                    drop_frag: p.stats.drop_frag,
+                    drop_down: p.stats.drop_down,
+                    ecn_marked: p.stats.ecn_marked,
+                    corrupted: p.stats.corrupted,
+                    duplicated: p.stats.duplicated,
+                    reordered: p.stats.reordered,
+                }
+            })
+            .collect();
+        GuiSnapshot {
+            run_id: self.args.run_id.clone(),
+            reset_gen: self.reset_gen,
+            elapsed_ns: at.0.saturating_sub(self.start),
+            ports,
+            machines: self
+                .sim
+                .machine_state
+                .iter()
+                .map(|s| s.as_str().to_string())
+                .collect(),
+            active_faults: self.sim.active_faults_json(at),
+            lateness: HistSummaryJson {
+                samples: self.late.samples,
+                p50_ns: self.late.pct(50),
+                p99_ns: self.late.pct(99),
+                max_ns: (self.late.samples > 0).then_some(self.late.max_ns),
+            },
+            tun_write: HistSummaryJson {
+                samples: self.tun_write.samples,
+                p50_ns: self.tun_write.pct(50),
+                p99_ns: self.tun_write.pct(99),
+                max_ns: (self.tun_write.samples > 0).then_some(self.tun_write.max_ns),
+            },
+            pcap: PcapSummaryJson {
+                active_taps: self.sim.active_pcap_taps(),
+                dropped: self.sim.pcap_dropped,
+            },
+            inflight_pkts: self.sim.inflight_pkts,
+            inflight_bytes: self.sim.inflight_bytes,
+        }
     }
 
     fn stats(&self, at: MonoTime) -> serde_json::Value {
@@ -817,6 +836,7 @@ impl Engine {
                     "buffer_bytes": cfg.buffer_bytes,
                     "ecn_k_bytes": cfg.ecn_k_bytes,
                     "backlog_bytes": p.backlog_bytes_at(at),
+                    "busy_ns": p.busy_ns_at(at),
                     "serialized_pkts": p.stats.serialized_pkts,
                     "serialized_wire_bytes": p.stats.serialized_wire_bytes,
                     "drop_queue": p.stats.drop_queue,
@@ -914,6 +934,10 @@ impl Engine {
             .collect();
 
         json!({
+            "run_id": self.args.run_id,
+            "reset_gen": self.reset_gen,
+            "gui_port": self.args.gui_port,
+            "gui_url": self.args.gui_port.map(|p| format!("http://127.0.0.1:{p}")),
             "elapsed_ns": at.0.saturating_sub(self.start),
             "ports": ports,
             "machines": machines,
@@ -938,6 +962,16 @@ impl Engine {
                 "reconverge_applied": self.sim.reconverge_applied,
                 "reconverge_superseded": self.sim.reconverge_superseded,
             },
+            "tun_write": {
+                "samples": self.tun_write.samples,
+                "p50_ns": self.tun_write.pct(50),
+                "p99_ns": self.tun_write.pct(99),
+                "max_ns": if self.tun_write.samples == 0 { None } else { Some(self.tun_write.max_ns) },
+            },
+            "floor": {
+                "calibrated_p50_ns": serde_json::Value::Null,
+                "note": "uncalibrated (measure with zero-delay ping)",
+            },
             "lateness": {
                 "samples": self.late.samples,
                 "p50_ns": self.late.pct(50),
@@ -945,6 +979,11 @@ impl Engine {
                 "max_ns": if self.late.samples == 0 { None } else { Some(self.late.max_ns) },
                 "resolution": "log-linear 1us/10us/100us/1ms",
             },
+            "pcap": {
+                "active_taps": self.sim.active_pcap_taps(),
+                "dropped": self.sim.pcap_dropped,
+            },
+            "gui_snapshots": self.gui_snapshots,
         })
     }
 
@@ -1002,6 +1041,28 @@ impl Engine {
             it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
         };
         unsafe { libc::timerfd_settime(tfd.as_raw_fd(), 0, &z, std::ptr::null_mut()) };
+    }
+}
+
+fn drain_ctrl_inner<T>(req_rx: &Receiver<T>, ctrl_efd: i32, mut push: impl FnMut(T)) -> bool {
+    // 1. Consume eventfd readiness FIRST before checking req_rx!
+    //    Any producer that sends after try_recv sees Empty will write ctrl_efd AFTER this read.
+    let mut b = [0u8; 8];
+    let _ = unsafe { libc::read(ctrl_efd, b.as_mut_ptr().cast(), 8) };
+    let mut n = 0;
+    loop {
+        match req_rx.try_recv() {
+            Ok(req) => {
+                push(req);
+                n += 1;
+                if n == 64 {
+                    // Re-arm ctrl_efd so TOKEN_CTRL fires again immediately after yielding.
+                    let _ = crate::write_all(ctrl_efd, &1u64.to_ne_bytes());
+                    return true;
+                }
+            }
+            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => return false,
+        }
     }
 }
 
@@ -1088,5 +1149,131 @@ mod tests {
         }
         assert_eq!(h.pct(50), Some(3_000));
         assert_eq!(h.pct(99), Some(3_000));
+    }
+
+    #[test]
+    fn drain_ctrl_never_loses_eventfd_wakeup() {
+        let _fd_guard = crate::test_fd_lock();
+        let efd_raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        assert!(efd_raw >= 0);
+        let efd = unsafe { OwnedFd::from_raw_fd(efd_raw) };
+        let epfd = epoll_create().unwrap();
+        add(epfd.as_raw_fd(), efd.as_raw_fd(), 1).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel::<usize>();
+
+        // 1. >64 queued requests re-arms ctrl_efd cleanly across yields
+        for i in 0..150 {
+            tx.send(i).unwrap();
+        }
+        crate::write_all(efd.as_raw_fd(), &1u64.to_ne_bytes()).unwrap();
+        let mut got = Vec::new();
+        let mut ev = [libc::epoll_event { events: 0, u64: 0 }; 4];
+        while got.len() < 150 {
+            let n = unsafe { libc::epoll_wait(epfd.as_raw_fd(), ev.as_mut_ptr(), 4, 200) };
+            assert_eq!(n, 1, "epoll_wait stalled with {} items drained", got.len());
+            let _more = drain_ctrl_inner(&rx, efd.as_raw_fd(), |v| got.push(v));
+        }
+        assert_eq!(got, (0..150).collect::<Vec<_>>());
+
+        // 2. Concurrent producer/consumer boundary test: every send followed by write(efd)
+        //    always wakes epoll_wait even if interleaved between read(efd) and try_recv().
+        let count = 500usize;
+        let efd_fd = efd.as_raw_fd();
+        let prod = std::thread::spawn(move || {
+            for i in 0..count {
+                tx.send(i).unwrap();
+                crate::write_all(efd_fd, &1u64.to_ne_bytes()).unwrap();
+                if i % 7 == 0 {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        let mut seen = Vec::with_capacity(count);
+        while seen.len() < count {
+            let n = unsafe { libc::epoll_wait(epfd.as_raw_fd(), ev.as_mut_ptr(), 4, 1_000) };
+            assert!(n > 0, "lost eventfd wakeup after {}/{} items", seen.len(), count);
+            let _ = drain_ctrl_inner(&rx, efd.as_raw_fd(), |v| seen.push(v));
+        }
+        prod.join().unwrap();
+        assert_eq!(seen, (0..count).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn exec_begin_then_pause_or_crash_blocks_exec_attach() {
+        use crate::port::{Framing, JitterDist, LossModel, PortConfig};
+        let _fd_guard = crate::test_fd_lock();
+        let cfg = PortConfig {
+            mtu: 1500,
+            blackhole: false,
+            bw_bps: Some(1_000_000_000),
+            delay_ns: 0,
+            fwd_delay_ns: 0,
+            jitter_mean_ns: 0,
+            jitter_dist: JitterDist::Exp,
+            jitter_corr: 0.0,
+            buffer_bytes: 512_000,
+            ecn_k_bytes: None,
+            framing: Framing::None,
+            loss: LossModel::None,
+            corrupt_p: 0.0,
+            duplicate_p: 0.0,
+            reorder_p: 0.0,
+            reorder_delay_ns: 0,
+        };
+        let topo = Topology::two_machine("t".into(), 0, None, 0, 1500, [cfg.clone(), cfg]);
+        let devnull = || std::fs::File::open("/dev/null").unwrap();
+        let m0 = Machine { tun: devnull(), net: devnull(), uts: devnull() };
+        let m1 = Machine { tun: devnull(), net: devnull(), uts: devnull() };
+        let user_file = devnull();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut eng = Engine {
+            args: Args {
+                machines: vec![Some(m0), Some(m1)],
+                user: user_file.as_raw_fd(),
+                sig_fd: -1,
+                ctrl_efd: -1,
+                topo: topo.clone(),
+                max_inflight_bytes: 64 * 1024 * 1024,
+                run_id: "rid-1".into(),
+                gui_port: None,
+                cgroup_dir: None,
+                run_dir: PathBuf::from("/tmp/none"),
+            },
+            sim: Sim::new(topo, 64 * 1024 * 1024),
+            machine_names: vec!["a".into(), "b".into()],
+            late: LatenessHist::new(),
+            tun_write: LatenessHist::new(),
+            reset_gen: 0,
+            gui_snapshots: 0,
+            start: 0,
+            accepting_exec: true,
+            epfd: None,
+            timerfd: None,
+            buf: [0; MAX_PACKET],
+            req_rx: rx,
+        };
+
+        // 1. Paused between exec_begin and exec_attach is rejected
+        eng.sim.machine_state[0] = MachineState::Paused;
+        let rsp_paused = eng.attach("a", "rid-1", 0, 1234);
+        assert!(rsp_paused.line.contains("\"ok\":false"));
+        assert!(rsp_paused.line.contains("paused"));
+
+        // 2. Crashed / restarted (epoch bumped) rejects stale epoch
+        eng.sim.machine_state[0] = MachineState::Crashed;
+        eng.sim.machine_epoch[0] += 1;
+        let rsp_crashed = eng.attach("a", "rid-1", 0, 1234);
+        assert!(rsp_crashed.line.contains("\"ok\":false"));
+        assert!(rsp_crashed.line.contains("crashed"));
+
+        eng.sim.machine_state[0] = MachineState::Running;
+        let rsp_stale = eng.attach("a", "rid-1", 0, 1234);
+        assert!(rsp_stale.line.contains("\"ok\":false"));
+        assert!(rsp_stale.line.contains("stale machine_epoch"));
+
+        // 3. Wrong run_id rejected
+        let rsp_run = eng.attach("a", "wrong-rid", 1, 1234);
+        assert!(rsp_run.line.contains("\"ok\":false"));
     }
 }

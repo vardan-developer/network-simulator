@@ -916,7 +916,17 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         Some(sp) => parse_duration(&sp.get_ref().as_str()).map_err(|e| at_err(file, src, sp.span().start, &e))?,
         None => 50_000_000,
     };
-    let gui_port = raw.gui_port.map(|s| s.into_inner());
+    let gui_port = match raw.gui_port {
+        Some(sp) => {
+            let start = sp.span().start;
+            let p = sp.into_inner();
+            if p == 0 {
+                return Err(at_err(file, src, start, "gui_port must be 1..=65535, got 0"));
+            }
+            Some(p)
+        }
+        None => None,
+    };
     let ip_mode = match raw.ips {
         Some(sp) => parse_ip_mode(file, src, sp)?,
         None => IpMode::Sequential,
@@ -2560,5 +2570,10 @@ between = ["dc.spine-1", "dc.leaf-1"]
         assert!(par.resolve_link("dc.leaf-1", "dc.spine-1", Some(2)).is_err());
         assert!(par.resolve_link("dc.leaf-1.host-1", "dc.spine-1", None).is_err());
         assert!(par.resolve_link("nope", "dc.spine-1", None).is_err());
+
+        // 8. gui_port = 0 rejected with line-numbered error
+        let bad_gui = parse_err("name = \"g\"\ngui_port = 0\n[[node]]\nname = \"a\"\nkind = \"machine\"\nip = \"10.0.0.1/24\"\n");
+        assert!(bad_gui.starts_with("test.toml:2:"), "{bad_gui}");
+        assert!(bad_gui.contains("gui_port"), "{bad_gui}");
     }
 }

@@ -1,17 +1,29 @@
 use std::ffi::{CString, OsStr};
-use std::io::{Error, ErrorKind, Write};
+use std::io::{Error, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
+use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
+use tokio::net::UnixStream;
+use tokio::sync::{Notify, Semaphore, oneshot, watch};
 
-use crate::ns::reexec;
+use crate::gui::server::{
+    GuiAppState, GuiFrame, GuiSnapshot, MAX_SSE_CLIENTS, run_http_server, run_sampler,
+};
+use crate::gui::{RawStatsSample, StatsSamplerState, TopologyJson, format_watch_frame};
+use crate::ns::{reexec, signal_pending};
+use crate::pcap::{
+    BufferedReader, ExactRead, PCAP_CHAN_CAP, PCAP_DEFAULT_SNAPLEN, PCAP_GLOBAL_HDR_LEN,
+    PCAP_MAX_TAP_BYTES, PCAP_REC_HDR_LEN, PcapSink, TokioPcapSink, decode_global_header,
+    decode_record_header, encode_global_header, encode_record_into, validate_snaplen,
+};
 use crate::scenario::{FaultSpec, ScenarioEvent, parse_scenario_file};
 use crate::topo::valid_sim;
 use crate::{Res, base_dir, io_err, run_dir_of, write_all};
@@ -31,6 +43,31 @@ pub(crate) enum CtrlReq {
     ScenarioClear,
 }
 
+pub(crate) enum CtrlMsg {
+    Rpc {
+        req: CtrlReq,
+        rsp_tx: oneshot::Sender<CtrlRsp>,
+    },
+    GuiSnapshot {
+        rsp_tx: oneshot::Sender<GuiSnapshot>,
+    },
+    PcapStart {
+        a: String,
+        b: String,
+        index: Option<usize>,
+        snaplen: u32,
+        sink: Box<dyn PcapSink>,
+        rsp_tx: oneshot::Sender<Result<(u64, String, u32), String>>,
+    },
+    PcapStop {
+        tap_id: u64,
+    },
+}
+
+fn default_snaplen() -> u32 {
+    PCAP_DEFAULT_SNAPLEN
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case", deny_unknown_fields)]
 enum RawCtrlReq {
@@ -46,6 +83,14 @@ enum RawCtrlReq {
         machine: String,
         run_id: String,
         machine_epoch: u64,
+    },
+    PcapStart {
+        a: String,
+        b: String,
+        #[serde(default)]
+        index: Option<usize>,
+        #[serde(default = "default_snaplen")]
+        snaplen: u32,
     },
     FaultDown {
         a: String,
@@ -77,11 +122,6 @@ enum RawCtrlReq {
     ScenarioClear {},
 }
 
-pub(crate) struct CtrlMsg {
-    pub req: CtrlReq,
-    pub rsp_tx: SyncSender<CtrlRsp>,
-}
-
 pub(crate) struct CtrlRsp {
     pub line: String,
     pub fds: Vec<OwnedFd>,
@@ -89,7 +129,10 @@ pub(crate) struct CtrlRsp {
 
 impl CtrlRsp {
     pub(crate) fn json(v: &Value) -> Self {
-        CtrlRsp { line: format!("{}\n", serde_json::to_string(v).unwrap()), fds: Vec::new() }
+        CtrlRsp {
+            line: format!("{}\n", serde_json::to_string(v).unwrap()),
+            fds: Vec::new(),
+        }
     }
 
     pub(crate) fn err(msg: impl Into<String>) -> Self {
@@ -97,129 +140,244 @@ impl CtrlRsp {
     }
 
     pub(crate) fn fds(v: Value, fds: Vec<OwnedFd>) -> Self {
-        CtrlRsp { line: format!("{}\n", serde_json::to_string(&v).unwrap()), fds }
+        CtrlRsp {
+            line: format!("{}\n", serde_json::to_string(&v).unwrap()),
+            fds,
+        }
     }
 }
 
 const REQ_DEADLINE: Duration = Duration::from_secs(2);
 const RSP_DEADLINE: Duration = Duration::from_secs(2);
+const PCAP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 const PROBE_MAX_LINE: usize = 4096;
 const MAX_REQ_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CONCURRENT_CLIENTS: usize = 64;
 
 #[repr(C, align(8))]
 struct CmsgBuf([u8; 64]);
 
-// ---------------------------------------------------------------- control thread
-
-const MAX_CONCURRENT_CLIENTS: usize = 64;
-
-struct ClientGuard(Arc<AtomicUsize>);
-impl Drop for ClientGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
-    }
-}
+// ---------------------------------------------------------------- control thread (tokio)
 
 pub(crate) fn serve(
     listen_fd: i32,
-    shutdown_efd: i32,
+    gui_listener: Option<(std::net::TcpListener, u16)>,
+    mut shutdown_rx: watch::Receiver<bool>,
     ctrl_efd: i32,
     req_tx: Sender<CtrlMsg>,
+    topo_json: Arc<TopologyJson>,
+    ready_tx: std::sync::mpsc::SyncSender<Res<()>>,
 ) {
-    let active = Arc::new(AtomicUsize::new(0));
-    let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
-    loop {
-        workers.retain(|h| !h.is_finished());
-        let mut pfds = [
-            libc::pollfd { fd: listen_fd, events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: shutdown_efd, events: libc::POLLIN, revents: 0 },
-        ];
-        let n = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
-        if n < 0 {
-            if Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            break;
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            unsafe { libc::close(listen_fd) };
+            drop(gui_listener);
+            let _ = ready_tx.send(Err(format!("tokio runtime: {e}")));
+            return;
         }
-        if pfds[1].revents & libc::POLLIN != 0 {
-            break;
-        }
-        if pfds[0].revents & libc::POLLIN == 0 {
-            continue;
-        }
-        let fd = unsafe {
-            libc::accept4(
-                listen_fd,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-            )
-        };
-        if fd < 0 {
-            continue;
-        }
-        let client = unsafe { OwnedFd::from_raw_fd(fd) };
-        if active.load(Ordering::Relaxed) >= MAX_CONCURRENT_CLIENTS {
-            bad(client.as_raw_fd(), shutdown_efd, Instant::now() + RSP_DEADLINE, "too many concurrent control clients");
-            continue;
-        }
-        active.fetch_add(1, Ordering::Relaxed);
-        let guard = ClientGuard(Arc::clone(&active));
-        let tx = req_tx.clone();
-        if let Ok(h) = std::thread::Builder::new().name("ctrl-client".into()).spawn(move || {
-            let _g = guard;
-            handle_client(client.as_raw_fd(), shutdown_efd, ctrl_efd, &tx);
-        }) {
-            workers.push(h);
-        }
-    }
-    unsafe { libc::close(listen_fd) };
-    for h in workers {
-        let _ = h.join();
-    }
-}
+    };
 
-fn handle_client(
-    fd: i32,
-    shutdown_efd: i32,
-    ctrl_efd: i32,
-    req_tx: &Sender<CtrlMsg>,
-) {
-    let mut pending_machine: Option<String> = None;
-    loop {
-        let req_deadline = Instant::now() + REQ_DEADLINE;
-        let Some(line) = read_line(fd, shutdown_efd, req_deadline) else { return };
-        let raw: RawCtrlReq = match serde_json::from_slice(&line) {
-            Ok(v) => v,
+    rt.block_on(async move {
+        let std_unix = unsafe { std::os::unix::net::UnixListener::from_raw_fd(listen_fd) };
+        if let Err(e) = std_unix.set_nonblocking(true) {
+            let _ = ready_tx.send(Err(format!("unix listener nonblocking: {e}")));
+            return;
+        }
+        let unix_listener = match tokio::net::UnixListener::from_std(std_unix) {
+            Ok(l) => l,
             Err(e) => {
-                bad(fd, shutdown_efd, Instant::now() + RSP_DEADLINE, &format!("bad request: {e}"));
+                let _ = ready_tx.send(Err(format!("tokio unix listener: {e}")));
                 return;
             }
         };
+
+        let tokio_gui = match gui_listener {
+            Some((std_tcp, _port)) => match tokio::net::TcpListener::from_std(std_tcp) {
+                Ok(tl) => Some(tl),
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("tokio tcp listener: {e}")));
+                    return;
+                }
+            },
+            None => None,
+        };
+
+        let (frame_tx, frame_rx) = watch::channel::<Option<Arc<GuiFrame>>>(None);
+        let active_sse = Arc::new(AtomicUsize::new(0));
+        let wake_sampler = Arc::new(Notify::new());
+
+        let mut sampler_handle = None;
+        let mut http_handle = None;
+        if let Some(tcp_listener) = tokio_gui {
+            let s_req_tx = req_tx.clone();
+            let s_active = Arc::clone(&active_sse);
+            let s_wake = Arc::clone(&wake_sampler);
+            let s_shutdown = shutdown_rx.clone();
+            sampler_handle = Some(tokio::spawn(async move {
+                run_sampler(s_req_tx, ctrl_efd, s_active, s_wake, frame_tx, s_shutdown).await;
+            }));
+
+            let topo_str = Arc::new(
+                serde_json::to_string(&*topo_json).unwrap_or_else(|_| "{}".to_string()),
+            );
+            let app_state = GuiAppState {
+                topo_json: topo_str,
+                sse_sem: Arc::new(Semaphore::new(MAX_SSE_CLIENTS)),
+                active_sse,
+                wake_sampler,
+                frame_rx,
+                shutdown_rx: shutdown_rx.clone(),
+            };
+            let h_shutdown = shutdown_rx.clone();
+            http_handle = Some(tokio::spawn(async move {
+                run_http_server(tcp_listener, app_state, h_shutdown).await;
+            }));
+        }
+
+        // Listeners are registered on tokio's reactor; ready banner may now be printed.
+        let _ = ready_tx.send(Ok(()));
+
+        let ctrl_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CLIENTS));
+        let mut tasks = tokio::task::JoinSet::new();
+
+        loop {
+            while tasks.try_join_next().is_some() {}
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => break,
+                res = unix_listener.accept() => {
+                    match res {
+                        Ok((stream, _)) => match ctrl_sem.clone().try_acquire_owned() {
+                            Ok(permit) => {
+                                let s_rx = shutdown_rx.clone();
+                                let r_tx = req_tx.clone();
+                                tasks.spawn(async move {
+                                    let _permit = permit;
+                                    handle_unix_client(stream, s_rx, ctrl_efd, r_tx).await;
+                                });
+                            }
+                            Err(_) => {
+                                let _ = stream.try_write(
+                                    br#"{"ok":false,"error":"too many concurrent control connections"}\n"#,
+                                );
+                                drop(stream);
+                            }
+                        },
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stop accepting new connections immediately.
+        drop(unix_listener);
+
+        let drain_all = async {
+            while tasks.join_next().await.is_some() {}
+            if let Some(ref mut h) = http_handle {
+                let _ = h.await;
+            }
+            if let Some(ref mut h) = sampler_handle {
+                let _ = h.await;
+            }
+        };
+        if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, drain_all)
+            .await
+            .is_err()
+        {
+            tasks.abort_all();
+            if let Some(h) = http_handle {
+                h.abort();
+            }
+            if let Some(h) = sampler_handle {
+                h.abort();
+            }
+        }
+    });
+}
+
+async fn handle_unix_client(
+    mut stream: UnixStream,
+    mut shutdown_rx: watch::Receiver<bool>,
+    ctrl_efd: i32,
+    req_tx: Sender<CtrlMsg>,
+) {
+    let mut pending_machine: Option<String> = None;
+    loop {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        let req_deadline = tokio::time::Instant::now() + REQ_DEADLINE;
+        let Some(line) = read_line_async(&mut stream, &mut shutdown_rx, req_deadline).await else {
+            return;
+        };
+        let raw: RawCtrlReq = match serde_json::from_slice(&line) {
+            Ok(v) => v,
+            Err(e) => {
+                bad_async(&stream, &mut shutdown_rx, &format!("bad request: {e}")).await;
+                return;
+            }
+        };
+        if let RawCtrlReq::PcapStart { a, b, index, snaplen } = raw {
+            if pending_machine.is_some() {
+                bad_async(&stream, &mut shutdown_rx, "unexpected pcap_start during exec").await;
+                return;
+            }
+            handle_pcap_start(stream, shutdown_rx, ctrl_efd, req_tx, a, b, index, snaplen).await;
+            return;
+        }
+
         let req = match raw {
             RawCtrlReq::Info {} => CtrlReq::Info,
             RawCtrlReq::Stats { reset } => CtrlReq::Stats { reset },
             RawCtrlReq::ExecBegin { machine } => CtrlReq::ExecBegin { machine },
             RawCtrlReq::ExecAttach { machine, run_id, machine_epoch } => {
                 let Some(expected) = pending_machine.take() else {
-                    bad(fd, shutdown_efd, Instant::now() + RSP_DEADLINE, "exec_attach requires prior exec_begin");
+                    bad_async(
+                        &stream,
+                        &mut shutdown_rx,
+                        "exec_attach requires prior exec_begin",
+                    )
+                    .await;
                     return;
                 };
                 if machine != expected {
-                    bad(fd, shutdown_efd, Instant::now() + RSP_DEADLINE, "exec_attach machine does not match exec_begin");
+                    bad_async(
+                        &stream,
+                        &mut shutdown_rx,
+                        "exec_attach machine does not match exec_begin",
+                    )
+                    .await;
                     return;
                 }
-                match peer_pid(fd) {
+                let pid = stream
+                    .peer_cred()
+                    .ok()
+                    .and_then(|c| c.pid())
+                    .filter(|&p| p > 0);
+                match pid {
                     Some(pid) => CtrlReq::ExecAttach { machine, run_id, machine_epoch, pid },
                     None => {
-                        bad(fd, shutdown_efd, Instant::now() + RSP_DEADLINE, "SO_PEERCRED failed");
+                        bad_async(&stream, &mut shutdown_rx, "SO_PEERCRED failed").await;
                         return;
                     }
                 }
             }
+            RawCtrlReq::PcapStart { .. } => unreachable!(),
             RawCtrlReq::FaultDown { a, b, index, duration_ns } => {
                 CtrlReq::FaultDown { a, b, index, duration_ns }
             }
@@ -233,25 +391,33 @@ fn handle_client(
             RawCtrlReq::ScenarioRun { events } => CtrlReq::ScenarioRun { events },
             RawCtrlReq::ScenarioClear {} => CtrlReq::ScenarioClear,
         };
+
         let begin_machine = match &req {
             CtrlReq::ExecBegin { machine } => Some(machine.clone()),
             _ => None,
         };
         let last = !matches!(req, CtrlReq::ExecBegin { .. });
-        let (rsp_tx, rsp_rx): (SyncSender<CtrlRsp>, Receiver<CtrlRsp>) = sync_channel(1);
-        if req_tx.send(CtrlMsg { req, rsp_tx }).is_err() {
-            bad(fd, shutdown_efd, Instant::now() + RSP_DEADLINE, "sim is shutting down");
+        let (rsp_tx, rsp_rx) = oneshot::channel();
+        if req_tx.send(CtrlMsg::Rpc { req, rsp_tx }).is_err() {
+            bad_async(&stream, &mut shutdown_rx, "sim is shutting down").await;
             return;
         }
         if write_all(ctrl_efd, &1u64.to_ne_bytes()).is_err() {
-            bad(fd, shutdown_efd, Instant::now() + RSP_DEADLINE, "cannot wake the engine");
+            bad_async(&stream, &mut shutdown_rx, "cannot wake the engine").await;
             return;
         }
-        let rsp = match rsp_rx.recv() {
-            Ok(r) => r,
-            Err(_) => {
-                bad(fd, shutdown_efd, Instant::now() + RSP_DEADLINE, "sim is shutting down");
+        let rsp = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {
+                bad_async(&stream, &mut shutdown_rx, "sim is shutting down").await;
                 return;
+            }
+            r = rsp_rx => match r {
+                Ok(rsp) => rsp,
+                Err(_) => {
+                    bad_async(&stream, &mut shutdown_rx, "sim is shutting down").await;
+                    return;
+                }
             }
         };
         if let Some(m) = begin_machine {
@@ -259,168 +425,280 @@ fn handle_client(
                 pending_machine = Some(m);
             }
         }
-        let rsp_deadline = Instant::now() + RSP_DEADLINE;
-        let ok = write_frame(fd, shutdown_efd, rsp_deadline, &rsp.line, &rsp.fds).is_ok();
+        let rsp_deadline = tokio::time::Instant::now() + RSP_DEADLINE;
+        let ok = send_frame_async(&stream, &mut shutdown_rx, rsp_deadline, &rsp.line, &rsp.fds)
+            .await
+            .is_ok();
+        drop(rsp);
         if last || !ok {
             return;
         }
     }
 }
 
-fn bad(fd: i32, shutdown_efd: i32, deadline: Instant, msg: &str) {
-    let _ = write_frame(fd, shutdown_efd, deadline, &err_line(msg), &[]);
+struct PcapTapGuard {
+    tap_id: u64,
+    req_tx: Sender<CtrlMsg>,
+    ctrl_efd: i32,
+}
+
+impl Drop for PcapTapGuard {
+    fn drop(&mut self) {
+        let _ = self.req_tx.send(CtrlMsg::PcapStop { tap_id: self.tap_id });
+        let _ = write_all(self.ctrl_efd, &1u64.to_ne_bytes());
+    }
+}
+
+async fn peer_closed(stream: &UnixStream) {
+    let mut tmp = [0u8; 1];
+    loop {
+        if stream.readable().await.is_err() {
+            return;
+        }
+        match stream.try_read(&mut tmp) {
+            Ok(0) => return,
+            Ok(_) => return,
+            Err(ref e) if e.kind() == ErrorKind::WouldBlock => continue,
+            Err(_) => return,
+        }
+    }
+}
+
+async fn handle_pcap_start(
+    mut stream: UnixStream,
+    mut shutdown_rx: watch::Receiver<bool>,
+    ctrl_efd: i32,
+    req_tx: Sender<CtrlMsg>,
+    a: String,
+    b: String,
+    index: Option<usize>,
+    snaplen: u32,
+) {
+    if let Err(e) = validate_snaplen(snaplen) {
+        bad_async(&stream, &mut shutdown_rx, &e).await;
+        return;
+    }
+    let (sink, mut rx, _budget) = TokioPcapSink::channel(PCAP_CHAN_CAP, PCAP_MAX_TAP_BYTES);
+    let (rsp_tx, rsp_rx) = oneshot::channel();
+    if req_tx
+        .send(CtrlMsg::PcapStart {
+            a,
+            b,
+            index,
+            snaplen,
+            sink: Box::new(sink),
+            rsp_tx,
+        })
+        .is_err()
+    {
+        bad_async(&stream, &mut shutdown_rx, "sim is shutting down").await;
+        return;
+    }
+    if write_all(ctrl_efd, &1u64.to_ne_bytes()).is_err() {
+        bad_async(&stream, &mut shutdown_rx, "cannot wake the engine").await;
+        return;
+    }
+
+    let start_res = tokio::select! {
+        biased;
+        _ = shutdown_rx.changed() => return,
+        r = rsp_rx => match r {
+            Ok(res) => res,
+            Err(_) => {
+                bad_async(&stream, &mut shutdown_rx, "sim is shutting down").await;
+                return;
+            }
+        }
+    };
+    let (tap_id, port_name, neg_snaplen) = match start_res {
+        Ok(v) => v,
+        Err(e) => {
+            bad_async(&stream, &mut shutdown_rx, &e).await;
+            return;
+        }
+    };
+
+    // Install RAII guard BEFORE writing the JSON ack so any write error or cancel removes the tap!
+    let _guard = PcapTapGuard {
+        tap_id,
+        req_tx: req_tx.clone(),
+        ctrl_efd,
+    };
+
+    let ack = format!(
+        "{}\n",
+        serde_json::to_string(&json!({
+            "ok": true,
+            "tap_id": tap_id,
+            "port": port_name,
+            "snaplen": neg_snaplen,
+        }))
+        .unwrap()
+    );
+    let mut init_buf = Vec::with_capacity(ack.len() + PCAP_GLOBAL_HDR_LEN);
+    init_buf.extend_from_slice(ack.as_bytes());
+    init_buf.extend_from_slice(&encode_global_header(neg_snaplen));
+
+    let init_res = tokio::select! {
+        biased;
+        _ = shutdown_rx.changed() => return,
+        r = tokio::time::timeout(PCAP_WRITE_TIMEOUT, stream.write_all(&init_buf)) => r,
+    };
+    if !matches!(init_res, Ok(Ok(()))) {
+        return;
+    }
+
+    let mut out_buf = Vec::with_capacity(PCAP_REC_HDR_LEN + neg_snaplen as usize);
+    loop {
+        let tracked = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => break,
+            _ = peer_closed(&stream) => break,
+            item = rx.recv() => match item {
+                Some(f) => f,
+                None => break,
+            },
+        };
+        encode_record_into(&mut out_buf, &tracked.frame);
+        drop(tracked);
+        let write_res = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => break,
+            r = tokio::time::timeout(PCAP_WRITE_TIMEOUT, stream.write_all(&out_buf)) => r,
+        };
+        match write_res {
+            Ok(Ok(())) => {}
+            _ => break,
+        }
+    }
+}
+
+async fn bad_async(stream: &UnixStream, shutdown_rx: &mut watch::Receiver<bool>, msg: &str) {
+    let deadline = tokio::time::Instant::now() + RSP_DEADLINE;
+    let _ = send_frame_async(stream, shutdown_rx, deadline, &err_line(msg), &[]).await;
 }
 
 fn err_line(msg: &str) -> String {
-    format!("{}\n", serde_json::to_string(&json!({ "ok": false, "error": msg })).unwrap())
+    format!(
+        "{}\n",
+        serde_json::to_string(&json!({ "ok": false, "error": msg })).unwrap()
+    )
 }
 
-fn poll_until(fd: i32, events: i16, shutdown_efd: i32, deadline: Instant) -> bool {
-    loop {
-        let Some(rem) = deadline.checked_duration_since(Instant::now()) else { return false };
-        let ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
-        let mut pfds = [
-            libc::pollfd { fd, events, revents: 0 },
-            libc::pollfd { fd: shutdown_efd, events: libc::POLLIN, revents: 0 },
-        ];
-        let n = unsafe { libc::poll(pfds.as_mut_ptr(), 2, ms) };
-        if n < 0 {
-            if Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return false;
-        }
-        if n == 0 || pfds[1].revents & libc::POLLIN != 0 {
-            return false;
-        }
-        return pfds[0].revents != 0;
-    }
-}
-
-fn write_frame(
-    fd: i32,
-    shutdown_efd: i32,
-    deadline: Instant,
-    line: &str,
-    fds: &[OwnedFd],
-) -> std::io::Result<()> {
-    let b = line.as_bytes();
-    let mut off = 0usize;
-    if !fds.is_empty() {
-        let raw_fds: Vec<i32> = fds.iter().map(|f| f.as_raw_fd()).collect();
-        let data_len = (raw_fds.len() * std::mem::size_of::<i32>()) as u32;
-        let mut cbuf = CmsgBuf([0u8; 64]);
-        let space = unsafe { libc::CMSG_SPACE(data_len) as usize };
-        assert!(space <= cbuf.0.len());
-        loop {
-            if !poll_until(fd, libc::POLLOUT, shutdown_efd, deadline) {
-                return Err(Error::new(ErrorKind::TimedOut, "write deadline/shutdown"));
-            }
-            let w = unsafe {
-                let mut iov = libc::iovec {
-                    iov_base: b.as_ptr().cast::<std::ffi::c_void>() as *mut std::ffi::c_void,
-                    iov_len: b.len(),
-                };
-                let mut msg: libc::msghdr = std::mem::zeroed();
-                msg.msg_iov = &mut iov;
-                msg.msg_iovlen = 1;
-                msg.msg_control = cbuf.0.as_mut_ptr().cast::<std::ffi::c_void>();
-                msg.msg_controllen = space;
-                let hc = libc::CMSG_FIRSTHDR(&msg);
-                (*hc).cmsg_level = libc::SOL_SOCKET;
-                (*hc).cmsg_type = libc::SCM_RIGHTS;
-                (*hc).cmsg_len = libc::CMSG_LEN(data_len) as _;
-                std::ptr::copy_nonoverlapping(
-                    raw_fds.as_ptr().cast::<u8>(),
-                    libc::CMSG_DATA(hc),
-                    data_len as usize,
-                );
-                libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL)
-            };
-            if w < 0 {
-                let e = Error::last_os_error();
-                if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) {
-                    continue;
-                }
-                return Err(e);
-            }
-            if w == 0 {
-                return Err(Error::from(ErrorKind::WriteZero));
-            }
-            off = w as usize;
-            break;
-        }
-    }
-    while off < b.len() {
-        if !poll_until(fd, libc::POLLOUT, shutdown_efd, deadline) {
-            return Err(Error::new(ErrorKind::TimedOut, "write deadline/shutdown"));
-        }
-        let n = unsafe {
-            libc::send(
-                fd,
-                b[off..].as_ptr().cast::<std::ffi::c_void>(),
-                b.len() - off,
-                libc::MSG_NOSIGNAL,
-            )
-        };
-        if n < 0 {
-            let e = Error::last_os_error();
-            if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) {
-                continue;
-            }
-            return Err(e);
-        }
-        if n == 0 {
-            return Err(Error::from(ErrorKind::WriteZero));
-        }
-        off += n as usize;
-    }
-    Ok(())
-}
-
-fn read_line(fd: i32, shutdown_efd: i32, deadline: Instant) -> Option<Vec<u8>> {
+async fn read_line_async(
+    stream: &mut UnixStream,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    deadline: tokio::time::Instant,
+) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 16_384];
     loop {
-        if buf.len() > MAX_REQ_BYTES {
-            return None;
-        }
-        if !poll_until(fd, libc::POLLIN, shutdown_efd, deadline) {
+        if *shutdown_rx.borrow() || buf.len() > MAX_REQ_BYTES {
             return None;
         }
         let cap = (MAX_REQ_BYTES + 1 - buf.len()).min(tmp.len());
-        let r = unsafe { libc::read(fd, tmp.as_mut_ptr().cast::<std::ffi::c_void>(), cap) };
-        if r < 0 {
-            let e = Error::last_os_error();
-            if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) {
-                continue;
-            }
-            return None;
-        }
-        if r == 0 {
-            return None;
-        }
+        let r = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => return None,
+            _ = tokio::time::sleep_until(deadline) => return None,
+            res = stream.read(&mut tmp[..cap]) => res,
+        };
+        let n = match r {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => n,
+        };
         let prev_len = buf.len();
-        buf.extend_from_slice(&tmp[..r as usize]);
+        buf.extend_from_slice(&tmp[..n]);
         if let Some(rel) = buf[prev_len..].iter().position(|&b| b == b'\n') {
             return Some(buf[..prev_len + rel].to_vec());
         }
     }
 }
 
-fn peer_pid(fd: i32) -> Option<i32> {
-    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            &mut cred as *mut libc::ucred as *mut std::ffi::c_void,
-            &mut len,
-        )
-    };
-    (rc == 0 && cred.pid > 0).then_some(cred.pid)
+fn sendmsg_once(fd: i32, bytes: &[u8], fds: &[OwnedFd]) -> std::io::Result<usize> {
+    if !fds.is_empty() {
+        let raw_fds: Vec<i32> = fds.iter().map(|f| f.as_raw_fd()).collect();
+        let data_len = (raw_fds.len() * std::mem::size_of::<i32>()) as u32;
+        let mut cbuf = CmsgBuf([0u8; 64]);
+        let space = unsafe { libc::CMSG_SPACE(data_len) as usize };
+        assert!(space <= cbuf.0.len());
+        let w = unsafe {
+            let mut iov = libc::iovec {
+                iov_base: bytes.as_ptr().cast::<std::ffi::c_void>() as *mut std::ffi::c_void,
+                iov_len: bytes.len(),
+            };
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cbuf.0.as_mut_ptr().cast::<std::ffi::c_void>();
+            msg.msg_controllen = space;
+            let hc = libc::CMSG_FIRSTHDR(&msg);
+            (*hc).cmsg_level = libc::SOL_SOCKET;
+            (*hc).cmsg_type = libc::SCM_RIGHTS;
+            (*hc).cmsg_len = libc::CMSG_LEN(data_len) as _;
+            std::ptr::copy_nonoverlapping(
+                raw_fds.as_ptr().cast::<u8>(),
+                libc::CMSG_DATA(hc),
+                data_len as usize,
+            );
+            libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL)
+        };
+        if w < 0 {
+            return Err(Error::last_os_error());
+        }
+        if w == 0 {
+            return Err(Error::from(ErrorKind::WriteZero));
+        }
+        Ok(w as usize)
+    } else {
+        let n = unsafe {
+            libc::send(
+                fd,
+                bytes.as_ptr().cast::<std::ffi::c_void>(),
+                bytes.len(),
+                libc::MSG_NOSIGNAL,
+            )
+        };
+        if n < 0 {
+            return Err(Error::last_os_error());
+        }
+        if n == 0 {
+            return Err(Error::from(ErrorKind::WriteZero));
+        }
+        Ok(n as usize)
+    }
+}
+
+async fn send_frame_async(
+    stream: &UnixStream,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    deadline: tokio::time::Instant,
+    line: &str,
+    fds: &[OwnedFd],
+) -> std::io::Result<()> {
+    let b = line.as_bytes();
+    let mut sent = 0usize;
+    while sent < b.len() {
+        if *shutdown_rx.borrow() {
+            return Err(Error::new(ErrorKind::TimedOut, "shutdown"));
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => return Err(Error::new(ErrorKind::TimedOut, "shutdown")),
+            _ = tokio::time::sleep_until(deadline) => return Err(Error::new(ErrorKind::TimedOut, "write deadline")),
+            r = stream.writable() => r?,
+        }
+        let attach = if sent == 0 { fds } else { &[] };
+        match stream.try_io(Interest::WRITABLE, || {
+            sendmsg_once(stream.as_raw_fd(), &b[sent..], attach)
+        }) {
+            Ok(0) => return Err(Error::from(ErrorKind::WriteZero)),
+            Ok(n) => sent += n,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- sim discovery & ls (read-only)
@@ -431,11 +709,14 @@ struct SimInfo {
     machines: u64,
     switches: u64,
     links: u64,
+    gui_url: Option<String>,
 }
 
 fn poll_fd(fd: i32, events: i16, deadline: Instant) -> bool {
     loop {
-        let Some(rem) = deadline.checked_duration_since(Instant::now()) else { return false };
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
         let ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
         let mut pfd = libc::pollfd { fd, events, revents: 0 };
         let n = unsafe { libc::poll(&mut pfd, 1, ms) };
@@ -467,7 +748,11 @@ fn probe_sim(sim_dir: &Path) -> Option<SimInfo> {
 
     let deadline = Instant::now() + PROBE_TIMEOUT;
     let fd = unsafe {
-        libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0)
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
     };
     if fd < 0 {
         return None;
@@ -554,6 +839,10 @@ fn probe_sim(sim_dir: &Path) -> Option<SimInfo> {
                 machines: v.get("machines")?.as_u64()?,
                 switches: v.get("switches")?.as_u64()?,
                 links: v.get("links")?.as_u64()?,
+                gui_url: v
+                    .get("gui_url")
+                    .and_then(|g| g.as_str())
+                    .map(str::to_string),
             });
         }
         if buf.len() >= PROBE_MAX_LINE {
@@ -563,7 +852,14 @@ fn probe_sim(sim_dir: &Path) -> Option<SimInfo> {
             return None;
         }
         let mut tmp = [0u8; 512];
-        let r = unsafe { libc::recv(sock.as_raw_fd(), tmp.as_mut_ptr().cast::<std::ffi::c_void>(), tmp.len(), 0) };
+        let r = unsafe {
+            libc::recv(
+                sock.as_raw_fd(),
+                tmp.as_mut_ptr().cast::<std::ffi::c_void>(),
+                tmp.len(),
+                0,
+            )
+        };
         if r < 0 {
             let e = Error::last_os_error();
             if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) {
@@ -602,7 +898,9 @@ fn discover_live_sims() -> Vec<SimInfo> {
 fn resolve_sim(sim: Option<&str>) -> Res<String> {
     if let Some(s) = sim {
         if !valid_sim(s) {
-            return Err(format!("--sim must be 1..=32 chars of [A-Za-z0-9._-], got '{s}'"));
+            return Err(format!(
+                "--sim must be 1..=32 chars of [A-Za-z0-9._-], got '{s}'"
+            ));
         }
         return Ok(s.to_string());
     }
@@ -617,7 +915,10 @@ fn resolve_sim(sim: Option<&str>) -> Res<String> {
         return Err("no running sims found (start one with `netsim up` or pass --sim)".into());
     }
     let names: Vec<&str> = live.iter().map(|s| s.sim.as_str()).collect();
-    Err(format!("multiple sims running ({}); specify --sim <name>", names.join(", ")))
+    Err(format!(
+        "multiple sims running ({}); specify --sim <name>",
+        names.join(", ")
+    ))
 }
 
 pub(crate) fn ls_client() -> Res<()> {
@@ -626,9 +927,10 @@ pub(crate) fn ls_client() -> Res<()> {
         println!("no running sims");
     } else {
         for s in live {
+            let gui = s.gui_url.as_deref().unwrap_or("disabled");
             println!(
-                "{}\trun_id={}\tmachines={}\tswitches={}\tlinks={}",
-                s.sim, s.run_id, s.machines, s.switches, s.links
+                "{}\trun_id={}\tmachines={}\tswitches={}\tlinks={}\tgui={}",
+                s.sim, s.run_id, s.machines, s.switches, s.links, gui
             );
         }
     }
@@ -636,6 +938,25 @@ pub(crate) fn ls_client() -> Res<()> {
 }
 
 // ---------------------------------------------------------------- clients
+
+fn setup_client_sigfd() -> Res<OwnedFd> {
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+    let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, libc::SIGINT);
+        libc::sigaddset(&mut mask, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut());
+    }
+    let sig_fd = unsafe { libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC) };
+    if sig_fd < 0 {
+        return Err(format!(
+            "signalfd: {}",
+            io_err(&Error::last_os_error())
+        ));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(sig_fd) })
+}
 
 fn connect(sim: &str) -> Res<OwnedFd> {
     let path = format!("{}/control.sock", run_dir_of(sim));
@@ -666,7 +987,10 @@ fn connect(sim: &str) -> Res<OwnedFd> {
     };
     if rc != 0 {
         let e = Error::last_os_error();
-        return Err(format!("cannot reach {path}: {} (is `netsim up --sim {sim}` running?)", io_err(&e)));
+        return Err(format!(
+            "cannot reach {path}: {} (is `netsim up --sim {sim}` running?)",
+            io_err(&e)
+        ));
     }
     Ok(sock)
 }
@@ -736,9 +1060,14 @@ fn read_frame(fd: i32) -> Res<(Value, Vec<OwnedFd>)> {
         buf.extend_from_slice(&tmp[..r as usize]);
         if let Some(rel) = buf[prev_len..].iter().position(|&b| b == b'\n') {
             let nl = prev_len + rel;
-            let v: Value = serde_json::from_slice(&buf[..nl]).map_err(|e| format!("bad reply: {e}"))?;
+            let v: Value =
+                serde_json::from_slice(&buf[..nl]).map_err(|e| format!("bad reply: {e}"))?;
             if !v.get("ok").and_then(|o| o.as_bool()).unwrap_or(false) {
-                return Err(v.get("error").and_then(|e| e.as_str()).unwrap_or("unknown error").to_string());
+                return Err(v
+                    .get("error")
+                    .and_then(|e| e.as_str())
+                    .unwrap_or("unknown error")
+                    .to_string());
             }
             return Ok((v, fds));
         }
@@ -761,7 +1090,314 @@ fn run_simple_cmd(sim: Option<&str>, req: &Value) -> Res<Value> {
 
 pub(crate) fn stats_client(sim: Option<&str>, reset: bool) -> Res<()> {
     let v = run_simple_cmd(sim, &json!({ "cmd": "stats", "reset": reset }))?;
-    println!("{}", serde_json::to_string_pretty(v.get("stats").unwrap_or(&v)).unwrap());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(v.get("stats").unwrap_or(&v)).unwrap()
+    );
+    Ok(())
+}
+
+pub(crate) fn stats_watch_client(
+    sim: Option<&str>,
+    interval_ns: u64,
+    count: Option<usize>,
+) -> Res<()> {
+    let sim = resolve_sim(sim)?;
+    let sig_fd = setup_client_sigfd()?;
+    let is_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) == 1 };
+    let interval = Duration::from_nanos(interval_ns);
+    let mut sampler = StatsSamplerState::new();
+    let mut out = std::io::BufWriter::new(std::io::stdout());
+
+    let mut frame_idx = 0usize;
+    loop {
+        let v = match connect(&sim).and_then(|sock| {
+            send_cmd(sock.as_raw_fd(), &json!({ "cmd": "stats", "reset": false }))?;
+            let (v, fds) = read_frame(sock.as_raw_fd())?;
+            if !fds.is_empty() {
+                return Err(format!("unexpected {} fds in reply", fds.len()));
+            }
+            Ok(v)
+        }) {
+            Ok(v) => v,
+            Err(e) => {
+                if frame_idx == 0 {
+                    return Err(e);
+                }
+                eprintln!("netsim: sim '{sim}' stopped");
+                return Ok(());
+            }
+        };
+
+        let stats_val = v.get("stats").unwrap_or(&v);
+        let (raw, port_names) = RawStatsSample::from_stats_json(stats_val)?;
+        let computed = sampler.step(&raw);
+        let text = format_watch_frame(&sim, &computed, &port_names, is_tty);
+        match out.write_all(text.as_bytes()).and_then(|_| out.flush()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::BrokenPipe => return Ok(()),
+            Err(e) => return Err(format!("stdout: {e}")),
+        }
+
+        frame_idx += 1;
+        if count.is_some_and(|c| frame_idx >= c) {
+            return Ok(());
+        }
+
+        let wake_at = Instant::now() + interval;
+        loop {
+            if signal_pending(sig_fd.as_raw_fd()) {
+                return Ok(());
+            }
+            let Some(rem) = wake_at.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd: sig_fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let n = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if n < 0 && Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            if n > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                return Ok(());
+            }
+            if n == 0 {
+                break;
+            }
+        }
+    }
+}
+
+struct FdRecvReader {
+    fd: i32,
+    sig_fd: i32,
+    deadline: Option<Instant>,
+}
+
+impl FdRecvReader {
+    fn check_stop(&self) -> std::io::Result<()> {
+        if signal_pending(self.sig_fd) {
+            return Err(Error::new(ErrorKind::Interrupted, "signal"));
+        }
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(Error::new(ErrorKind::TimedOut, "duration elapsed"));
+        }
+        Ok(())
+    }
+}
+
+impl Read for FdRecvReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            self.check_stop()?;
+            let ms: libc::c_int = match self.deadline {
+                Some(d) => match d.checked_duration_since(Instant::now()) {
+                    Some(rem) => rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int,
+                    None => return Err(Error::new(ErrorKind::TimedOut, "duration elapsed")),
+                },
+                None => -1,
+            };
+            let mut pfds = [
+                libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: self.sig_fd, events: libc::POLLIN, revents: 0 },
+            ];
+            let n = unsafe { libc::poll(pfds.as_mut_ptr(), 2, ms) };
+            if n < 0 {
+                let e = Error::last_os_error();
+                if e.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(e);
+            }
+            if pfds[1].revents & libc::POLLIN != 0 {
+                return Err(Error::new(ErrorKind::Interrupted, "signal"));
+            }
+            if n == 0 {
+                return Err(Error::new(ErrorKind::TimedOut, "duration elapsed"));
+            }
+            if pfds[0].revents == 0 {
+                continue;
+            }
+            let mut cbuf = CmsgBuf([0u8; 64]);
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            let mut iov = libc::iovec {
+                iov_base: buf.as_mut_ptr().cast::<std::ffi::c_void>(),
+                iov_len: buf.len(),
+            };
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cbuf.0.as_mut_ptr().cast::<std::ffi::c_void>();
+            msg.msg_controllen = cbuf.0.len();
+            let r = unsafe { libc::recvmsg(self.fd, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+            if r < 0 {
+                let e = Error::last_os_error();
+                if e.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(e);
+            }
+            unsafe {
+                let mut hc = libc::CMSG_FIRSTHDR(&msg);
+                let mut had_cmsg = false;
+                while !hc.is_null() {
+                    had_cmsg = true;
+                    if (*hc).cmsg_level == libc::SOL_SOCKET && (*hc).cmsg_type == libc::SCM_RIGHTS
+                    {
+                        let hdr_len = libc::CMSG_LEN(0) as usize;
+                        let data_bytes = ((*hc).cmsg_len as usize).saturating_sub(hdr_len);
+                        let count = data_bytes / std::mem::size_of::<i32>();
+                        let data = libc::CMSG_DATA(hc);
+                        for i in 0..count {
+                            let mut raw: i32 = 0;
+                            std::ptr::copy_nonoverlapping(
+                                data.add(i * std::mem::size_of::<i32>()),
+                                (&mut raw as *mut i32).cast::<u8>(),
+                                std::mem::size_of::<i32>(),
+                            );
+                            libc::close(raw);
+                        }
+                    }
+                    hc = libc::CMSG_NXTHDR(&msg, hc);
+                }
+                if had_cmsg {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "unexpected control message on pcap stream",
+                    ));
+                }
+            }
+            if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "truncated control message on pcap stream",
+                ));
+            }
+            return Ok(r as usize);
+        }
+    }
+}
+
+pub(crate) fn pcap_client(
+    sim: Option<&str>,
+    a: &str,
+    b: &str,
+    index: Option<usize>,
+    snaplen: u32,
+    duration_ns: Option<u64>,
+    count: Option<u64>,
+) -> Res<()> {
+    let snaplen = validate_snaplen(snaplen)?;
+    if count == Some(0) {
+        return Err("--count must be >= 1".into());
+    }
+    if duration_ns == Some(0) {
+        return Err("--duration must be > 0".into());
+    }
+    let sim = resolve_sim(sim)?;
+    let sig_fd = setup_client_sigfd()?;
+    let sock = connect(&sim)?;
+
+    send_cmd(
+        sock.as_raw_fd(),
+        &json!({
+            "cmd": "pcap_start",
+            "a": a,
+            "b": b,
+            "index": index,
+            "snaplen": snaplen,
+        }),
+    )?;
+
+    let mut br = BufferedReader::new(FdRecvReader {
+        fd: sock.as_raw_fd(),
+        sig_fd: sig_fd.as_raw_fd(),
+        deadline: Some(Instant::now() + CLIENT_READ_TIMEOUT),
+    });
+
+    let line = br
+        .read_line_nl(PROBE_MAX_LINE)
+        .map_err(|e| format!("pcap handshake: {e}"))?;
+    let v: Value = serde_json::from_slice(&line).map_err(|e| format!("bad reply: {e}"))?;
+    if !v.get("ok").and_then(|o| o.as_bool()).unwrap_or(false) {
+        return Err(v
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or("unknown error")
+            .to_string());
+    }
+    let neg_snaplen = v
+        .get("snaplen")
+        .and_then(|s| s.as_u64())
+        .ok_or_else(|| "missing snaplen in pcap_start ack".to_string())?
+        as u32;
+
+    br.reader_mut().deadline = duration_ns.map(|d| Instant::now() + Duration::from_nanos(d));
+
+    let mut gh = [0u8; PCAP_GLOBAL_HDR_LEN];
+    match br.read_exact_strict(&mut gh) {
+        Ok(()) => {}
+        Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::TimedOut) => return Ok(()),
+        Err(e) => return Err(format!("pcap global header: {e}")),
+    }
+    decode_global_header(&gh, Some(neg_snaplen))?;
+
+    let mut out = std::io::BufWriter::new(std::io::stdout());
+    if let Err(e) = out.write_all(&gh).and_then(|_| out.flush()) {
+        if e.kind() == ErrorKind::BrokenPipe {
+            return Ok(());
+        }
+        return Err(format!("stdout: {e}"));
+    }
+
+    let mut written = 0u64;
+    let mut rh = [0u8; PCAP_REC_HDR_LEN];
+    let mut body = Vec::new();
+    loop {
+        if count.is_some_and(|c| written >= c) {
+            break;
+        }
+        if br.reader().check_stop().is_err() {
+            break;
+        }
+        match br.read_exact_or_clean_eof(&mut rh) {
+            Ok(ExactRead::CleanEof) => break,
+            Ok(ExactRead::Complete) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::TimedOut) => break,
+            Err(e) => return Err(format!("pcap record header: {e}")),
+        }
+        let (_ts_sec, _ts_usec, incl_len, _orig_len) =
+            decode_record_header(&rh, neg_snaplen)?;
+        body.resize(incl_len as usize, 0);
+        match br.read_exact_strict(&mut body) {
+            Ok(()) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::TimedOut) => {
+                // Discard unfinished input record; already-written stdout stays a valid pcap file.
+                break;
+            }
+            Err(e) => return Err(format!("pcap record payload: {e}")),
+        }
+        if let Err(e) = out
+            .write_all(&rh)
+            .and_then(|_| out.write_all(&body))
+            .and_then(|_| out.flush())
+        {
+            if e.kind() == ErrorKind::BrokenPipe {
+                return Ok(());
+            }
+            return Err(format!("stdout: {e}"));
+        }
+        written += 1;
+    }
+
+    if let Err(e) = out.flush() {
+        if e.kind() != ErrorKind::BrokenPipe {
+            return Err(format!("stdout flush: {e}"));
+        }
+    }
     Ok(())
 }
 
@@ -853,7 +1489,9 @@ pub(crate) fn exec_client(sim: Option<&str>, machine: &str, cmd: Vec<String>) ->
             .and_then(|mut f| f.write_all(format!("{}\n", std::process::id()).as_bytes()));
         if let Err(e) = moved {
             let denied = matches!(e.raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM));
-            let already = std::env::var_os("NETSIM_EXEC_SCOPED").map(|v| v == "1").unwrap_or(false);
+            let already = std::env::var_os("NETSIM_EXEC_SCOPED")
+                .map(|v| v == "1")
+                .unwrap_or(false);
             drop(sock);
             if !denied || already {
                 return Err(format!("{}: {e}", procs.display()));
@@ -889,7 +1527,11 @@ pub(crate) fn exec_client(sim: Option<&str>, machine: &str, cmd: Vec<String>) ->
         return Err(format!("expected 3 namespace fds, got {}", fds.len()));
     }
     let hosts = v.get("hosts_path").and_then(|p| p.as_str()).unwrap_or("").to_string();
-    let resolv = v.get("resolv_path").and_then(|p| p.as_str()).unwrap_or("").to_string();
+    let resolv = v
+        .get("resolv_path")
+        .and_then(|p| p.as_str())
+        .unwrap_or("")
+        .to_string();
 
     setns_or_err(fds[0].as_raw_fd(), libc::CLONE_NEWUSER, "user")?;
     setns_or_err(fds[1].as_raw_fd(), libc::CLONE_NEWNET, "net")?;
@@ -897,7 +1539,10 @@ pub(crate) fn exec_client(sim: Option<&str>, machine: &str, cmd: Vec<String>) ->
     drop(fds);
 
     if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
-        return Err(format!("unshare(CLONE_NEWNS): {}", io_err(&Error::last_os_error())));
+        return Err(format!(
+            "unshare(CLONE_NEWNS): {}",
+            io_err(&Error::last_os_error())
+        ));
     }
     mount_path(None, "/", libc::MS_REC | libc::MS_PRIVATE)?;
     mount_path(Some(&hosts), "/etc/hosts", libc::MS_BIND)?;
@@ -952,11 +1597,20 @@ fn mount_path(source: Option<&str>, target: &str, flags: libc::c_ulong) -> Res<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn open_fd_count() -> usize {
+        std::fs::read_dir("/proc/self/fd").unwrap().count()
+    }
 
     #[test]
     fn read_frame_handles_over_64kib_reply() {
+        let _fd_guard = crate::test_fd_lock();
         let mut fds = [0i32; 2];
-        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }, 0);
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
+            0
+        );
         let rfd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         let wfd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
         let payload = "x".repeat(128 * 1024);
@@ -971,52 +1625,543 @@ mod tests {
     }
 
     #[test]
-    fn read_line_exact_and_over_limit_with_concurrent_writer() {
-        let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-        assert!(efd >= 0);
-        let shutdown = unsafe { OwnedFd::from_raw_fd(efd) };
+    fn read_line_async_exact_and_over_limit_with_concurrent_writer() {
+        let _fd_guard = crate::test_fd_lock();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (_stx, mut srx) = watch::channel(false);
 
-        // 1. > 64 KiB scenario request succeeds
-        let mut fds = [0i32; 2];
-        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }, 0);
-        let rfd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let wfd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        let big_payload = vec![b'a'; 128 * 1024];
-        let mut big_line = big_payload.clone();
-        big_line.push(b'\n');
-        let writer = std::thread::spawn(move || write_all(wfd.as_raw_fd(), &big_line).unwrap());
-        let got = read_line(rfd.as_raw_fd(), shutdown.as_raw_fd(), Instant::now() + Duration::from_secs(5)).unwrap();
-        writer.join().unwrap();
-        assert_eq!(got.len(), 128 * 1024);
+            // 1. > 64 KiB request succeeds
+            let (mut r1, w1) = UnixStream::pair().unwrap();
+            let big = vec![b'a'; 128 * 1024];
+            let mut big_line = big.clone();
+            big_line.push(b'\n');
+            tokio::spawn(async move {
+                let mut w1 = w1;
+                w1.write_all(&big_line).await.unwrap();
+            });
+            let got = read_line_async(
+                &mut r1,
+                &mut srx,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            assert_eq!(got.len(), 128 * 1024);
 
-        // 2. Exact MAX_REQ_BYTES (excluding '\n') succeeds
-        let mut fds2 = [0i32; 2];
-        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds2.as_mut_ptr()) }, 0);
-        let rfd2 = unsafe { OwnedFd::from_raw_fd(fds2[0]) };
-        let wfd2 = unsafe { OwnedFd::from_raw_fd(fds2[1]) };
-        let exact_writer = std::thread::spawn(move || {
-            let mut msg = vec![b'b'; MAX_REQ_BYTES];
-            msg.push(b'\n');
-            write_all(wfd2.as_raw_fd(), &msg).unwrap();
+            // 2. Exact MAX_REQ_BYTES (excluding '\n') succeeds
+            let (mut r2, w2) = UnixStream::pair().unwrap();
+            tokio::spawn(async move {
+                let mut w2 = w2;
+                let mut msg = vec![b'b'; MAX_REQ_BYTES];
+                msg.push(b'\n');
+                w2.write_all(&msg).await.unwrap();
+            });
+            let got2 = read_line_async(
+                &mut r2,
+                &mut srx,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            assert_eq!(got2.len(), MAX_REQ_BYTES);
+
+            // 3. MAX_REQ_BYTES + 1 without '\n' rejected cleanly
+            let (mut r3, w3) = UnixStream::pair().unwrap();
+            tokio::spawn(async move {
+                let mut w3 = w3;
+                let mut msg = vec![b'c'; MAX_REQ_BYTES + 1];
+                msg.push(b'\n');
+                let _ = w3.write_all(&msg).await;
+            });
+            let got3 = read_line_async(
+                &mut r3,
+                &mut srx,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await;
+            assert!(got3.is_none());
         });
-        let got2 = read_line(rfd2.as_raw_fd(), shutdown.as_raw_fd(), Instant::now() + Duration::from_secs(5)).unwrap();
-        exact_writer.join().unwrap();
-        assert_eq!(got2.len(), MAX_REQ_BYTES);
+    }
 
-        // 3. MAX_REQ_BYTES + 1 without '\n' rejected cleanly
-        let mut fds3 = [0i32; 2];
-        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds3.as_mut_ptr()) }, 0);
-        let rfd3 = unsafe { OwnedFd::from_raw_fd(fds3[0]) };
-        let wfd3 = unsafe { OwnedFd::from_raw_fd(fds3[1]) };
-        let over_writer = std::thread::spawn(move || {
-            let mut msg = vec![b'c'; MAX_REQ_BYTES + 1];
-            msg.push(b'\n');
-            let _ = write_all(wfd3.as_raw_fd(), &msg);
+    #[test]
+    fn send_frame_async_short_write_scm_rights_and_abandoned_no_fd_leak() {
+        let _fd_guard = crate::test_fd_lock();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+
+        let base_fds = open_fd_count();
+        rt.block_on(async {
+            let (_stx, mut srx) = watch::channel(false);
+
+            // 1. Forced short-write (tiny SO_SNDBUF) + SCM_RIGHTS with 3 fds + 256 KiB payload
+            let (s_srv, s_cli) = UnixStream::pair().unwrap();
+            let small_buf: libc::c_int = 4096;
+            unsafe {
+                libc::setsockopt(
+                    s_srv.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&small_buf as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+
+            let mut fds = Vec::new();
+            for _ in 0..3 {
+                let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+                assert!(fd >= 0);
+                fds.push(unsafe { OwnedFd::from_raw_fd(fd) });
+            }
+            let payload = "y".repeat(256 * 1024);
+            let line = format!("{{\"ok\":true,\"data\":\"{payload}\"}}\n");
+            let std_cli = s_cli.into_std().unwrap();
+            std_cli.set_nonblocking(false).unwrap();
+            let reader = std::thread::spawn(move || {
+                let res = read_frame(std_cli.as_raw_fd());
+                drop(std_cli);
+                res
+            });
+            send_frame_async(
+                &s_srv,
+                &mut srx,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+                &line,
+                &fds,
+            )
+            .await
+            .unwrap();
+            drop(fds);
+            drop(s_srv);
+            let (v, rec_fds) = reader.join().unwrap().unwrap();
+            assert_eq!(rec_fds.len(), 3);
+            assert_eq!(v["data"].as_str().unwrap().len(), 256 * 1024);
+            drop(rec_fds);
+
+            // 2. Abandoned reply mid-short-write must NOT leak fds
+            let (s_srv2, s_cli2) = UnixStream::pair().unwrap();
+            unsafe {
+                libc::setsockopt(
+                    s_srv2.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&small_buf as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+            let (stx2, mut srx2) = watch::channel(false);
+            let mut fds2 = Vec::new();
+            for _ in 0..3 {
+                let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+                assert!(fd >= 0);
+                fds2.push(unsafe { OwnedFd::from_raw_fd(fd) });
+            }
+            let line2 = format!("{{\"ok\":true,\"data\":\"{}\"}}\n", "z".repeat(256 * 1024));
+            let send_task = tokio::spawn(async move {
+                let _ = send_frame_async(
+                    &s_srv2,
+                    &mut srx2,
+                    tokio::time::Instant::now() + Duration::from_secs(5),
+                    &line2,
+                    &fds2,
+                )
+                .await;
+            });
+            tokio::task::yield_now().await;
+            let _ = stx2.send(true);
+            let _ = send_task.await;
+            drop(s_cli2);
         });
-        let got3 = read_line(rfd3.as_raw_fd(), shutdown.as_raw_fd(), Instant::now() + Duration::from_secs(5));
-        drop(rfd3);
-        over_writer.join().unwrap();
-        assert!(got3.is_none());
+        assert_eq!(open_fd_count(), base_fds, "fd leak after SCM_RIGHTS send/abort");
+    }
+
+    #[test]
+    fn pcap_16_idle_disconnects_then_17th_capture_succeeds_and_bounded_shutdown() {
+        let _fd_guard = crate::test_fd_lock();
+        use crate::port::{Framing, JitterDist, LossModel, MonoTime, PortConfig};
+        use crate::sim::{Sim, StepOutcome, WriteOutcome};
+        use crate::topo::Topology;
+
+        let dir = std::env::temp_dir().join(format!("netsim-ctrl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("control.sock");
+        let listen_fd = {
+            let p = CString::new(sock_path.to_str().unwrap()).unwrap();
+            let fd = unsafe {
+                libc::socket(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                    0,
+                )
+            };
+            assert!(fd >= 0);
+            let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    p.as_ptr().cast::<u8>(),
+                    addr.sun_path.as_mut_ptr().cast::<u8>(),
+                    p.as_bytes().len(),
+                );
+            }
+            assert_eq!(
+                unsafe {
+                    libc::bind(
+                        fd,
+                        &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                        std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+                    )
+                },
+                0
+            );
+            assert_eq!(unsafe { libc::listen(fd, 64) }, 0);
+            fd
+        };
+
+        let cfg = PortConfig {
+            mtu: 1500,
+            blackhole: false,
+            bw_bps: Some(1_000_000_000),
+            delay_ns: 0,
+            fwd_delay_ns: 0,
+            jitter_mean_ns: 0,
+            jitter_dist: JitterDist::Exp,
+            jitter_corr: 0.0,
+            buffer_bytes: 512_000,
+            ecn_k_bytes: None,
+            framing: Framing::None,
+            loss: LossModel::None,
+            corrupt_p: 0.0,
+            duplicate_p: 0.0,
+            reorder_p: 0.0,
+            reorder_delay_ns: 0,
+        };
+        let topo = Topology::two_machine("t".into(), 0, None, 0, 1500, [cfg.clone(), cfg]);
+        let topo_json = Arc::new(TopologyJson::from_topology(&topo, "rid", None));
+
+        let ctrl_efd_raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        assert!(ctrl_efd_raw >= 0);
+        let ctrl_efd = unsafe { OwnedFd::from_raw_fd(ctrl_efd_raw) };
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<CtrlMsg>();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let inject_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let inject_flag2 = Arc::clone(&inject_flag);
+        let stop_eng = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_eng2 = Arc::clone(&stop_eng);
+        let efd_val = ctrl_efd.as_raw_fd();
+
+        let eng_thread = std::thread::spawn(move || {
+            let mut sim: Sim<()> = Sim::new(topo, 64 * 1024 * 1024);
+            loop {
+                if stop_eng2.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut b = [0u8; 8];
+                let _ = unsafe { libc::read(efd_val, b.as_mut_ptr().cast(), 8) };
+                while let Ok(msg) = req_rx.try_recv() {
+                    match msg {
+                        CtrlMsg::PcapStart { a, b, index, snaplen, sink, rsp_tx } => {
+                            let _ = rsp_tx.send(sim.pcap_start(&a, &b, index, snaplen, sink));
+                        }
+                        CtrlMsg::PcapStop { tap_id } => sim.pcap_stop(tap_id),
+                        CtrlMsg::Rpc { req: CtrlReq::Info, rsp_tx } => {
+                            let _ = rsp_tx.send(CtrlRsp::json(&json!({
+                                "ok": true,
+                                "active_taps": sim.active_pcap_taps(),
+                            })));
+                        }
+                        _ => {}
+                    }
+                }
+                if inject_flag2.swap(false, Ordering::AcqRel) {
+                    let mut p = vec![0u8; 28];
+                    p[0] = 0x45;
+                    p[2..4].copy_from_slice(&28u16.to_be_bytes());
+                    p[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+                    p[8] = 64;
+                    p[9] = 17;
+                    p[12..16].copy_from_slice(&[10, 0, 0, 1]);
+                    p[16..20].copy_from_slice(&[10, 0, 0, 2]);
+                    let c = crate::packet::checksum(&p[..20]);
+                    p[10..12].copy_from_slice(&c.to_be_bytes());
+                    sim.enqueue_ingress(0, p, MonoTime(1_000));
+                    while let Some(item) = sim.pop_event() {
+                        if let StepOutcome::DeliverTun { mid, kind, pkt, .. } = sim.process_item(item) {
+                            sim.record_tun_write(mid, kind, WriteOutcome::Ok(pkt.len()));
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let ctrl_thread = std::thread::spawn(move || {
+            serve(listen_fd, None, shutdown_rx, efd_val, req_tx, topo_json, ready_tx);
+        });
+        ready_rx.recv().unwrap().unwrap();
+
+        let connect_path = |p: &Path| -> std::os::unix::net::UnixStream {
+            std::os::unix::net::UnixStream::connect(p).unwrap()
+        };
+
+        // 16 idle disconnects (no packets sent, immediate close after ack+global header)
+        for _ in 0..MAX_CONCURRENT_CLIENTS.min(16) {
+            let mut s = connect_path(&sock_path);
+            s.write_all(br#"{"cmd":"pcap_start","a":"a","b":"b"}"#).unwrap();
+            s.write_all(b"\n").unwrap();
+            let mut br = BufferedReader::new(&mut s);
+            let line = br.read_line_nl(4096).unwrap();
+            let ack: Value = serde_json::from_slice(&line).unwrap();
+            assert_eq!(ack["ok"], true);
+            let mut gh = [0u8; 24];
+            br.read_exact_strict(&mut gh).unwrap();
+            decode_global_header(&gh, Some(65535)).unwrap();
+            drop(s);
+        }
+
+        // Wait until taps are swept / stopped
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut s = connect_path(&sock_path);
+            s.write_all(b"{\"cmd\":\"info\"}\n").unwrap();
+            let mut br = BufferedReader::new(&mut s);
+            let line = br.read_line_nl(4096).unwrap();
+            let v: Value = serde_json::from_slice(&line).unwrap();
+            if v["active_taps"] == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "idle pcap taps leaked: {v}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 17th capture succeeds and receives live frame
+        let mut s17 = connect_path(&sock_path);
+        s17.write_all(b"{\"cmd\":\"pcap_start\",\"a\":\"a\",\"b\":\"b\"}\n").unwrap();
+        let mut br17 = BufferedReader::new(&mut s17);
+        let line17 = br17.read_line_nl(4096).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&line17).unwrap()["ok"], true);
+        let mut gh17 = [0u8; 24];
+        br17.read_exact_strict(&mut gh17).unwrap();
+        decode_global_header(&gh17, Some(65535)).unwrap();
+
+        inject_flag.store(true, Ordering::Release);
+        let mut rh = [0u8; 16];
+        br17.read_exact_strict(&mut rh).unwrap();
+        let (_, _, incl, orig) = decode_record_header(&rh, 65535).unwrap();
+        assert_eq!((incl, orig), (28, 28));
+        let mut body = vec![0u8; 28];
+        br17.read_exact_strict(&mut body).unwrap();
+        drop(s17);
+
+        let t0 = Instant::now();
+        let _ = shutdown_tx.send(true);
+        ctrl_thread.join().unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(750));
+        stop_eng.store(true, Ordering::Release);
+        eng_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_sse_permit_release_shared_sampling_and_zero_idle_rpcs() {
+        let _fd_guard = crate::test_fd_lock();
+        use std::sync::atomic::AtomicU64;
+        use crate::gui::{HistSummaryJson, PcapSummaryJson};
+        use crate::gui::server::bind_gui_listener;
+        use crate::port::{Framing, JitterDist, LossModel, PortConfig};
+        use crate::topo::Topology;
+
+        let (std_tcp, port) = bind_gui_listener(None, false).unwrap().unwrap();
+        let cfg = PortConfig {
+            mtu: 1500,
+            blackhole: false,
+            bw_bps: Some(1_000_000_000),
+            delay_ns: 0,
+            fwd_delay_ns: 0,
+            jitter_mean_ns: 0,
+            jitter_dist: JitterDist::Exp,
+            jitter_corr: 0.0,
+            buffer_bytes: 512_000,
+            ecn_k_bytes: None,
+            framing: Framing::None,
+            loss: LossModel::None,
+            corrupt_p: 0.0,
+            duplicate_p: 0.0,
+            reorder_p: 0.0,
+            reorder_delay_ns: 0,
+        };
+        let topo = Topology::two_machine("sse-t".into(), 0, None, 0, 1500, [cfg.clone(), cfg]);
+        let topo_json = Arc::new(TopologyJson::from_topology(&topo, "sse-rid", Some(port)));
+
+        let dir = std::env::temp_dir().join(format!("netsim-sse-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("control.sock");
+        let listen_fd = {
+            let p = CString::new(sock_path.to_str().unwrap()).unwrap();
+            let fd = unsafe {
+                libc::socket(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                    0,
+                )
+            };
+            let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    p.as_ptr().cast::<u8>(),
+                    addr.sun_path.as_mut_ptr().cast::<u8>(),
+                    p.as_bytes().len(),
+                );
+            }
+            assert_eq!(
+                unsafe {
+                    libc::bind(
+                        fd,
+                        &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                        std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+                    )
+                },
+                0
+            );
+            assert_eq!(unsafe { libc::listen(fd, 16) }, 0);
+            fd
+        };
+
+        let ctrl_efd_raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        let ctrl_efd = unsafe { OwnedFd::from_raw_fd(ctrl_efd_raw) };
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<CtrlMsg>();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+
+        let snap_count = Arc::new(AtomicU64::new(0));
+        let snap_count2 = Arc::clone(&snap_count);
+        let stop_eng = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_eng2 = Arc::clone(&stop_eng);
+        let efd_val = ctrl_efd.as_raw_fd();
+
+        let eng_thread = std::thread::spawn(move || {
+            let start = Instant::now();
+            while !stop_eng2.load(Ordering::Acquire) {
+                let mut b = [0u8; 8];
+                let _ = unsafe { libc::read(efd_val, b.as_mut_ptr().cast(), 8) };
+                while let Ok(msg) = req_rx.try_recv() {
+                    if let CtrlMsg::GuiSnapshot { rsp_tx } = msg {
+                        snap_count2.fetch_add(1, Ordering::AcqRel);
+                        let _ = rsp_tx.send(GuiSnapshot {
+                            run_id: "sse-rid".into(),
+                            reset_gen: 0,
+                            elapsed_ns: start.elapsed().as_nanos() as u64,
+                            ports: Vec::new(),
+                            machines: vec!["running".into(), "running".into()],
+                            active_faults: Vec::new(),
+                            lateness: HistSummaryJson { samples: 0, p50_ns: None, p99_ns: None, max_ns: None },
+                            tun_write: HistSummaryJson { samples: 0, p50_ns: None, p99_ns: None, max_ns: None },
+                            pcap: PcapSummaryJson { active_taps: 0, dropped: 0 },
+                            inflight_pkts: 0,
+                            inflight_bytes: 0,
+                        });
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let ctrl_thread = std::thread::spawn(move || {
+            serve(
+                listen_fd,
+                Some((std_tcp, port)),
+                shutdown_rx,
+                efd_val,
+                req_tx,
+                topo_json,
+                ready_tx,
+            );
+        });
+        ready_rx.recv().unwrap().unwrap();
+
+        // 1. Zero idle RPCs before any SSE client connects
+        std::thread::sleep(Duration::from_millis(350));
+        assert_eq!(snap_count.load(Ordering::Acquire), 0);
+
+        let open_sse = || -> std::net::TcpStream {
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            s.write_all(b"GET /api/stats HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+            s
+        };
+
+        // 2. Open 2 concurrent SSE clients -> shared sampling + immediate initial frame
+        let mut s1 = open_sse();
+        let mut s2 = open_sse();
+        let mut buf = [0u8; 4096];
+        let n1 = s1.read(&mut buf).unwrap();
+        assert!(std::str::from_utf8(&buf[..n1]).unwrap().contains("200 OK"));
+        let n2 = s2.read(&mut buf).unwrap();
+        assert!(std::str::from_utf8(&buf[..n2]).unwrap().contains("200 OK"));
+        std::thread::sleep(Duration::from_millis(350));
+        let snaps_2 = snap_count.load(Ordering::Acquire);
+        assert!((1..=4).contains(&snaps_2), "expected shared sampling, got {snaps_2}");
+
+        // 3. Fill up to MAX_SSE_CLIENTS (32) -> 33rd gets 503
+        let mut extra = Vec::new();
+        for _ in 0..(MAX_SSE_CLIENTS - 2) {
+            let mut sc = open_sse();
+            let n = sc.read(&mut buf).unwrap();
+            assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("200 OK"));
+            extra.push(sc);
+        }
+        let mut s33 = open_sse();
+        let n33 = s33.read(&mut buf).unwrap();
+        assert!(std::str::from_utf8(&buf[..n33]).unwrap().contains("503"));
+        drop(s33);
+
+        // 4. Drop all 32 SSE clients -> permits released + zero RPCs while idle
+        drop(s1);
+        drop(s2);
+        drop(extra);
+        std::thread::sleep(Duration::from_millis(150));
+        let after_drop = snap_count.load(Ordering::Acquire);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(snap_count.load(Ordering::Acquire), after_drop, "sampler kept polling when idle");
+
+        // 5. Reconnect after idle -> permit available & fresh sample published immediately
+        let mut s_new = open_sse();
+        let mut acc = String::new();
+        for _ in 0..5 {
+            let n = s_new.read(&mut buf).unwrap();
+            acc.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+            if acc.contains("data:") {
+                break;
+            }
+        }
+        assert!(acc.contains("data:"), "expected fresh SSE data frame on reconnect, got {acc}");
+        assert!(snap_count.load(Ordering::Acquire) > after_drop);
+        drop(s_new);
+
+        // 6. Simultaneous partial HTTP request during shutdown completes within bounded timeout
+        let mut partial = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        partial.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+
+        let t0 = Instant::now();
+        let _ = shutdown_tx.send(true);
+        ctrl_thread.join().unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(750));
+        drop(partial);
+
+        stop_eng.store(true, Ordering::Release);
+        eng_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1028,7 +2173,12 @@ mod tests {
             )
             .is_err()
         );
-        // Nested unknown field in FaultSpec / LossSpec / ScenarioEvent / ScenarioAction
+        assert!(
+            serde_json::from_slice::<RawCtrlReq>(
+                br#"{"cmd":"pcap_start","a":"a","b":"b","extra":1}"#
+            )
+            .is_err()
+        );
         assert!(
             serde_json::from_slice::<RawCtrlReq>(
                 br#"{"cmd":"fault_apply","spec":{"kind":"corrupt","a":"a","b":"b","p":0.1,"extra":1}}"#
@@ -1053,7 +2203,6 @@ mod tests {
             )
             .is_err()
         );
-        // Valid nested request parses, and wire-IR validator catches bad range
         let parsed = serde_json::from_slice::<RawCtrlReq>(
             br#"{"cmd":"fault_apply","spec":{"kind":"throttle","a":"a","b":"b","bw_bps":0}}"#,
         )

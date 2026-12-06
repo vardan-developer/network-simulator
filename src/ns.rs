@@ -6,7 +6,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::topo::{Topology, fmt_ip};
-use crate::{io_err, write_all};
+use crate::io_err;
 
 pub(crate) struct Config {
     pub topo: Topology,
@@ -14,6 +14,8 @@ pub(crate) struct Config {
     pub bw_s: String,
     pub max_inflight_bytes: u64,
     pub no_cgroup: bool,
+    pub gui_port: Option<u16>,
+    pub no_gui: bool,
 }
 
 /// One simulated machine: a tun plus the namespaces its programs must join.
@@ -393,6 +395,8 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
         return Err(format!("signalfd: {}", io_err(&std::io::Error::last_os_error())));
     }
     cg.sig_fd = sig_fd;
+    let gui_listener = crate::gui::server::bind_gui_listener(cfg.gui_port, cfg.no_gui)?;
+    let bound_gui_port = gui_listener.as_ref().map(|(_, p)| *p);
     let rid = run_id().map_err(|e| format!("/dev/urandom: {e}"))?;
 
     let (orig_uid, orig_gid) = (unsafe { libc::geteuid() }, unsafe { libc::getegid() });
@@ -540,16 +544,54 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
     }
 
     let ctrl_efd = eventfd()?;
-    let shutdown_efd = eventfd()?;
+    let topo_json = std::sync::Arc::new(crate::gui::TopologyJson::from_topology(
+        &cfg.topo,
+        &rid,
+        bound_gui_port,
+    ));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     let (req_tx, req_rx) = std::sync::mpsc::channel();
-    let ctrl = std::thread::Builder::new()
-        .name("control".into())
-        .spawn(move || crate::control::serve(listen_fd, shutdown_efd, ctrl_efd, req_tx))
-        .map_err(|e| format!("control thread: {e}"))?;
+    let ctrl = match std::thread::Builder::new().name("control".into()).spawn(move || {
+        crate::control::serve(
+            listen_fd,
+            gui_listener,
+            shutdown_rx,
+            ctrl_efd,
+            req_tx,
+            topo_json,
+            ready_tx,
+        )
+    }) {
+        Ok(h) => h,
+        Err(e) => {
+            unsafe { libc::close(ctrl_efd) };
+            return Err(format!("control thread: {e}"));
+        }
+    };
+    match ready_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            let _ = shutdown_tx.send(true);
+            let _ = ctrl.join();
+            unsafe { libc::close(ctrl_efd) };
+            return Err(e);
+        }
+        Err(_) => {
+            let _ = shutdown_tx.send(true);
+            let _ = ctrl.join();
+            unsafe { libc::close(ctrl_efd) };
+            return Err("control thread exited during startup".into());
+        }
+    }
 
+    let gui_str = match bound_gui_port {
+        Some(p) => format!("http://127.0.0.1:{p}"),
+        None => "disabled".to_string(),
+    };
     if cfg.topo.legacy_banner {
         println!(
-            "netsim: sim \"{}\" up (run_id={}, a={}, b={}, bw={}, delay={}, mtu={}, link_mtu={}, cgroup={})",
+            "netsim: sim \"{}\" up (run_id={}, a={}, b={}, bw={}, delay={}, mtu={}, link_mtu={}, cgroup={}, gui={})",
             cfg.topo.sim,
             rid,
             fmt_ip(cfg.topo.machines[0].primary_ip()),
@@ -558,17 +600,19 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
             cfg.delay_s,
             cfg.topo.machines[0].mtu,
             cfg.topo.ports[0].cfg.mtu,
-            if cgroup.is_some() { "enabled" } else { "disabled" }
+            if cgroup.is_some() { "enabled" } else { "disabled" },
+            gui_str
         );
     } else {
         println!(
-            "netsim: sim \"{}\" up (run_id={}, machines={}, switches={}, links={}, cgroup={})",
+            "netsim: sim \"{}\" up (run_id={}, machines={}, switches={}, links={}, cgroup={}, gui={})",
             cfg.topo.sim,
             rid,
             cfg.topo.machines.len(),
             cfg.topo.switches.len(),
             cfg.topo.link_count,
-            if cgroup.is_some() { "enabled" } else { "disabled" }
+            if cgroup.is_some() { "enabled" } else { "disabled" },
+            gui_str
         );
     }
     std::io::stdout().flush().ok();
@@ -584,17 +628,17 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
             topo: cfg.topo,
             max_inflight_bytes: cfg.max_inflight_bytes,
             run_id: rid,
+            gui_port: bound_gui_port,
             cgroup_dir: cgroup,
             run_dir: run_dir.clone(),
         },
         req_rx,
     );
 
-    write_all(shutdown_efd, &1u64.to_ne_bytes()).ok();
+    let _ = shutdown_tx.send(true);
     let _ = ctrl.join();
     unsafe {
         libc::close(ctrl_efd);
-        libc::close(shutdown_efd);
     }
     res
 }

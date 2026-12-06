@@ -2,9 +2,11 @@
 mod control;
 #[cfg(target_os = "linux")]
 mod engine;
+mod gui;
 #[cfg(target_os = "linux")]
 mod ns;
 mod packet;
+mod pcap;
 mod port;
 mod route;
 mod scenario;
@@ -89,6 +91,12 @@ enum Cmd {
         /// Skip the systemd user scope (degraded: detached children survive Ctrl-C).
         #[arg(long)]
         no_cgroup: bool,
+        /// TCP port on 127.0.0.1 for the read-only HTTP/SSE GUI (1..=65535).
+        #[arg(long, value_name = "port")]
+        gui_port: Option<u16>,
+        /// Disable the embedded HTTP/SSE GUI server.
+        #[arg(long)]
+        no_gui: bool,
     },
     /// Run a command on a machine.
     Exec {
@@ -105,6 +113,30 @@ enum Cmd {
         sim: Option<String>,
         #[arg(long)]
         reset: bool,
+        /// Live updating rate & health table.
+        #[arg(long)]
+        watch: bool,
+        /// Sampling interval for --watch (50ms..=60s, default 500ms).
+        #[arg(long, value_name = "dur")]
+        interval: Option<String>,
+        /// Stop after printing N watch frames.
+        #[arg(long, value_name = "n")]
+        count: Option<usize>,
+    },
+    /// Stream raw-IP libpcap packets on directional link a -> b to stdout.
+    Pcap {
+        #[arg(long, value_name = "name")]
+        sim: Option<String>,
+        a: String,
+        b: String,
+        #[arg(long, value_name = "n")]
+        index: Option<usize>,
+        #[arg(long, default_value_t = 65535, value_name = "bytes")]
+        snaplen: u32,
+        #[arg(long, value_name = "dur")]
+        duration: Option<String>,
+        #[arg(long, value_name = "n")]
+        count: Option<u64>,
     },
     /// Manage live faults.
     Fault {
@@ -385,7 +417,15 @@ fn run(cmd: Cmd) -> Res<()> {
             link_mtu,
             max_inflight_bytes,
             no_cgroup,
+            gui_port,
+            no_gui,
         } => {
+            if no_gui && gui_port.is_some() {
+                return Err("--no-gui and --gui-port cannot be used together".into());
+            }
+            if gui_port == Some(0) {
+                return Err("--gui-port must be 1..=65535, got 0".into());
+            }
             let (topo, delay_s, bw_s) = if let Some(path) = topo_path {
                 let forbidden: [(&str, bool); 20] = [
                     ("--delay", delay.is_some()),
@@ -520,6 +560,7 @@ fn run(cmd: Cmd) -> Res<()> {
                 (t, delay_s, bw_s)
             };
 
+            let effective_gui_port = if no_gui { None } else { gui_port.or(topo.gui_port) };
             #[cfg(target_os = "linux")]
             {
                 if let Some(c) = topo.core {
@@ -538,11 +579,13 @@ fn run(cmd: Cmd) -> Res<()> {
                     bw_s,
                     max_inflight_bytes,
                     no_cgroup,
+                    gui_port: effective_gui_port,
+                    no_gui,
                 })
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = (topo, delay_s, bw_s, max_inflight_bytes, no_cgroup);
+                let _ = (topo, delay_s, bw_s, max_inflight_bytes, no_cgroup, effective_gui_port);
                 Err("netsim runtime is only supported on Linux".into())
             }
         }
@@ -557,14 +600,38 @@ fn run(cmd: Cmd) -> Res<()> {
                 Err("netsim runtime is only supported on Linux".into())
             }
         }
-        Cmd::Stats { sim, reset } => {
+        Cmd::Stats { sim, reset, watch, interval, count } => {
+            let (interval_ns, count) = gui::validate_watch_args(watch, reset, interval.as_deref(), count)?;
             #[cfg(target_os = "linux")]
             {
-                control::stats_client(sim.as_deref(), reset)
+                if watch {
+                    control::stats_watch_client(sim.as_deref(), interval_ns, count)
+                } else {
+                    control::stats_client(sim.as_deref(), reset)
+                }
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = (sim, reset);
+                let _ = (sim, reset, watch, interval_ns, count);
+                Err("netsim runtime is only supported on Linux".into())
+            }
+        }
+        Cmd::Pcap { sim, a, b, index, snaplen, duration, count } => {
+            let snaplen = pcap::validate_snaplen(snaplen)?;
+            let duration_ns = duration.as_deref().map(parse_duration).transpose()?;
+            if duration_ns == Some(0) {
+                return Err("--duration must be > 0".into());
+            }
+            if count == Some(0) {
+                return Err("--count must be >= 1".into());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                control::pcap_client(sim.as_deref(), &a, &b, index, snaplen, duration_ns, count)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (sim, a, b, index, snaplen, duration_ns, count);
                 Err("netsim runtime is only supported on Linux".into())
             }
         }
@@ -912,6 +979,12 @@ pub(crate) fn write_all(fd: libc::c_int, s: &[u8]) -> std::io::Result<()> {
         b = &b[n as usize..];
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn test_fd_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]

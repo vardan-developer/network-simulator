@@ -5,11 +5,13 @@ use std::collections::BinaryHeap;
 
 use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::{RngCore, SeedableRng};
+use serde_json::json;
 
 use crate::packet::{
     PktErr, build_icmp_echo_reply, build_icmp_error, checksum, decrement_ttl, extract_flow_key,
     is_multicast, parse_ipv4, select_ecmp_hop,
 };
+use crate::pcap::{PcapSink, TapSend, split_wall_ts, validate_snaplen};
 use crate::port::{EnqueueOutcome, JitterDist, LossModel, MonoTime, Port};
 use crate::route::{self, RoutingTable};
 use crate::scenario::{
@@ -20,6 +22,13 @@ use crate::topo::{LinkDir, MachineSpec, NodeKind, Topology};
 
 pub const MAX_INFLIGHT_PKTS: u64 = 65_536;
 pub const MAX_ACTIVE_FAULTS: usize = 4_096;
+pub const MAX_PCAP_TAPS: usize = 16;
+
+pub struct PcapTap {
+    pub id: u64,
+    pub snaplen: u32,
+    pub sink: Box<dyn PcapSink>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MachineState {
@@ -306,6 +315,11 @@ pub struct Sim<C> {
     pub scenario_executed: u64,
     pub scenario_step_errors: u64,
     pub stale_timer_count: usize,
+    pub port_taps: Vec<Vec<PcapTap>>,
+    pub active_tap_count: usize,
+    pub next_tap_id: u64,
+    pub pcap_dropped: u64,
+    pub wall_offset_ns: i128,
 }
 
 impl<C> Sim<C> {
@@ -338,6 +352,7 @@ impl<C> Sim<C> {
             })
             .collect();
         let nmachines = topo.machines.len();
+        let nports = ports.len();
         let machine_stats = vec![MachineStats::default(); nmachines];
         let switch_stats = vec![SwitchStats::default(); topo.switches.len()];
         Sim {
@@ -372,6 +387,11 @@ impl<C> Sim<C> {
             scenario_executed: 0,
             scenario_step_errors: 0,
             stale_timer_count: 0,
+            port_taps: (0..nports).map(|_| Vec::new()).collect(),
+            active_tap_count: 0,
+            next_tap_id: 1,
+            pcap_dropped: 0,
+            wall_offset_ns: 0,
         }
     }
 
@@ -565,9 +585,9 @@ impl<C> Sim<C> {
         }
     }
 
-    pub fn reset_stats(&mut self) {
+    pub fn reset_stats_at(&mut self, at: MonoTime) {
         for p in &mut self.ports {
-            p.reset_stats();
+            p.reset_stats_at(at);
         }
         self.machine_stats.fill(MachineStats::default());
         self.switch_stats.fill(SwitchStats::default());
@@ -577,6 +597,170 @@ impl<C> Sim<C> {
         self.fault_expiry_errors = 0;
         self.scenario_executed = 0;
         self.scenario_step_errors = 0;
+        self.pcap_dropped = 0;
+    }
+
+    #[cfg(test)]
+    pub fn reset_stats(&mut self) {
+        self.reset_stats_at(MonoTime(0));
+    }
+
+    pub fn sweep_closed_taps(&mut self) {
+        if self.active_tap_count == 0 {
+            return;
+        }
+        for taps in &mut self.port_taps {
+            taps.retain(|t| !t.sink.is_closed());
+        }
+        self.active_tap_count = self.port_taps.iter().map(Vec::len).sum();
+    }
+
+    pub fn active_pcap_taps(&self) -> usize {
+        if self.active_tap_count == 0 {
+            return 0;
+        }
+        self.port_taps
+            .iter()
+            .flat_map(|v| v.iter())
+            .filter(|t| !t.sink.is_closed())
+            .count()
+    }
+
+    pub fn pcap_start(
+        &mut self,
+        a: &str,
+        b: &str,
+        index: Option<usize>,
+        snaplen: u32,
+        sink: Box<dyn PcapSink>,
+    ) -> Result<(u64, String, u32), String> {
+        let snaplen = validate_snaplen(snaplen)?;
+        let (_, ports) = self.topo.resolve_link_ports(a, b, index, LinkDir::A2b)?;
+        let pid = ports[0];
+        self.sweep_closed_taps();
+        if self.active_tap_count >= MAX_PCAP_TAPS {
+            return Err(format!("too many active pcap captures (max {MAX_PCAP_TAPS})"));
+        }
+        let tap_id = self.next_tap_id;
+        self.next_tap_id += 1;
+        self.port_taps[pid].push(PcapTap { id: tap_id, snaplen, sink });
+        self.active_tap_count += 1;
+        Ok((tap_id, self.ports[pid].name.clone(), snaplen))
+    }
+
+    pub fn pcap_stop(&mut self, tap_id: u64) {
+        for taps in &mut self.port_taps {
+            let before = taps.len();
+            taps.retain(|t| t.id != tap_id);
+            let removed = before - taps.len();
+            if removed > 0 {
+                self.active_tap_count = self.active_tap_count.saturating_sub(removed);
+                break;
+            }
+        }
+    }
+
+    pub fn clear_pcap_taps(&mut self) {
+        for taps in &mut self.port_taps {
+            taps.clear();
+        }
+        self.active_tap_count = 0;
+    }
+
+    fn emit_pcap_tap(&mut self, pid: usize, pkt: &[u8], at: MonoTime) {
+        let (ts_sec, ts_usec) = split_wall_ts(at.0, self.wall_offset_ns);
+        let orig_len = pkt.len().min(u32::MAX as usize) as u32;
+        let taps = &mut self.port_taps[pid];
+        let mut removed = 0usize;
+        let mut i = 0;
+        while i < taps.len() {
+            let incl_len = pkt.len().min(taps[i].snaplen as usize);
+            match taps[i]
+                .sink
+                .try_send_slice(ts_sec, ts_usec, orig_len, &pkt[..incl_len])
+            {
+                TapSend::Sent => i += 1,
+                TapSend::Full => {
+                    self.pcap_dropped += 1;
+                    i += 1;
+                }
+                TapSend::Closed => {
+                    taps.swap_remove(i);
+                    removed += 1;
+                }
+            }
+        }
+        self.active_tap_count = self.active_tap_count.saturating_sub(removed);
+    }
+
+    pub fn active_faults_json(&self, at: MonoTime) -> Vec<serde_json::Value> {
+        self.active_faults
+            .iter()
+            .map(|f| {
+                let mut obj = serde_json::Map::new();
+                obj.insert("id".into(), json!(f.id));
+                obj.insert("kind".into(), json!(f.kind.as_str()));
+                obj.insert("age_ns".into(), json!(at.0.saturating_sub(f.created_at.0)));
+                obj.insert(
+                    "remaining_ns".into(),
+                    json!(f.expires_at.map(|e| e.0.saturating_sub(at.0))),
+                );
+                match &f.kind {
+                    ActiveFaultKind::Down { link_id }
+                    | ActiveFaultKind::Flap { link_id, .. } => {
+                        let link = &self.topo.links[*link_id];
+                        obj.insert("link_id".into(), json!(link_id));
+                        obj.insert("a".into(), json!(self.topo.nodes[link.a_node].name));
+                        obj.insert("b".into(), json!(self.topo.nodes[link.b_node].name));
+                        obj.insert("index".into(), json!(link.parallel_idx));
+                        obj.insert(
+                            "ports".into(),
+                            json!([
+                                self.ports[link.port_ab].name,
+                                self.ports[link.port_ba].name,
+                            ]),
+                        );
+                    }
+                    ActiveFaultKind::Isolate { mid, link_id } => {
+                        let link = &self.topo.links[*link_id];
+                        obj.insert("machine".into(), json!(self.topo.machines[*mid].name));
+                        obj.insert("link_id".into(), json!(link_id));
+                        obj.insert(
+                            "ports".into(),
+                            json!([
+                                self.ports[link.port_ab].name,
+                                self.ports[link.port_ba].name,
+                            ]),
+                        );
+                    }
+                    ActiveFaultKind::Delay { link_id, ports, .. }
+                    | ActiveFaultKind::Jitter { link_id, ports, .. }
+                    | ActiveFaultKind::Throttle { link_id, ports, .. }
+                    | ActiveFaultKind::Mtu { link_id, ports, .. }
+                    | ActiveFaultKind::Blackhole { link_id, ports }
+                    | ActiveFaultKind::Loss { link_id, ports, .. }
+                    | ActiveFaultKind::Corrupt { link_id, ports, .. }
+                    | ActiveFaultKind::Duplicate { link_id, ports, .. }
+                    | ActiveFaultKind::Reorder { link_id, ports, .. } => {
+                        let link = &self.topo.links[*link_id];
+                        obj.insert("link_id".into(), json!(link_id));
+                        obj.insert("a".into(), json!(self.topo.nodes[link.a_node].name));
+                        obj.insert("b".into(), json!(self.topo.nodes[link.b_node].name));
+                        obj.insert("index".into(), json!(link.parallel_idx));
+                        let pnames: Vec<&str> =
+                            ports.iter().map(|&p| self.ports[p].name.as_str()).collect();
+                        obj.insert("ports".into(), json!(pnames));
+                    }
+                    ActiveFaultKind::Partition { group_names, .. } => {
+                        obj.insert("groups".into(), json!(group_names));
+                    }
+                    ActiveFaultKind::Pause { mid } | ActiveFaultKind::Crash { mid } => {
+                        obj.insert("machine".into(), json!(self.topo.machines[*mid].name));
+                    }
+                }
+                serde_json::Value::Object(obj)
+            })
+            .collect()
     }
 
     #[cfg(test)]
@@ -1457,7 +1641,7 @@ impl<C> Sim<C> {
         for &pid in pids {
             let was_down = self.ports[pid].is_down();
             let old_cfg = self.ports[pid].cfg().clone();
-            route_changed |= self.recompute_port_effective(pid);
+            route_changed |= self.recompute_port_effective(pid, at);
             data_changed |= self.ports[pid].is_down() != was_down || *self.ports[pid].cfg() != old_cfg;
         }
         if route_changed {
@@ -1466,7 +1650,7 @@ impl<C> Sim<C> {
         (data_changed, route_changed)
     }
 
-    fn recompute_port_effective(&mut self, pid: usize) -> bool {
+    fn recompute_port_effective(&mut self, pid: usize, at: MonoTime) -> bool {
         let base = self.ports[pid].base_cfg().clone();
         let mut eff = base.clone();
         let mut eff_down = false;
@@ -1585,7 +1769,7 @@ impl<C> Sim<C> {
             LossModel::None
         };
 
-        self.ports[pid].apply_effective(eff, eff_down);
+        self.ports[pid].apply_effective_at(eff, eff_down, at);
         let route_changed = self.port_route_down[pid] != eff_route_down;
         self.port_route_down[pid] = eff_route_down;
         route_changed
@@ -1780,6 +1964,9 @@ impl<C> Sim<C> {
             if self.ports[pid].epoch() != epoch {
                 self.ports[pid].stats.drop_down += 1;
                 return StepOutcome::None;
+            }
+            if self.active_tap_count > 0 && !self.port_taps[pid].is_empty() {
+                self.emit_pcap_tap(pid, &pkt, at);
             }
         }
         match self.topo.nodes[node].kind {
@@ -3469,5 +3656,323 @@ latency = "1ms"
         assert!(sim.fault_clear(Some(f_ge.id), MonoTime(30)).unwrap().changed);
         assert_eq!(sim.ports[0].cfg(), sim.ports[0].base_cfg());
         assert!(!sim.fault_clear(None, MonoTime(40)).unwrap().changed);
+    }
+
+    #[test]
+    fn pcap_tap_in_arrive_captures_post_impairment_and_handles_full_closed_and_idempotent_stop() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        use crate::pcap::PcapFrame;
+
+        struct MockSink {
+            frames: Arc<std::sync::Mutex<Vec<PcapFrame>>>,
+            budget: Arc<AtomicUsize>,
+            max_bytes: usize,
+            closed: Arc<AtomicBool>,
+            alloc_count: Arc<AtomicUsize>,
+        }
+        impl PcapSink for MockSink {
+            fn try_send_slice(
+                &mut self,
+                ts_sec: u32,
+                ts_usec: u32,
+                orig_len: u32,
+                payload: &[u8],
+            ) -> TapSend {
+                if self.closed.load(Ordering::Acquire) {
+                    return TapSend::Closed;
+                }
+                let len = payload.len();
+                let mut cur = self.budget.load(Ordering::Acquire);
+                loop {
+                    let Some(next) = cur.checked_add(len).filter(|&n| n <= self.max_bytes) else {
+                        return TapSend::Full;
+                    };
+                    match self.budget.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => cur = actual,
+                    }
+                }
+                self.alloc_count.fetch_add(1, Ordering::Relaxed);
+                self.frames.lock().unwrap().push(PcapFrame {
+                    ts_sec,
+                    ts_usec,
+                    orig_len,
+                    data: payload.to_vec(),
+                });
+                TapSend::Sent
+            }
+            fn is_closed(&self) -> bool {
+                self.closed.load(Ordering::Acquire)
+            }
+        }
+
+        let topo = Topology::parse_str(
+            "t.toml",
+            r#"
+seed = 1
+[profile.fast]
+bandwidth = "1Gbps"
+latency = "1ms"
+buffer = "64KB"
+ecn_k = "100B"
+mtu = 1500
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.1.2/24"
+[[node]]
+name = "s1"
+kind = "switch"
+[[node]]
+name = "b"
+kind = "machine"
+ip = "10.0.2.2/24"
+[[link]]
+between = ["a", "s1"]
+profile = "fast"
+[[link]]
+between = ["s1", "b"]
+profile = "fast"
+"#,
+        )
+        .unwrap();
+        let mut sim: Sim<()> = Sim::new(topo, 64 * 1024 * 1024);
+        let a_ip = sim.topo.machines[0].primary_ip();
+        let b_ip = sim.topo.machines[1].primary_ip();
+
+        let frames_a = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let budget_a = Arc::new(AtomicUsize::new(0));
+        let closed_a = Arc::new(AtomicBool::new(false));
+        let alloc_a = Arc::new(AtomicUsize::new(0));
+        let (tap_a, _, _) = sim
+            .pcap_start(
+                "a",
+                "s1",
+                None,
+                65535,
+                Box::new(MockSink {
+                    frames: Arc::clone(&frames_a),
+                    budget: Arc::clone(&budget_a),
+                    max_bytes: 100_000,
+                    closed: Arc::clone(&closed_a),
+                    alloc_count: Arc::clone(&alloc_a),
+                }),
+            )
+            .unwrap();
+
+        let frames_b = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (tap_b, _, _) = sim
+            .pcap_start(
+                "s1",
+                "b",
+                None,
+                65535,
+                Box::new(MockSink {
+                    frames: Arc::clone(&frames_b),
+                    budget: Arc::new(AtomicUsize::new(0)),
+                    max_bytes: 100_000,
+                    closed: Arc::new(AtomicBool::new(false)),
+                    alloc_count: Arc::new(AtomicUsize::new(0)),
+                }),
+            )
+            .unwrap();
+
+        // 1. ECN + duplicate + corrupt + reorder + TTL=1 -> captured on a->s1 (with TTL=1 before switch drop!),
+        //    and switch ICMP time-exceeded does NOT trigger tap on a->s1 (it traverses s1->a!).
+        let _ = sim
+            .fault_apply_with_ops(
+                FaultSpec::Duplicate {
+                    a: "a".into(),
+                    b: "s1".into(),
+                    index: None,
+                    dir: LinkDir::A2b,
+                    p: 1.0,
+                },
+                None,
+                MonoTime(0),
+                &mut NoopLifecycleOps,
+            )
+            .unwrap();
+        let mut p_ttl1 = make_udp(a_ip, b_ip, 1, b"ttl1");
+        p_ttl1[1] = 0b0000_0010; // ECT(0)
+        p_ttl1[10..12].copy_from_slice(&[0, 0]);
+        let c_ttl1 = checksum(&p_ttl1[..20]);
+        p_ttl1[10..12].copy_from_slice(&c_ttl1.to_be_bytes());
+        sim.enqueue_ingress(0, p_ttl1, MonoTime(100));
+        // Burst 2 packets so 2nd crosses ecn_k=100B
+        let mut p_ok = make_udp(a_ip, b_ip, 64, &[b'x'; 200]);
+        p_ok[1] = 0b0000_0010;
+        p_ok[10..12].copy_from_slice(&[0, 0]);
+        let c_ok = checksum(&p_ok[..20]);
+        p_ok[10..12].copy_from_slice(&c_ok.to_be_bytes());
+        sim.enqueue_ingress(0, p_ok, MonoTime(110));
+        // Oversized DF packet -> LocalDeliver ICMP frag-needed at ingress (MUST NOT appear on a->s1 tap)
+        let p_big = make_udp(a_ip, b_ip, 64, &[b'z'; 1600]);
+        sim.enqueue_ingress(0, p_big, MonoTime(120));
+        let delivered = drain_all(&mut sim);
+        assert!(delivered.iter().any(|(m, _, _)| *m == 0)); // LocalDeliver ICMP to a
+        let cap_a = frames_a.lock().unwrap().clone();
+        // 2x dup of p_ttl1 + 2x dup of p_ok = 4 frames on a->s1 (LocalDeliver ICMP excluded, ingress mtu excluded)
+        assert_eq!(cap_a.len(), 4);
+        assert_eq!(cap_a[0].data[8], 1); // TTL=1 captured before switch drops it
+        // p_ok arrived after ecn_k > 100B -> CE bits (0b11) set
+        assert_eq!(cap_a[2].data[1] & 0x03, 0x03);
+        let cap_b = frames_b.lock().unwrap().clone();
+        // p_ttl1 dropped at switch -> 0 frames for p_ttl1; p_ok forwarded (with dup = 2 frames) with TTL=63!
+        assert_eq!(cap_b.len(), 2);
+        assert_eq!(cap_b[0].data[8], 63);
+        let _ = sim.fault_clear(None, MonoTime(10_000_000));
+
+        // 2. Fragment + reorder capture on a->s1
+        let _ = sim
+            .fault_apply_with_ops(
+                FaultSpec::Reorder {
+                    a: "a".into(),
+                    b: "s1".into(),
+                    index: None,
+                    dir: LinkDir::A2b,
+                    p: 1.0,
+                    delay_ns: 5_000_000,
+                },
+                None,
+                MonoTime(20_000_000),
+                &mut NoopLifecycleOps,
+            )
+            .unwrap();
+        let mut frag1 = make_udp(a_ip, b_ip, 64, b"frag1");
+        frag1[6..8].copy_from_slice(&0x2000u16.to_be_bytes()); // MF=1
+        let c1 = checksum(&frag1[..20]);
+        frag1[10..12].copy_from_slice(&c1.to_be_bytes());
+        sim.enqueue_ingress(0, frag1, MonoTime(20_000_000));
+        let ing_frag = sim.pop_event().unwrap();
+        sim.process_item(ing_frag);
+        let _ = sim.fault_clear(None, MonoTime(20_000_100));
+        let p_fast = make_udp(a_ip, b_ip, 64, b"fast");
+        sim.enqueue_ingress(0, p_fast, MonoTime(20_000_200));
+        drain_all(&mut sim);
+        let cap_a2 = frames_a.lock().unwrap().clone();
+        assert_eq!(cap_a2.len(), 6);
+        // p_fast (28+4=32B) arrived before delayed frag1 (28+5=33B)
+        assert_eq!(cap_a2[4].orig_len, 32);
+        assert_eq!(cap_a2[5].orig_len, 33);
+
+        // 3. Stale-epoch arrival invalidated when link goes down in flight -> NOT captured
+        let before_stale = frames_a.lock().unwrap().len();
+        sim.enqueue_ingress(0, make_udp(a_ip, b_ip, 64, b"inflight"), MonoTime(30_000_000));
+        // Process Ingress only (pushes Arrive with old epoch)
+        let ing = sim.pop_event().unwrap();
+        sim.process_item(ing);
+        sim.fault_down("a", "s1", None, MonoTime(30_000_100)).unwrap();
+        drain_all(&mut sim);
+        assert_eq!(frames_a.lock().unwrap().len(), before_stale);
+        sim.fault_clear(None, MonoTime(40_000_000)).unwrap();
+
+        // 4. Destination crashed after arrival across s1->b: s1->b tap STILL captures it before drop_crashed!
+        let before_crash = frames_b.lock().unwrap().len();
+        sim.machine_state[1] = MachineState::Crashed;
+        sim.machine_epoch[1] += 1;
+        sim.enqueue_ingress(0, make_udp(a_ip, b_ip, 64, b"to_crashed"), MonoTime(50_000_000));
+        drain_all(&mut sim);
+        assert_eq!(frames_b.lock().unwrap().len(), before_crash + 1);
+        sim.machine_state[1] = MachineState::Running;
+
+        // 5. Full sink reserves 0 and allocates 0, increments pcap_dropped
+        let full_alloc = Arc::new(AtomicUsize::new(0));
+        let (tap_full, _, _) = sim
+            .pcap_start(
+                "a",
+                "s1",
+                None,
+                65535,
+                Box::new(MockSink {
+                    frames: Arc::new(std::sync::Mutex::new(Vec::new())),
+                    budget: Arc::new(AtomicUsize::new(0)),
+                    max_bytes: 10, // smaller than any IPv4 packet
+                    closed: Arc::new(AtomicBool::new(false)),
+                    alloc_count: Arc::clone(&full_alloc),
+                }),
+            )
+            .unwrap();
+        let drops_before = sim.pcap_dropped;
+        sim.enqueue_ingress(0, make_udp(a_ip, b_ip, 64, b"drop_full"), MonoTime(60_000_000));
+        drain_all(&mut sim);
+        assert_eq!(full_alloc.load(Ordering::Relaxed), 0);
+        assert_eq!(sim.pcap_dropped, drops_before + 1);
+        sim.pcap_stop(tap_full);
+
+        // 6. Idempotent pcap_stop + stale tap_id no-op + sweep closed taps before MAX_PCAP_TAPS
+        sim.pcap_stop(tap_a);
+        sim.pcap_stop(tap_a); // idempotent
+        sim.pcap_stop(tap_b);
+        assert_eq!(sim.active_pcap_taps(), 0);
+
+        let mut closed_flags = Vec::new();
+        for _ in 0..MAX_PCAP_TAPS {
+            let cf = Arc::new(AtomicBool::new(false));
+            closed_flags.push(Arc::clone(&cf));
+            sim.pcap_start(
+                "a",
+                "s1",
+                None,
+                65535,
+                Box::new(MockSink {
+                    frames: Arc::new(std::sync::Mutex::new(Vec::new())),
+                    budget: Arc::new(AtomicUsize::new(0)),
+                    max_bytes: 1024,
+                    closed: cf,
+                    alloc_count: Arc::new(AtomicUsize::new(0)),
+                }),
+            )
+            .unwrap();
+        }
+        // 17th fails while all 16 open
+        assert!(
+            sim.pcap_start(
+                "a",
+                "s1",
+                None,
+                65535,
+                Box::new(MockSink {
+                    frames: Arc::new(std::sync::Mutex::new(Vec::new())),
+                    budget: Arc::new(AtomicUsize::new(0)),
+                    max_bytes: 1024,
+                    closed: Arc::new(AtomicBool::new(false)),
+                    alloc_count: Arc::new(AtomicUsize::new(0)),
+                }),
+            )
+            .is_err()
+        );
+        // Mark all 16 closed without explicit pcap_stop; 17th sweeps them first and succeeds!
+        for cf in &closed_flags {
+            cf.store(true, Ordering::Release);
+        }
+        let (tap17, _, _) = sim
+            .pcap_start(
+                "a",
+                "s1",
+                None,
+                65535,
+                Box::new(MockSink {
+                    frames: Arc::new(std::sync::Mutex::new(Vec::new())),
+                    budget: Arc::new(AtomicUsize::new(0)),
+                    max_bytes: 1024,
+                    closed: Arc::new(AtomicBool::new(false)),
+                    alloc_count: Arc::new(AtomicUsize::new(0)),
+                }),
+            )
+            .unwrap();
+        // Stopping stale tap_a does NOT stop tap17
+        sim.pcap_stop(tap_a);
+        assert_eq!(sim.active_pcap_taps(), 1);
+        sim.pcap_stop(tap17);
+        assert_eq!(sim.active_pcap_taps(), 0);
     }
 }
