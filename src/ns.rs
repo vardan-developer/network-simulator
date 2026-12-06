@@ -20,6 +20,8 @@ pub(crate) struct Config {
     pub no_cgroup: bool,
     pub gui_port: Option<u16>,
     pub no_gui: bool,
+    pub metrics_port: Option<u16>,
+    pub events_log: Option<PathBuf>,
 }
 
 /// One simulated machine: its per-NIC TUNs plus the namespaces its programs must join.
@@ -151,6 +153,12 @@ impl Drop for SimCleanup {
                 if let Err(e) = remove_tree_nofollow(&machines_dir) {
                     if e.kind() != ErrorKind::NotFound {
                         eprintln!("netsim: warning: cannot remove {}: {e}", machines_dir.display());
+                    }
+                }
+                let services_dir = rd.join("services");
+                if let Err(e) = remove_tree_nofollow(&services_dir) {
+                    if e.kind() != ErrorKind::NotFound {
+                        eprintln!("netsim: warning: cannot remove {}: {e}", services_dir.display());
                     }
                 }
                 let _ = std::fs::remove_file(rd.join("hosts"));
@@ -1255,8 +1263,9 @@ fn needed_fds_for_up(
     limits: &Limits,
     machines: usize,
     total_nics: usize,
-    no_gui: bool,
+    http_disabled: bool,
     gw_max_flows: Option<usize>,
+    services: usize,
 ) -> crate::Res<(usize, libc::rlim_t)> {
     let open = std::fs::read_dir("/proc/self/fd")
         .map_err(|e| format!("/proc/self/fd: {e}"))?
@@ -1267,8 +1276,9 @@ fn needed_fds_for_up(
         total_nics,
         limits.max_clients,
         limits.max_http_conns,
-        no_gui,
+        http_disabled,
         gw_max_flows,
+        services,
     );
     let needed_rlim = libc::rlim_t::try_from(needed)
         .map_err(|_| format!("needed fd count {needed} overflows rlim_t"))?;
@@ -1279,10 +1289,12 @@ fn check_fd_hard_limit(
     limits: &Limits,
     machines: usize,
     total_nics: usize,
-    no_gui: bool,
+    http_disabled: bool,
     gw_max_flows: Option<usize>,
+    services: usize,
 ) -> crate::Res<()> {
-    let (needed, needed_rlim) = needed_fds_for_up(limits, machines, total_nics, no_gui, gw_max_flows)?;
+    let (needed, needed_rlim) =
+        needed_fds_for_up(limits, machines, total_nics, http_disabled, gw_max_flows, services)?;
     let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } != 0 {
         return Err(format!("getrlimit(RLIMIT_NOFILE): {}", io_err(&std::io::Error::last_os_error())));
@@ -1310,17 +1322,19 @@ fn ensure_fd_limit(
     limits: &Limits,
     machines: usize,
     total_nics: usize,
-    no_gui: bool,
+    http_disabled: bool,
     gw_max_flows: Option<usize>,
+    services: usize,
 ) -> crate::Res<()> {
-    let (_needed, needed_rlim) = needed_fds_for_up(limits, machines, total_nics, no_gui, gw_max_flows)?;
+    let (_needed, needed_rlim) =
+        needed_fds_for_up(limits, machines, total_nics, http_disabled, gw_max_flows, services)?;
     let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } != 0 {
         return Err(format!("getrlimit(RLIMIT_NOFILE): {}", io_err(&std::io::Error::last_os_error())));
     }
     if needed_rlim > rlim.rlim_cur {
         if rlim.rlim_max != libc::RLIM_INFINITY && needed_rlim > rlim.rlim_max {
-            check_fd_hard_limit(limits, machines, total_nics, no_gui, gw_max_flows)?;
+            check_fd_hard_limit(limits, machines, total_nics, http_disabled, gw_max_flows, services)?;
         }
         let old_cur = rlim.rlim_cur;
         rlim.rlim_cur = needed_rlim;
@@ -1446,6 +1460,8 @@ fn cgroup_scope() -> std::io::Result<PathBuf> {
 
 pub(crate) fn up(cfg: Config) -> crate::Res<()> {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+    let orig_cwd = std::env::current_dir().ok();
+    let http_disabled = cfg.no_gui && cfg.metrics_port.is_none();
     let gw_max_flows = cfg.topo.gateways.first().map(|g| g.max_flows);
     let needs_limits = cfg
         .topo
@@ -1462,8 +1478,9 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
         &cfg.topo.limits,
         cfg.topo.machines.len(),
         cfg.topo.total_nics,
-        cfg.no_gui,
+        http_disabled,
         gw_max_flows,
+        cfg.topo.services.len(),
     )?;
     check_ns_limits(cfg.topo.machines.len(), cfg.topo.gateways.len())?;
 
@@ -1501,8 +1518,9 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
         &cfg.topo.limits,
         cfg.topo.machines.len(),
         cfg.topo.total_nics,
-        cfg.no_gui,
+        http_disabled,
         gw_max_flows,
+        cfg.topo.services.len(),
     )?;
 
     let mut cg = SimCleanup::new();
@@ -1520,8 +1538,21 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
         return Err(format!("signalfd: {}", io_err(&std::io::Error::last_os_error())));
     }
     cg.sig_fd = sig_fd;
+    let effective_events_log = cfg
+        .events_log
+        .clone()
+        .or_else(|| cfg.topo.events_log.as_ref().map(PathBuf::from));
+    let events_file = effective_events_log
+        .as_deref()
+        .map(crate::events::open_events_log)
+        .transpose()?;
     let gui_listener = crate::gui::server::bind_gui_listener(cfg.gui_port, cfg.no_gui)?;
     let bound_gui_port = gui_listener.as_ref().map(|(_, p)| *p);
+    let metrics_listener = match (cfg.no_gui, cfg.metrics_port) {
+        (true, Some(p)) => Some(crate::gui::server::bind_metrics_listener(p)?),
+        _ => None,
+    };
+    let bound_metrics_port = metrics_listener.as_ref().map(|(_, p)| *p);
     let rid = run_id().map_err(|e| format!("/dev/urandom: {e}"))?;
 
     let (orig_uid, orig_gid) = (unsafe { libc::geteuid() }, unsafe { libc::getegid() });
@@ -1669,6 +1700,33 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
     let machines = ParallelMachines(setup_machines_parallel(&cfg.topo.machines, sig_fd)?);
 
     let ctrl_efd = eventfd()?;
+    let wall_offset_ns = crate::events::calibrate_wall_offset_ns();
+    let (event_bus, event_writer) = crate::events::EventBus::new(
+        cfg.topo.sim.clone(),
+        rid.clone(),
+        wall_offset_ns,
+        events_file,
+    );
+    let init_services: Vec<crate::service::ServiceRuntimeInfo> = cfg
+        .topo
+        .services
+        .iter()
+        .map(|s| crate::service::ServiceRuntimeInfo {
+            name: s.name.clone(),
+            machine: s.machine.clone(),
+            state: crate::service::ServiceState::Starting,
+            ready: false,
+            pid: None,
+            restarts: 0,
+            last_exit_code: None,
+            log_path: run_dir
+                .join("services")
+                .join(format!("{}.log", s.name))
+                .display()
+                .to_string(),
+        })
+        .collect();
+    let service_shared = crate::service::ServiceSharedState::new(init_services);
     let topo_json = gui_listener.as_ref().map(|_| {
         std::sync::Arc::new(crate::gui::TopologyJson::from_topology(
             &cfg.topo,
@@ -1684,14 +1742,20 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     let (req_tx, req_rx) = std::sync::mpsc::channel();
+    let req_tx_sup = req_tx.clone();
+    let svc_shared_ctrl = service_shared.clone();
+    let eb_ctrl = Arc::clone(&event_bus);
     let ctrl = match std::thread::Builder::new().name("control".into()).spawn(move || {
         crate::control::serve(
             listen_fd,
             gui_listener,
+            metrics_listener,
             shutdown_rx,
             ctrl_efd,
             req_tx,
             topo_json,
+            svc_shared_ctrl,
+            eb_ctrl,
             ctrl_limits,
             ready_tx,
         )
@@ -1699,6 +1763,11 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
         Ok(h) => h,
         Err(e) => {
             unsafe { libc::close(ctrl_efd) };
+            let _ = event_bus.finish_and_join(
+                event_writer,
+                crate::events::mono_now(),
+                serde_json::json!({ "ok": false, "error": "control thread spawn failed" }),
+            );
             return Err(format!("control thread: {e}"));
         }
     };
@@ -1708,12 +1777,22 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
             let _ = shutdown_tx.send(true);
             let _ = ctrl.join();
             unsafe { libc::close(ctrl_efd) };
+            let _ = event_bus.finish_and_join(
+                event_writer,
+                crate::events::mono_now(),
+                serde_json::json!({ "ok": false, "error": &e }),
+            );
             return Err(e);
         }
         Err(_) => {
             let _ = shutdown_tx.send(true);
             let _ = ctrl.join();
             unsafe { libc::close(ctrl_efd) };
+            let _ = event_bus.finish_and_join(
+                event_writer,
+                crate::events::mono_now(),
+                serde_json::json!({ "ok": false, "error": "control thread exited during startup" }),
+            );
             return Err("control thread exited during startup".into());
         }
     }
@@ -1722,9 +1801,13 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
         Some(p) => format!("http://127.0.0.1:{p}"),
         None => "disabled".to_string(),
     };
+    let metrics_suffix = match (bound_gui_port, bound_metrics_port) {
+        (None, Some(mp)) => format!(", metrics=http://127.0.0.1:{mp}/metrics"),
+        _ => String::new(),
+    };
     let ready_banner = if cfg.topo.legacy_banner {
         format!(
-            "netsim: sim \"{}\" up (run_id={}, a={}, b={}, bw={}, delay={}, mtu={}, link_mtu={}, cgroup={}, gui={})",
+            "netsim: sim \"{}\" up (run_id={}, a={}, b={}, bw={}, delay={}, mtu={}, link_mtu={}, cgroup={}, gui={}{})",
             cfg.topo.sim,
             rid,
             fmt_ip(cfg.topo.machines[0].primary_ip()),
@@ -1734,18 +1817,20 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
             cfg.topo.machines[0].nics[0].mtu,
             cfg.topo.ports[0].cfg.mtu,
             if cgroup.is_some() { "enabled" } else { "disabled" },
-            gui_str
+            gui_str,
+            metrics_suffix
         )
     } else {
         format!(
-            "netsim: sim \"{}\" up (run_id={}, machines={}, switches={}, links={}, cgroup={}, gui={})",
+            "netsim: sim \"{}\" up (run_id={}, machines={}, switches={}, links={}, cgroup={}, gui={}{})",
             cfg.topo.sim,
             rid,
             cfg.topo.machines.len(),
             cfg.topo.switches.len(),
             cfg.topo.link_count,
             if cgroup.is_some() { "enabled" } else { "disabled" },
-            gui_str
+            gui_str,
+            metrics_suffix
         )
     };
 
@@ -1753,6 +1838,11 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
         let _ = shutdown_tx.send(true);
         let _ = ctrl.join();
         unsafe { libc::close(ctrl_efd) };
+        let _ = event_bus.finish_and_join(
+            event_writer,
+            crate::events::mono_now(),
+            serde_json::json!({ "ok": false, "error": "interrupted during startup" }),
+        );
         return Err("interrupted during startup".into());
     }
 
@@ -1788,11 +1878,53 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
                 let _ = shutdown_tx.send(true);
                 let _ = ctrl.join();
                 unsafe { libc::close(ctrl_efd) };
+                let _ = event_bus.finish_and_join(
+                    event_writer,
+                    crate::events::mono_now(),
+                    serde_json::json!({ "ok": false, "error": &e }),
+                );
                 return Err(e);
             }
         }
     }
     let gateways = std::mem::take(&mut gw_guard.0);
+
+    let (machine_watch_tx, machine_watch_rx) = tokio::sync::watch::channel(Vec::new());
+    let sup_wake = crate::service::linux::SupervisorWake::new();
+    let (engine_ready_tx, engine_ready_rx) = std::sync::mpsc::sync_channel(1);
+
+    let mut service_sup = if !cfg.topo.services.is_empty() {
+        match crate::service::linux::spawn_service_supervisor(
+            cfg.topo.services.clone(),
+            rid.clone(),
+            run_dir.clone(),
+            orig_cwd,
+            req_tx_sup,
+            ctrl_efd,
+            machine_watch_rx,
+            Arc::clone(&sup_wake),
+            engine_ready_rx,
+            service_shared.clone(),
+            Arc::clone(&event_bus),
+        ) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                drop(gateways);
+                let _ = shutdown_tx.send(true);
+                let _ = ctrl.join();
+                unsafe { libc::close(ctrl_efd) };
+                let _ = event_bus.finish_and_join(
+                    event_writer,
+                    crate::events::mono_now(),
+                    serde_json::json!({ "ok": false, "error": &e }),
+                );
+                return Err(e);
+            }
+        }
+    } else {
+        drop(engine_ready_rx);
+        None
+    };
 
     let user_fd = cg.user_ns.as_ref().map(|f| f.as_raw_fd()).unwrap_or(-1);
 
@@ -1806,21 +1938,43 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
             max_inflight_bytes: cfg.max_inflight_bytes,
             run_id: rid,
             gui_port: bound_gui_port,
+            metrics_port: bound_metrics_port,
             cgroup_dir: cgroup,
             cgroup_controllers,
             gateways,
             run_dir: run_dir.clone(),
             ready_banner,
+            event_bus: Arc::clone(&event_bus),
+            service_shared,
+            machine_watch_tx,
+            sup_wake,
+            engine_ready_tx,
         },
         req_rx,
     );
 
+    if let Some(mut sup) = service_sup.take() {
+        sup.shutdown_and_join();
+    }
     let _ = shutdown_tx.send(true);
     let _ = ctrl.join();
     unsafe {
         libc::close(ctrl_efd);
     }
-    res
+    let ev_res = event_bus.finish_and_join(
+        event_writer,
+        crate::events::mono_now(),
+        serde_json::json!({ "ok": res.is_ok(), "error": res.as_ref().err() }),
+    );
+    match (res, ev_res) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(e)) => Err(e),
+        (Err(e), Ok(())) => Err(e),
+        (Err(e), Err(ev_e)) => {
+            eprintln!("netsim: warning: {ev_e}");
+            Err(e)
+        }
+    }
 }
 
 fn eventfd() -> crate::Res<i32> {

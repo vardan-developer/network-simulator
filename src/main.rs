@@ -3,9 +3,11 @@ mod control;
 mod doctor;
 #[cfg(target_os = "linux")]
 mod engine;
+mod events;
 #[cfg(any(target_os = "linux", test))]
 mod gateway;
 mod gui;
+mod metrics;
 #[cfg(any(target_os = "linux", test))]
 mod netlink;
 #[cfg(target_os = "linux")]
@@ -15,6 +17,7 @@ mod pcap;
 mod port;
 mod route;
 mod scenario;
+mod service;
 mod sim;
 mod topo;
 
@@ -103,15 +106,39 @@ enum Cmd {
         /// Disable the embedded HTTP/SSE GUI server.
         #[arg(long)]
         no_gui: bool,
+        /// TCP port on 127.0.0.1 for headless Prometheus /metrics (requires --no-gui).
+        #[arg(long, value_name = "port")]
+        metrics_port: Option<u16>,
+        /// Write structured JSONL simulation events to this regular file.
+        #[arg(long, value_name = "path")]
+        events_log: Option<PathBuf>,
     },
     /// Run a command on a machine.
     Exec {
         #[arg(long, value_name = "name")]
         sim: Option<String>,
+        /// Working directory inside the machine namespaces (applied after private mounts).
+        #[arg(long, value_name = "path")]
+        workdir: Option<String>,
         machine: String,
         /// Command to exec.
         #[arg(trailing_var_arg = true, required = true)]
         cmd: Vec<String>,
+    },
+    /// List declarative services and their status.
+    Services {
+        #[arg(long, value_name = "name")]
+        sim: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print logs from a declarative service.
+    Logs {
+        #[arg(long, value_name = "name")]
+        sim: Option<String>,
+        service: String,
+        #[arg(long, default_value_t = 100, value_name = "n")]
+        tail: usize,
     },
     /// Print engine stats.
     Stats {
@@ -184,6 +211,11 @@ enum Cmd {
         mode: String,
         addr: Option<String>,
         arg: Option<u64>,
+    },
+    #[command(hide = true, name = "__service-exec")]
+    ServiceExec {
+        #[arg(long)]
+        fd: i32,
     },
 }
 
@@ -466,12 +498,26 @@ fn run(cmd: Cmd) -> Res<()> {
             no_cgroup,
             gui_port,
             no_gui,
+            metrics_port,
+            events_log,
         } => {
             if no_gui && gui_port.is_some() {
                 return Err("--no-gui and --gui-port cannot be used together".into());
             }
             if gui_port == Some(0) {
                 return Err("--gui-port must be 1..=65535, got 0".into());
+            }
+            if metrics_port == Some(0) {
+                return Err("--metrics-port must be 1..=65535, got 0".into());
+            }
+            if metrics_port.is_some() && !no_gui {
+                return Err("--metrics-port requires --no-gui (GET /metrics is already served on --gui-port when GUI is enabled)".into());
+            }
+            if let Some(ref p) = events_log {
+                let raw = p.as_os_str().as_encoded_bytes();
+                if raw.is_empty() || raw.contains(&0) {
+                    return Err("--events-log must be a non-empty path without NUL bytes".into());
+                }
             }
             let (mut topo, delay_s, bw_s) = if let Some(path) = topo_path {
                 let forbidden: [(&str, bool); 20] = [
@@ -630,22 +676,51 @@ fn run(cmd: Cmd) -> Res<()> {
                     no_cgroup,
                     gui_port: effective_gui_port,
                     no_gui,
+                    metrics_port,
+                    events_log,
                 })
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = (topo, delay_s, bw_s, effective_max_inflight_bytes, no_cgroup, effective_gui_port);
+                let _ = (topo, delay_s, bw_s, effective_max_inflight_bytes, no_cgroup, effective_gui_port, metrics_port, events_log);
                 Err("netsim runtime is only supported on Linux".into())
             }
         }
-        Cmd::Exec { sim, machine, cmd } => {
+        Cmd::Exec { sim, workdir, machine, cmd } => {
+            if let Some(ref wd) = workdir {
+                if wd.is_empty() || wd.contains('\0') {
+                    return Err("--workdir must be non-empty without NUL bytes".into());
+                }
+            }
             #[cfg(target_os = "linux")]
             {
-                control::exec_client(sim.as_deref(), &machine, cmd)
+                control::exec_client(sim.as_deref(), &machine, workdir.as_deref(), cmd)
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = (sim, machine, cmd);
+                let _ = (sim, workdir, machine, cmd);
+                Err("netsim runtime is only supported on Linux".into())
+            }
+        }
+        Cmd::Services { sim, json } => {
+            #[cfg(target_os = "linux")]
+            {
+                control::services_client(sim.as_deref(), json)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (sim, json);
+                Err("netsim runtime is only supported on Linux".into())
+            }
+        }
+        Cmd::Logs { sim, service, tail } => {
+            #[cfg(target_os = "linux")]
+            {
+                control::logs_client(sim.as_deref(), &service, tail)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (sim, service, tail);
                 Err("netsim runtime is only supported on Linux".into())
             }
         }
@@ -997,6 +1072,17 @@ fn run(cmd: Cmd) -> Res<()> {
         Cmd::DoctorCgroupProbe => doctor::cgroup_probe_main(),
         Cmd::DoctorBenchWorker { mode, addr, arg } => {
             doctor::bench_worker_main(&mode, addr.as_deref(), arg)
+        }
+        Cmd::ServiceExec { fd } => {
+            #[cfg(target_os = "linux")]
+            {
+                service::linux::service_exec_helper(fd)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = fd;
+                Err("netsim runtime is only supported on Linux".into())
+            }
         }
     }
 }

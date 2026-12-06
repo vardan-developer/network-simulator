@@ -20,6 +20,7 @@ pub(crate) const MAX_NODES: usize = 4_096;
 pub(crate) const MAX_SWITCHES: usize = 512;
 pub(crate) const MAX_LINKS: usize = 16_384;
 pub(crate) const MAX_ROUTE_ENTRIES: usize = 262_144;
+pub const MAX_SERVICES: usize = 256;
 pub(crate) const DEFAULT_MAX_INFLIGHT_BYTES: u64 = 67_108_864; // 64 MiB
 pub(crate) const DEFAULT_MAX_INFLIGHT_PKTS: u64 = 65_536;
 pub(crate) const DEFAULT_MAX_ACTIVE_FAULTS: usize = 4_096;
@@ -79,14 +80,22 @@ pub(crate) fn compute_needed_fds(
     total_nics: usize,
     max_clients: usize,
     max_http_conns: usize,
-    no_gui: bool,
+    http_disabled: bool,
     gw_max_flows: Option<usize>,
+    services: usize,
 ) -> usize {
-    let gui_fds = if no_gui { 0 } else { max_http_conns };
+    let gui_fds = if http_disabled { 0 } else { max_http_conns.saturating_add(16) };
     let gw_fds = gw_max_flows.map_or(0, |mf| 16usize.saturating_add(mf.saturating_mul(2)));
+    let svc_fds = if services == 0 {
+        0
+    } else {
+        services.min(16).saturating_mul(4).saturating_add(services)
+    };
     // Persistent FDs: 2/machine (netns, utsns) + 1/NIC (tun)
     // + 4 fds/control client (1 unix socket + up to 3 temp dup'd ns fds on exec_attach)
-    // + gui_fds (HTTP/SSE sockets) + gw_fds (gateway netns, tun_gw, listener, and flow sockets)
+    // + gui_fds (HTTP/SSE/metrics sockets + 16 listener/metrics headroom)
+    // + gw_fds (gateway netns, tun_gw, listener, and flow sockets)
+    // + svc_fds (bounded active supervisor launch sockets + per-service log FDs)
     // + 128 runtime reserve: covers fixed startup FDs (listen_fd, gui_listener, lock_fd,
     //   sig_fd, user_ns, cancel_efd = ~6), up to 16 parallel setup workers * 2 transient FDs
     //   each (netlink socket + if_nametoindex/sysctl FD = <= 32, ~38 peak during setup),
@@ -96,6 +105,7 @@ pub(crate) fn compute_needed_fds(
         .saturating_add(max_clients.saturating_mul(4))
         .saturating_add(gui_fds)
         .saturating_add(gw_fds)
+        .saturating_add(svc_fds)
         .saturating_add(128)
 }
 
@@ -243,6 +253,40 @@ pub enum LinkDir {
     B2a,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RestartPolicy {
+    #[default]
+    Never,
+    OnFailure,
+    Always,
+}
+
+impl RestartPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RestartPolicy::Never => "never",
+            RestartPolicy::OnFailure => "on-failure",
+            RestartPolicy::Always => "always",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceSpec {
+    pub name: String,
+    pub machine: String,
+    pub machine_id: usize,
+    pub cmd: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub workdir: Option<String>,
+    pub restart: RestartPolicy,
+    pub restart_delay_ns: u64,
+    pub start_after_ns: u64,
+    pub ready_tcp: Option<u16>,
+    pub ready_timeout_ns: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Topology {
     pub sim: String,
@@ -252,6 +296,7 @@ pub struct Topology {
     pub reconverge_ns: u64,
     #[allow(dead_code)]
     pub gui_port: Option<u16>,
+    pub events_log: Option<String>,
     pub dns_machine: Option<usize>,
     pub subuid: SubuidMode,
     pub legacy_banner: bool,
@@ -263,6 +308,7 @@ pub struct Topology {
     pub gateways: Vec<GatewaySpec>,
     pub ports: Vec<PortSpec>,
     pub links: Vec<LinkSpec>,
+    pub services: Vec<ServiceSpec>,
     pub link_count: usize,
     pub total_nics: usize,
     pub tun_owner: Vec<(usize, usize)>,
@@ -369,6 +415,7 @@ impl Topology {
             spin_ns,
             reconverge_ns: 50_000_000,
             gui_port: None,
+            events_log: None,
             dns_machine: None,
             subuid: SubuidMode::Off,
             legacy_banner: true,
@@ -404,6 +451,7 @@ impl Topology {
                 port_ba: 1,
                 parallel_idx: None,
             }],
+            services: Vec::new(),
             link_count: 1,
             total_nics: 2,
             tun_owner: vec![(0, 0), (1, 0)],
@@ -624,6 +672,7 @@ struct TopoRaw {
     dns: Option<Spanned<String>>,
     reconverge: Option<Spanned<Scalar>>,
     gui_port: Option<Spanned<u16>>,
+    events_log: Option<Spanned<String>>,
     ips: Option<Spanned<String>>,
     private_dirs: Option<Spanned<bool>>,
     subuid: Option<Spanned<SubuidRaw>>,
@@ -636,6 +685,23 @@ struct TopoRaw {
     node: Vec<Spanned<NodeRaw>>,
     #[serde(default)]
     link: Vec<Spanned<LinkRaw>>,
+    #[serde(default)]
+    service: Vec<Spanned<ServiceRaw>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceRaw {
+    name: Option<Spanned<String>>,
+    machine: Option<Spanned<String>>,
+    cmd: Option<Spanned<Vec<Spanned<String>>>>,
+    env: Option<Spanned<BTreeMap<String, Spanned<String>>>>,
+    workdir: Option<Spanned<String>>,
+    restart: Option<Spanned<String>>,
+    restart_delay: Option<Spanned<Scalar>>,
+    start_after: Option<Spanned<Scalar>>,
+    ready_tcp: Option<Spanned<i64>>,
+    ready_timeout: Option<Spanned<Scalar>>,
 }
 
 #[derive(Deserialize)]
@@ -1473,6 +1539,17 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
             let p = sp.into_inner();
             if p == 0 {
                 return Err(at_err(file, src, start, "gui_port must be 1..=65535, got 0"));
+            }
+            Some(p)
+        }
+        None => None,
+    };
+    let events_log = match raw.events_log {
+        Some(sp) => {
+            let start = sp.span().start;
+            let p = sp.into_inner();
+            if p.is_empty() || p.contains('\0') {
+                return Err(at_err(file, src, start, "events_log must be a non-empty path without NUL bytes"));
             }
             Some(p)
         }
@@ -2884,6 +2961,220 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
     }
     let total_nics = tun_owner.len();
 
+    if raw.service.len() > MAX_SERVICES {
+        return Err(at_err(
+            file,
+            src,
+            raw.service[MAX_SERVICES].span().start,
+            &format!("too many [[service]] entries ({}), max is {MAX_SERVICES}", raw.service.len()),
+        ));
+    }
+    let mut services = Vec::with_capacity(raw.service.len());
+    let mut seen_service_names: HashMap<String, usize> = HashMap::with_capacity(raw.service.len());
+    for sp_svc in raw.service {
+        let svc_start = sp_svc.span().start;
+        let sr = sp_svc.into_inner();
+        let name_sp = sr.name.ok_or_else(|| at_err(file, src, svc_start, "service is missing 'name'"))?;
+        let name_start = name_sp.span().start;
+        let name = name_sp.into_inner();
+        if !valid_service_name(&name) {
+            return Err(at_err(
+                file,
+                src,
+                name_start,
+                &format!("invalid service name '{name}' (must be 1..=63 chars of [A-Za-z0-9._-], not '.' or '..')"),
+            ));
+        }
+        let lower_name = name.to_ascii_lowercase();
+        if let Some(&prev) = seen_service_names.get(&lower_name) {
+            return Err(at_err(
+                file,
+                src,
+                name_start,
+                &format!("duplicate service name '{name}' (case-insensitive match with line {})", line_at(src, prev)),
+            ));
+        }
+        seen_service_names.insert(lower_name, name_start);
+
+        let mach_sp = sr.machine.ok_or_else(|| at_err(file, src, svc_start, &format!("service '{name}' is missing 'machine'")))?;
+        let mach_start = mach_sp.span().start;
+        let machine = mach_sp.into_inner();
+        let &nid = node_by_name.get(&machine).ok_or_else(|| {
+            at_err(file, src, mach_start, &format!("service '{name}' references unknown machine '{machine}'"))
+        })?;
+        let machine_id = match nodes[nid].kind {
+            NodeKind::Machine(mid) => mid,
+            NodeKind::Switch(_) | NodeKind::Gateway(_) => {
+                return Err(at_err(
+                    file,
+                    src,
+                    mach_start,
+                    &format!("service '{name}' target '{machine}' must be a machine"),
+                ));
+            }
+        };
+
+        let cmd_sp = sr.cmd.ok_or_else(|| at_err(file, src, svc_start, &format!("service '{name}' is missing 'cmd'")))?;
+        let cmd_start = cmd_sp.span().start;
+        let raw_cmd = cmd_sp.into_inner();
+        if raw_cmd.is_empty() {
+            return Err(at_err(file, src, cmd_start, &format!("service '{name}' cmd cannot be empty")));
+        }
+        let mut cmd = Vec::with_capacity(raw_cmd.len());
+        for (idx, arg_sp) in raw_cmd.into_iter().enumerate() {
+            let arg_start = arg_sp.span().start;
+            let arg = arg_sp.into_inner();
+            if idx == 0 && arg.is_empty() {
+                return Err(at_err(file, src, arg_start, &format!("service '{name}' cmd[0] cannot be empty")));
+            }
+            if arg.contains('\0') {
+                return Err(at_err(file, src, arg_start, &format!("service '{name}' cmd[{idx}] contains NUL byte")));
+            }
+            cmd.push(arg);
+        }
+
+        let mut env = BTreeMap::new();
+        if let Some(env_sp) = sr.env {
+            let env_start = env_sp.span().start;
+            for (k, v_sp) in env_sp.into_inner() {
+                let v_start = v_sp.span().start;
+                let v = v_sp.into_inner();
+                if k.is_empty() || k.contains('=') || k.contains('\0') {
+                    return Err(at_err(
+                        file,
+                        src,
+                        env_start,
+                        &format!("service '{name}' has invalid env key '{k}'"),
+                    ));
+                }
+                if v.contains('\0') {
+                    return Err(at_err(
+                        file,
+                        src,
+                        v_start,
+                        &format!("service '{name}' env '{k}' contains NUL byte"),
+                    ));
+                }
+                env.insert(k, v);
+            }
+        }
+
+        let workdir = match sr.workdir {
+            Some(sp) => {
+                let wd_start = sp.span().start;
+                let wd = sp.into_inner();
+                if wd.is_empty() || wd.contains('\0') {
+                    return Err(at_err(
+                        file,
+                        src,
+                        wd_start,
+                        &format!("service '{name}' workdir must be non-empty without NUL bytes"),
+                    ));
+                }
+                Some(wd)
+            }
+            None => None,
+        };
+
+        let restart = match sr.restart {
+            Some(sp) => {
+                let r_start = sp.span().start;
+                match sp.get_ref().as_str() {
+                    "never" => RestartPolicy::Never,
+                    "on-failure" => RestartPolicy::OnFailure,
+                    "always" => RestartPolicy::Always,
+                    other => {
+                        return Err(at_err(
+                            file,
+                            src,
+                            r_start,
+                            &format!("service '{name}' restart must be 'never', 'on-failure', or 'always', got '{other}'"),
+                        ));
+                    }
+                }
+            }
+            None => RestartPolicy::Never,
+        };
+
+        let restart_delay_ns = match sr.restart_delay {
+            Some(sp) => {
+                let d = parse_duration(&sp.get_ref().as_str()).map_err(|e| at_err(file, src, sp.span().start, &e))?;
+                if !(50_000_000..=60_000_000_000).contains(&d) {
+                    return Err(at_err(
+                        file,
+                        src,
+                        sp.span().start,
+                        &format!("service '{name}' restart_delay must be 50ms..=60s"),
+                    ));
+                }
+                d
+            }
+            None => 500_000_000,
+        };
+
+        let start_after_ns = match sr.start_after {
+            Some(sp) => {
+                let d = parse_duration(&sp.get_ref().as_str()).map_err(|e| at_err(file, src, sp.span().start, &e))?;
+                if d > 300_000_000_000 {
+                    return Err(at_err(
+                        file,
+                        src,
+                        sp.span().start,
+                        &format!("service '{name}' start_after must be 0s..=300s"),
+                    ));
+                }
+                d
+            }
+            None => 0,
+        };
+
+        let ready_tcp = match sr.ready_tcp {
+            Some(sp) => {
+                let v = *sp.get_ref();
+                if !(1..=65535).contains(&v) {
+                    return Err(at_err(
+                        file,
+                        src,
+                        sp.span().start,
+                        &format!("service '{name}' ready_tcp must be 1..=65535, got {v}"),
+                    ));
+                }
+                Some(v as u16)
+            }
+            None => None,
+        };
+
+        let ready_timeout_ns = match sr.ready_timeout {
+            Some(sp) => {
+                let d = parse_duration(&sp.get_ref().as_str()).map_err(|e| at_err(file, src, sp.span().start, &e))?;
+                if !(100_000_000..=300_000_000_000).contains(&d) {
+                    return Err(at_err(
+                        file,
+                        src,
+                        sp.span().start,
+                        &format!("service '{name}' ready_timeout must be 100ms..=300s"),
+                    ));
+                }
+                d
+            }
+            None => 10_000_000_000,
+        };
+
+        services.push(ServiceSpec {
+            name,
+            machine,
+            machine_id,
+            cmd,
+            env,
+            workdir,
+            restart,
+            restart_delay_ns,
+            start_after_ns,
+            ready_tcp,
+            ready_timeout_ns,
+        });
+    }
+
     Ok(Topology {
         sim,
         seed,
@@ -2891,6 +3182,7 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         spin_ns,
         reconverge_ns,
         gui_port,
+        events_log,
         dns_machine,
         subuid,
         legacy_banner: false,
@@ -2902,6 +3194,7 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         gateways,
         ports,
         links,
+        services,
         link_count,
         total_nics,
         tun_owner,
@@ -3296,6 +3589,14 @@ pub(crate) fn fmt_ip(ip: [u8; 4]) -> String {
 pub(crate) fn valid_sim(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 32
+        && name != "."
+        && name != ".."
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+pub(crate) fn valid_service_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
         && name != "."
         && name != ".."
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
@@ -4408,7 +4709,7 @@ between = ["fw:wan", "dc.leaf-1"]
         assert_eq!(fw.nics[2].mtu, 1500);
         assert_eq!(topo.total_nics, 1 + 3);
         assert_eq!(topo.tun_owner.len(), 4);
-        assert_eq!(compute_needed_fds(16, 2, topo.total_nics, 64, 64, false, None), 16 + 4 + 4 + 256 + 64 + 128);
+        assert_eq!(compute_needed_fds(16, 2, topo.total_nics, 64, 64, false, None, 0), 16 + 4 + 4 + 256 + 64 + 16 + 128);
 
         // Scope-link routes (gw == None) sorted BEFORE gateway routes
         let first_gw = fw.routes.iter().position(|r| r.gw.is_some()).unwrap();
@@ -4831,5 +5132,71 @@ kind = "machine"
         assert!(coll_hosts.contains("10.0.0.254 host.netsim"));
         assert!(!coll_hosts.contains("10.0.0.1 host.netsim"));
         assert!(parse_err("[[node]]\nname = \"gw\"\nkind = \"gateway\"\n[[node]]\nname = \"a\"\nkind = \"machine\"\nip = \"10.0.0.1/24\"\n[[link]]\nbetween = [\"a\", \"gw:eth0\"]\n").contains("NIC"));
+    }
+
+    #[test]
+    fn services_and_events_log_parsing_and_validation() {
+        let base_nodes = r#"
+events_log = "/tmp/netsim-events.jsonl"
+
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.0.1/24"
+
+[[node]]
+name = "sw"
+kind = "switch"
+"#;
+        let ok_toml = format!(
+            "{base_nodes}\n{}",
+            r#"
+[[service]]
+name = "api"
+machine = "a"
+cmd = ["python3", "-m", "http.server", "8080"]
+env = { PORT = "8080", MODE = "prod" }
+workdir = "/tmp"
+restart = "always"
+restart_delay = "200ms"
+start_after = "1s"
+ready_tcp = 8080
+ready_timeout = "5s"
+"#
+        );
+        let t = Topology::parse_str("svc.toml", &ok_toml).unwrap();
+        assert_eq!(t.events_log.as_deref(), Some("/tmp/netsim-events.jsonl"));
+        assert_eq!(t.services.len(), 1);
+        let s = &t.services[0];
+        assert_eq!(s.name, "api");
+        assert_eq!(s.machine, "a");
+        assert_eq!(s.machine_id, 0);
+        assert_eq!(s.cmd, vec!["python3", "-m", "http.server", "8080"]);
+        assert_eq!(s.env.get("PORT").map(String::as_str), Some("8080"));
+        assert_eq!(s.workdir.as_deref(), Some("/tmp"));
+        assert_eq!(s.restart, RestartPolicy::Always);
+        assert_eq!(s.restart_delay_ns, 200_000_000);
+        assert_eq!(s.start_after_ns, 1_000_000_000);
+        assert_eq!(s.ready_tcp, Some(8080));
+        assert_eq!(s.ready_timeout_ns, 5_000_000_000);
+
+        let err = |extra: &str| {
+            Topology::parse_str("bad.toml", &format!("{base_nodes}\n{extra}")).unwrap_err()
+        };
+        assert!(Topology::parse_str("e.toml", "events_log = \"\"\n").unwrap_err().contains("events_log"));
+        assert!(err("[[service]]\nname = \"a\"\nmachine = \"a\"\ncmd = [\"sh\"]\n[[service]]\nname = \"A\"\nmachine = \"a\"\ncmd = [\"sh\"]\n").contains("duplicate service name"));
+        assert!(err("[[service]]\nname = \"s1\"\nmachine = \"sw\"\ncmd = [\"sh\"]\n").contains("must be a machine"));
+        assert!(err("[[service]]\nname = \"s1\"\nmachine = \"missing\"\ncmd = [\"sh\"]\n").contains("unknown machine"));
+        assert!(err("[[service]]\nname = \"s1\"\nmachine = \"a\"\ncmd = []\n").contains("empty"));
+        assert!(err("[[service]]\nname = \"s1\"\nmachine = \"a\"\ncmd = [\"\"]\n").contains("cmd[0]"));
+        assert!(err("[[service]]\nname = \"s1\"\nmachine = \"a\"\ncmd = [\"sh\"]\nenv = { \"A=B\" = \"1\" }\n").contains("invalid env key"));
+        assert!(err("[[service]]\nname = \"s1\"\nmachine = \"a\"\ncmd = [\"sh\"]\nready_tcp = 0\n").contains("ready_tcp"));
+        assert!(err("[[service]]\nname = \"s1\"\nmachine = \"a\"\ncmd = [\"sh\"]\nworkdir = \"\"\n").contains("workdir"));
+
+        let mut many = String::from(base_nodes);
+        for i in 0..=MAX_SERVICES {
+            many.push_str(&format!("\n[[service]]\nname = \"svc-{i}\"\nmachine = \"a\"\ncmd = [\"true\"]\n"));
+        }
+        assert!(Topology::parse_str("many.toml", &many).unwrap_err().contains("too many [[service]]"));
     }
 }

@@ -7,6 +7,7 @@ use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::{RngCore, SeedableRng};
 use serde_json::json;
 
+use crate::events::PendingSimEvent;
 use crate::packet::{
     PktErr, build_icmp_echo_reply, build_icmp_error, checksum, decrement_ttl, extract_flow_key,
     is_multicast, parse_ipv4, select_ecmp_hop,
@@ -30,6 +31,8 @@ pub const MAX_PCAP_TAPS: usize = crate::topo::DEFAULT_MAX_PCAP_TAPS;
 pub struct PcapTap {
     pub id: u64,
     pub snaplen: u32,
+    pub packets: u64,
+    pub dropped: u64,
     pub sink: Box<dyn PcapSink>,
 }
 
@@ -298,7 +301,7 @@ pub enum SimEvent<C> {
     Reconverge { route_epoch: u64 },
     FlapToggle { fault_id: u64, phase_seq: u64 },
     FaultExpire { fault_id: u64 },
-    ScenarioStep { scenario_epoch: u64, scenario_id: u64, action: ScenarioAction },
+    ScenarioStep { scenario_epoch: u64, scenario_id: u64, step_idx: usize, action: ScenarioAction },
     Control(C),
 }
 
@@ -389,6 +392,7 @@ pub struct Sim<C> {
     pub next_tap_id: u64,
     pub pcap_dropped: u64,
     pub wall_offset_ns: i128,
+    pub pending_events: Vec<PendingSimEvent>,
 }
 
 impl<C> Sim<C> {
@@ -478,7 +482,37 @@ impl<C> Sim<C> {
             next_tap_id: 1,
             pcap_dropped: 0,
             wall_offset_ns: 0,
+            pending_events: Vec::new(),
         }
+    }
+
+    pub fn take_pending_events(&mut self) -> Vec<PendingSimEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+
+    fn push_event(&mut self, event: &'static str, at: MonoTime, data: serde_json::Value) {
+        self.pending_events.push(PendingSimEvent { event, at, data });
+    }
+
+    fn set_machine_state(&mut self, mid: usize, to: MachineState, at: MonoTime, reason: &str) {
+        let from = self.machine_state[mid];
+        if from == to {
+            return;
+        }
+        self.machine_state[mid] = to;
+        let epoch = self.machine_epoch[mid];
+        let machine = self.topo.machines[mid].name.clone();
+        self.push_event(
+            "machine_state",
+            at,
+            json!({
+                "machine": machine,
+                "from": from.as_str(),
+                "to": to.as_str(),
+                "epoch": epoch,
+                "reason": reason,
+            }),
+        );
     }
 
     pub fn reconverge_pending(&self) -> bool {
@@ -580,7 +614,7 @@ impl<C> Sim<C> {
                 }
             }
             SimEvent::Reconverge { route_epoch } => {
-                self.apply_reconverge(route_epoch);
+                self.apply_reconverge(route_epoch, at);
                 StepOutcome::None
             }
             SimEvent::FlapToggle { fault_id, phase_seq } => {
@@ -589,38 +623,56 @@ impl<C> Sim<C> {
             }
             SimEvent::FaultExpire { fault_id } => {
                 if self.active_faults.iter().any(|f| f.id == fault_id) {
-                    if self.fault_clear_with_ops(Some(fault_id), at, ops).is_err() {
+                    if self.fault_clear_with_reason(Some(fault_id), at, "expired", ops).is_err() {
                         self.fault_expiry_errors += 1;
                     }
                 }
                 StepOutcome::None
             }
-            SimEvent::ScenarioStep { scenario_epoch, scenario_id, action } => {
-                let _ = scenario_id;
+            SimEvent::ScenarioStep { scenario_epoch, scenario_id, step_idx, action } => {
                 if scenario_epoch == self.scenario_epoch {
                     self.scenario_pending = self.scenario_pending.saturating_sub(1);
                     self.scenario_executed += 1;
+                    let action_name = match &action {
+                        ScenarioAction::Fault { .. } => "fault",
+                        ScenarioAction::Resume { .. } => "resume",
+                        ScenarioAction::Restart { .. } => "restart",
+                        ScenarioAction::Clear { .. } => "clear",
+                    };
                     let res = match action {
                         ScenarioAction::Fault { spec, duration_ns } => {
-                            self.fault_apply_with_ops(spec, duration_ns, at, ops).map(|_| ())
+                            self.fault_apply_with_source(spec, duration_ns, at, "scenario", ops).map(|_| ())
                         }
                         ScenarioAction::Resume { machine } => {
-                            self.resume_with_ops(&machine, ops).map(|_| ())
+                            self.resume_with_reason(&machine, at, "scenario", ops).map(|_| ())
                         }
                         ScenarioAction::Restart { machine } => {
-                            self.restart_with_ops(&machine, ops).map(|_| ())
+                            self.restart_with_reason(&machine, at, "scenario", ops).map(|_| ())
                         }
                         ScenarioAction::Clear {} => {
-                            match self.fault_clear_with_ops(None, at, ops) {
+                            match self.fault_clear_with_reason(None, at, "scenario", ops) {
                                 Ok(r) if r.failed.is_empty() => Ok(()),
                                 Ok(_) => Err("partial clear failure".into()),
                                 Err(e) => Err(e),
                             }
                         }
                     };
-                    if res.is_err() {
+                    let ok = res.is_ok();
+                    let err_msg = res.err();
+                    if !ok {
                         self.scenario_step_errors += 1;
                     }
+                    self.push_event(
+                        "scenario_step",
+                        at,
+                        json!({
+                            "scenario_id": scenario_id,
+                            "index": step_idx,
+                            "action": action_name,
+                            "ok": ok,
+                            "error": err_msg,
+                        }),
+                    );
                 }
                 StepOutcome::None
             }
@@ -693,12 +745,38 @@ impl<C> Sim<C> {
         self.reset_stats_at(MonoTime(0));
     }
 
-    pub fn sweep_closed_taps(&mut self) {
+    fn emit_pcap_stopped(&mut self, pid: usize, tap: &PcapTap, at: MonoTime, reason: &str) {
+        let target = self.ports[pid].name.clone();
+        self.push_event(
+            "pcap_stopped",
+            at,
+            json!({
+                "tap_id": tap.id,
+                "target": target,
+                "packets": tap.packets,
+                "dropped": tap.dropped,
+                "reason": reason,
+            }),
+        );
+    }
+
+    pub fn sweep_closed_taps_at(&mut self, at: MonoTime) {
         if self.active_tap_count == 0 {
             return;
         }
-        for taps in &mut self.port_taps {
-            taps.retain(|t| !t.sink.is_closed());
+        let mut removed_taps = Vec::new();
+        for (pid, taps) in self.port_taps.iter_mut().enumerate() {
+            let mut i = 0;
+            while i < taps.len() {
+                if taps[i].sink.is_closed() {
+                    removed_taps.push((pid, taps.swap_remove(i)));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        for (pid, tap) in removed_taps {
+            self.emit_pcap_stopped(pid, &tap, at, "client_closed");
         }
         self.active_tap_count = self.port_taps.iter().map(Vec::len).sum();
     }
@@ -714,6 +792,7 @@ impl<C> Sim<C> {
             .count()
     }
 
+    #[cfg(test)]
     pub fn pcap_start(
         &mut self,
         a: &str,
@@ -722,10 +801,22 @@ impl<C> Sim<C> {
         snaplen: u32,
         sink: Box<dyn PcapSink>,
     ) -> Result<(u64, String, u32), String> {
+        self.pcap_start_at(a, b, index, snaplen, sink, MonoTime(0))
+    }
+
+    pub fn pcap_start_at(
+        &mut self,
+        a: &str,
+        b: &str,
+        index: Option<usize>,
+        snaplen: u32,
+        sink: Box<dyn PcapSink>,
+        at: MonoTime,
+    ) -> Result<(u64, String, u32), String> {
         let snaplen = validate_snaplen(snaplen)?;
         let (_, ports) = self.topo.resolve_link_ports(a, b, index, LinkDir::A2b)?;
         let pid = ports[0];
-        self.sweep_closed_taps();
+        self.sweep_closed_taps_at(at);
         if self.active_tap_count >= self.topo.limits.max_pcap_taps {
             return Err(format!(
                 "too many active pcap captures (max {})",
@@ -734,54 +825,92 @@ impl<C> Sim<C> {
         }
         let tap_id = self.next_tap_id;
         self.next_tap_id += 1;
-        self.port_taps[pid].push(PcapTap { id: tap_id, snaplen, sink });
+        let port_name = self.ports[pid].name.clone();
+        self.port_taps[pid].push(PcapTap {
+            id: tap_id,
+            snaplen,
+            packets: 0,
+            dropped: 0,
+            sink,
+        });
         self.active_tap_count += 1;
-        Ok((tap_id, self.ports[pid].name.clone(), snaplen))
+        self.push_event(
+            "pcap_started",
+            at,
+            json!({
+                "tap_id": tap_id,
+                "target": port_name,
+                "snaplen": snaplen,
+            }),
+        );
+        Ok((tap_id, port_name, snaplen))
     }
 
+    #[cfg(test)]
     pub fn pcap_stop(&mut self, tap_id: u64) {
-        for taps in &mut self.port_taps {
-            let before = taps.len();
-            taps.retain(|t| t.id != tap_id);
-            let removed = before - taps.len();
-            if removed > 0 {
-                self.active_tap_count = self.active_tap_count.saturating_sub(removed);
+        self.pcap_stop_at(tap_id, MonoTime(0));
+    }
+
+    pub fn pcap_stop_at(&mut self, tap_id: u64, at: MonoTime) {
+        let mut removed_tap = None;
+        for (pid, taps) in self.port_taps.iter_mut().enumerate() {
+            if let Some(pos) = taps.iter().position(|t| t.id == tap_id) {
+                let tap = taps.swap_remove(pos);
+                self.active_tap_count = self.active_tap_count.saturating_sub(1);
+                removed_tap = Some((pid, tap));
                 break;
             }
         }
+        if let Some((pid, tap)) = removed_tap {
+            self.emit_pcap_stopped(pid, &tap, at, "stopped");
+        }
     }
 
-    pub fn clear_pcap_taps(&mut self) {
-        for taps in &mut self.port_taps {
-            taps.clear();
+    pub fn clear_pcap_taps_at(&mut self, at: MonoTime) {
+        let mut removed = Vec::new();
+        for (pid, taps) in self.port_taps.iter_mut().enumerate() {
+            for tap in taps.drain(..) {
+                removed.push((pid, tap));
+            }
         }
         self.active_tap_count = 0;
+        for (pid, tap) in removed {
+            self.emit_pcap_stopped(pid, &tap, at, "teardown");
+        }
     }
 
     fn emit_pcap_tap(&mut self, pid: usize, pkt: &[u8], at: MonoTime) {
         let (ts_sec, ts_usec) = split_wall_ts(at.0, self.wall_offset_ns);
         let orig_len = pkt.len().min(u32::MAX as usize) as u32;
-        let taps = &mut self.port_taps[pid];
-        let mut removed = 0usize;
-        let mut i = 0;
-        while i < taps.len() {
-            let incl_len = pkt.len().min(taps[i].snaplen as usize);
-            match taps[i]
-                .sink
-                .try_send_slice(ts_sec, ts_usec, orig_len, &pkt[..incl_len])
-            {
-                TapSend::Sent => i += 1,
-                TapSend::Full => {
-                    self.pcap_dropped += 1;
-                    i += 1;
-                }
-                TapSend::Closed => {
-                    taps.swap_remove(i);
-                    removed += 1;
+        let mut removed_taps = Vec::new();
+        {
+            let taps = &mut self.port_taps[pid];
+            let mut i = 0;
+            while i < taps.len() {
+                let incl_len = pkt.len().min(taps[i].snaplen as usize);
+                match taps[i]
+                    .sink
+                    .try_send_slice(ts_sec, ts_usec, orig_len, &pkt[..incl_len])
+                {
+                    TapSend::Sent => {
+                        taps[i].packets += 1;
+                        i += 1;
+                    }
+                    TapSend::Full => {
+                        taps[i].dropped += 1;
+                        self.pcap_dropped += 1;
+                        i += 1;
+                    }
+                    TapSend::Closed => {
+                        removed_taps.push(taps.swap_remove(i));
+                    }
                 }
             }
         }
-        self.active_tap_count = self.active_tap_count.saturating_sub(removed);
+        self.active_tap_count = self.active_tap_count.saturating_sub(removed_taps.len());
+        for tap in removed_taps {
+            self.emit_pcap_stopped(pid, &tap, at, "client_closed");
+        }
     }
 
     pub fn active_faults_json(&self, at: MonoTime) -> Vec<serde_json::Value> {
@@ -899,6 +1028,17 @@ impl<C> Sim<C> {
         at: MonoTime,
         ops: &mut dyn LifecycleOps,
     ) -> Result<FaultApplyResult, String> {
+        self.fault_apply_with_source(spec, duration_ns, at, "rpc", ops)
+    }
+
+    pub(crate) fn fault_apply_with_source(
+        &mut self,
+        spec: FaultSpec,
+        duration_ns: Option<u64>,
+        at: MonoTime,
+        source: &'static str,
+        ops: &mut dyn LifecycleOps,
+    ) -> Result<FaultApplyResult, String> {
         validate_fault_spec(&spec, duration_ns)?;
         if self.active_faults.len() >= self.topo.limits.max_active_faults {
             return Err(format!(
@@ -914,7 +1054,7 @@ impl<C> Sim<C> {
         };
 
         let resolved = self.resolve_fault_spec(&spec, ops)?;
-        match resolved {
+        let res = match resolved {
             ResolvedFault::Link { kind, link_id, port_ids, flap_down } => {
                 if let Some(down_ns) = flap_down {
                     let first_toggle = at
@@ -931,7 +1071,7 @@ impl<C> Sim<C> {
                         self.push(SimEvent::FaultExpire { fault_id: id }, exp);
                     }
                     let (data_changed, route_changed) = self.recompute_ports_and_route(&port_ids, at);
-                    return Ok(FaultApplyResult {
+                    Ok(FaultApplyResult {
                         id,
                         kind: kind_str,
                         link_id: Some(link_id),
@@ -941,26 +1081,27 @@ impl<C> Sim<C> {
                         changed: data_changed,
                         route_epoch: self.route_epoch,
                         reconverge_in_ns: route_changed.then_some(self.topo.reconverge_ns),
-                    });
+                    })
+                } else {
+                    let id = self.alloc_fault_id();
+                    let kind_str = kind.as_str();
+                    self.active_faults.push(ActiveFault { id, kind, created_at: at, expires_at });
+                    if let Some(exp) = expires_at {
+                        self.push(SimEvent::FaultExpire { fault_id: id }, exp);
+                    }
+                    let (data_changed, route_changed) = self.recompute_ports_and_route(&port_ids, at);
+                    Ok(FaultApplyResult {
+                        id,
+                        kind: kind_str,
+                        link_id: Some(link_id),
+                        link_ids: vec![link_id],
+                        port_ids,
+                        machine_id: None,
+                        changed: data_changed || !matches!(self.active_faults.last().unwrap().kind, ActiveFaultKind::Down { .. }),
+                        route_epoch: self.route_epoch,
+                        reconverge_in_ns: route_changed.then_some(self.topo.reconverge_ns),
+                    })
                 }
-                let id = self.alloc_fault_id();
-                let kind_str = kind.as_str();
-                self.active_faults.push(ActiveFault { id, kind, created_at: at, expires_at });
-                if let Some(exp) = expires_at {
-                    self.push(SimEvent::FaultExpire { fault_id: id }, exp);
-                }
-                let (data_changed, route_changed) = self.recompute_ports_and_route(&port_ids, at);
-                Ok(FaultApplyResult {
-                    id,
-                    kind: kind_str,
-                    link_id: Some(link_id),
-                    link_ids: vec![link_id],
-                    port_ids,
-                    machine_id: None,
-                    changed: data_changed || !matches!(self.active_faults.last().unwrap().kind, ActiveFaultKind::Down { .. }),
-                    route_epoch: self.route_epoch,
-                    reconverge_in_ns: route_changed.then_some(self.topo.reconverge_ns),
-                })
             }
             ResolvedFault::Isolate { mid, link_ids, port_ids } => {
                 let id = self.alloc_fault_id();
@@ -1011,15 +1152,34 @@ impl<C> Sim<C> {
                     reconverge_in_ns: None,
                 })
             }
-            ResolvedFault::Pause { mid } => self.apply_pause(mid, at, expires_at, ops),
-            ResolvedFault::Crash { mid } => self.apply_crash(mid, at, expires_at, ops),
+            ResolvedFault::Pause { mid } => self.apply_pause(mid, at, expires_at, source, ops),
+            ResolvedFault::Crash { mid } => self.apply_crash(mid, at, expires_at, source, ops),
             ResolvedFault::Cpu { mid, quota_us, period_us } => {
                 self.apply_cpu(mid, quota_us, period_us, at, expires_at, ops)
             }
             ResolvedFault::Memory { mid, limit_bytes } => {
                 self.apply_memory(mid, limit_bytes, at, expires_at, ops)
             }
+        }?;
+
+        let mut data = json!({
+            "id": res.id,
+            "kind": res.kind,
+            "source": source,
+            "changed": res.changed,
+            "route_epoch": res.route_epoch,
+        });
+        if let Some(d) = duration_ns {
+            data["duration_ns"] = json!(d);
         }
+        if let Some(lid) = res.link_id {
+            data["link_id"] = json!(lid);
+        }
+        if let Some(mid) = res.machine_id {
+            data["machine"] = json!(self.topo.machines[mid].name);
+        }
+        self.push_event("fault_applied", at, data);
+        Ok(res)
     }
 
     fn alloc_fault_id(&mut self) -> u64 {
@@ -1373,6 +1533,7 @@ impl<C> Sim<C> {
         mid: usize,
         at: MonoTime,
         expires_at: Option<MonoTime>,
+        source: &str,
         ops: &mut dyn LifecycleOps,
     ) -> Result<FaultApplyResult, String> {
         let name = &self.topo.machines[mid].name;
@@ -1392,7 +1553,7 @@ impl<C> Sim<C> {
                     }
                     Ok(true) => {
                         let id = self.alloc_fault_id();
-                        self.machine_state[mid] = MachineState::Paused;
+                        self.set_machine_state(mid, MachineState::Paused, at, source);
                         self.active_faults.push(ActiveFault {
                             id,
                             kind: ActiveFaultKind::Pause { mid },
@@ -1402,6 +1563,18 @@ impl<C> Sim<C> {
                         if let Some(exp) = expires_at {
                             self.push(SimEvent::FaultExpire { fault_id: id }, exp);
                         }
+                        self.push_event(
+                            "fault_applied",
+                            at,
+                            json!({
+                                "id": id,
+                                "kind": "pause",
+                                "source": source,
+                                "machine": self.topo.machines[mid].name,
+                                "changed": true,
+                                "reconciled": true,
+                            }),
+                        );
                         return Err(
                             "pause wait timed out; cgroup observed frozen (reconciled as paused)"
                                 .into(),
@@ -1412,7 +1585,7 @@ impl<C> Sim<C> {
                     }
                 }
             }
-            self.machine_state[mid] = MachineState::Paused;
+            self.set_machine_state(mid, MachineState::Paused, at, source);
         }
         let id = self.alloc_fault_id();
         self.active_faults.push(ActiveFault {
@@ -1442,6 +1615,7 @@ impl<C> Sim<C> {
         mid: usize,
         at: MonoTime,
         expires_at: Option<MonoTime>,
+        source: &str,
         ops: &mut dyn LifecycleOps,
     ) -> Result<FaultApplyResult, String> {
         if self.machine_state[mid] == MachineState::Crashed {
@@ -1450,8 +1624,8 @@ impl<C> Sim<C> {
         // Step 1: Gate traffic & exec immediately before any teardown.
         if self.machine_state[mid] != MachineState::Crashing {
             let old_epoch = self.machine_epoch[mid];
-            self.machine_state[mid] = MachineState::Crashing;
             self.machine_epoch[mid] += 1;
+            self.set_machine_state(mid, MachineState::Crashing, at, source);
             self.teardown_gen[mid] = Some(old_epoch);
             let _ = ops.detach_tun(mid);
         }
@@ -1464,8 +1638,8 @@ impl<C> Sim<C> {
         ops.retire_private_dirs(mid, old_gen)?;
         // Commit ONLY after Steps 1-3 all succeeded.
         self.teardown_gen[mid] = None;
-        self.remove_machine_faults(mid, true, false);
-        self.machine_state[mid] = MachineState::Crashed;
+        self.remove_machine_faults(mid, true, false, at, source);
+        self.set_machine_state(mid, MachineState::Crashed, at, source);
         let id = self.alloc_fault_id();
         self.active_faults.push(ActiveFault {
             id,
@@ -1489,9 +1663,20 @@ impl<C> Sim<C> {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn resume_with_ops(
         &mut self,
         machine: &str,
+        ops: &mut dyn LifecycleOps,
+    ) -> Result<bool, String> {
+        self.resume_with_reason(machine, MonoTime(0), "rpc", ops)
+    }
+
+    pub(crate) fn resume_with_reason(
+        &mut self,
+        machine: &str,
+        at: MonoTime,
+        reason: &str,
         ops: &mut dyn LifecycleOps,
     ) -> Result<bool, String> {
         if !ops.has_cgroups() {
@@ -1502,33 +1687,50 @@ impl<C> Sim<C> {
             .machine_by_name
             .get(machine)
             .ok_or_else(|| format!("unknown machine '{machine}'"))?;
-        self.resume_mid(mid, ops)
+        self.resume_mid(mid, at, reason, ops)
     }
 
-    fn resume_mid(&mut self, mid: usize, ops: &mut dyn LifecycleOps) -> Result<bool, String> {
+    fn resume_mid(
+        &mut self,
+        mid: usize,
+        at: MonoTime,
+        reason: &str,
+        ops: &mut dyn LifecycleOps,
+    ) -> Result<bool, String> {
         let name = &self.topo.machines[mid].name;
         match self.machine_state[mid] {
             MachineState::Crashing | MachineState::Crashed => {
                 Err(format!("machine '{name}' is {}", self.machine_state[mid].as_str()))
             }
             MachineState::Running => {
-                self.remove_machine_faults(mid, true, false);
+                self.remove_machine_faults(mid, true, false, at, reason);
                 Ok(false)
             }
             MachineState::Paused => {
                 let epoch = self.machine_epoch[mid];
                 ops.cgroup_write_freeze(mid, epoch, false)?;
                 ops.cgroup_wait_frozen(mid, epoch, false, 5_000)?;
-                self.remove_machine_faults(mid, true, false);
-                self.machine_state[mid] = MachineState::Running;
+                self.remove_machine_faults(mid, true, false, at, reason);
+                self.set_machine_state(mid, MachineState::Running, at, reason);
                 Ok(true)
             }
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn restart_with_ops(
         &mut self,
         machine: &str,
+        ops: &mut dyn LifecycleOps,
+    ) -> Result<bool, String> {
+        self.restart_with_reason(machine, MonoTime(0), "rpc", ops)
+    }
+
+    pub(crate) fn restart_with_reason(
+        &mut self,
+        machine: &str,
+        at: MonoTime,
+        reason: &str,
         ops: &mut dyn LifecycleOps,
     ) -> Result<bool, String> {
         let &mid = self
@@ -1536,7 +1738,7 @@ impl<C> Sim<C> {
             .machine_by_name
             .get(machine)
             .ok_or_else(|| format!("unknown machine '{machine}'"))?;
-        self.restart_mid(mid, ops)
+        self.restart_mid(mid, at, reason, ops)
     }
 
     fn prepare_machine_gen(
@@ -1587,7 +1789,13 @@ impl<C> Sim<C> {
         Ok(())
     }
 
-    fn restart_mid(&mut self, mid: usize, ops: &mut dyn LifecycleOps) -> Result<bool, String> {
+    fn restart_mid(
+        &mut self,
+        mid: usize,
+        at: MonoTime,
+        reason: &str,
+        ops: &mut dyn LifecycleOps,
+    ) -> Result<bool, String> {
         let name = &self.topo.machines[mid].name;
         if self.machine_state[mid] != MachineState::Crashed {
             return Err(format!(
@@ -1597,13 +1805,20 @@ impl<C> Sim<C> {
         }
         let epoch = self.machine_epoch[mid];
         self.prepare_machine_gen(mid, epoch, ops)?;
-        self.remove_machine_faults(mid, false, true);
-        self.machine_state[mid] = MachineState::Running;
+        self.remove_machine_faults(mid, false, true, at, reason);
+        self.set_machine_state(mid, MachineState::Running, at, reason);
         Ok(true)
     }
 
-    fn remove_machine_faults(&mut self, mid: usize, pause: bool, crash: bool) -> Vec<u64> {
-        let mut removed = Vec::new();
+    fn remove_machine_faults(
+        &mut self,
+        mid: usize,
+        pause: bool,
+        crash: bool,
+        at: MonoTime,
+        reason: &str,
+    ) -> Vec<u64> {
+        let mut removed: Vec<(u64, &'static str)> = Vec::new();
         let mut stale = 0usize;
         self.active_faults.retain(|f| {
             let hit = match f.kind {
@@ -1612,7 +1827,7 @@ impl<C> Sim<C> {
                 _ => false,
             };
             if hit {
-                removed.push(f.id);
+                removed.push((f.id, f.kind.as_str()));
                 if f.expires_at.is_some() {
                     stale += 1;
                 }
@@ -1624,13 +1839,32 @@ impl<C> Sim<C> {
         if stale > 0 {
             self.note_stale_timers(stale);
         }
-        removed
+        let mut ids = Vec::with_capacity(removed.len());
+        for (fid, kind_str) in removed {
+            self.push_event(
+                "fault_cleared",
+                at,
+                json!({ "id": fid, "kind": kind_str, "reason": reason }),
+            );
+            ids.push(fid);
+        }
+        ids
     }
 
     pub(crate) fn fault_clear_with_ops(
         &mut self,
         opt_id: Option<u64>,
         at: MonoTime,
+        ops: &mut dyn LifecycleOps,
+    ) -> Result<FaultClearResult, String> {
+        self.fault_clear_with_reason(opt_id, at, "rpc", ops)
+    }
+
+    pub(crate) fn fault_clear_with_reason(
+        &mut self,
+        opt_id: Option<u64>,
+        at: MonoTime,
+        reason: &'static str,
         ops: &mut dyn LifecycleOps,
     ) -> Result<FaultClearResult, String> {
         let mut state_changed = false;
@@ -1657,13 +1891,18 @@ impl<C> Sim<C> {
                             let epoch = self.machine_epoch[mid];
                             ops.cgroup_write_freeze(mid, epoch, false)?;
                             ops.cgroup_wait_frozen(mid, epoch, false, 5_000)?;
-                            self.machine_state[mid] = MachineState::Running;
+                            self.set_machine_state(mid, MachineState::Running, at, reason);
                             state_changed = true;
                         }
                         let removed = self.active_faults.remove(pos);
                         if removed.expires_at.is_some() {
                             self.note_stale_timers(1);
                         }
+                        self.push_event(
+                            "fault_cleared",
+                            at,
+                            json!({ "id": id, "kind": removed.kind.as_str(), "reason": reason }),
+                        );
                         cleared.push(id);
                     }
                     ActiveFaultKind::Crash { mid } => {
@@ -1675,13 +1914,18 @@ impl<C> Sim<C> {
                         if count == 1 && self.machine_state[mid] == MachineState::Crashed {
                             let epoch = self.machine_epoch[mid];
                             self.prepare_machine_gen(mid, epoch, ops)?;
-                            self.machine_state[mid] = MachineState::Running;
+                            self.set_machine_state(mid, MachineState::Running, at, reason);
                             state_changed = true;
                         }
                         let removed = self.active_faults.remove(pos);
                         if removed.expires_at.is_some() {
                             self.note_stale_timers(1);
                         }
+                        self.push_event(
+                            "fault_cleared",
+                            at,
+                            json!({ "id": id, "kind": removed.kind.as_str(), "reason": reason }),
+                        );
                         cleared.push(id);
                     }
                     ActiveFaultKind::Cpu { mid, .. } => {
@@ -1696,6 +1940,11 @@ impl<C> Sim<C> {
                             self.note_stale_timers(1);
                         }
                         state_changed |= surviving != old_eff;
+                        self.push_event(
+                            "fault_cleared",
+                            at,
+                            json!({ "id": id, "kind": removed.kind.as_str(), "reason": reason }),
+                        );
                         cleared.push(id);
                     }
                     ActiveFaultKind::Memory { mid, .. } => {
@@ -1710,6 +1959,11 @@ impl<C> Sim<C> {
                             self.note_stale_timers(1);
                         }
                         state_changed |= surviving != old_eff;
+                        self.push_event(
+                            "fault_cleared",
+                            at,
+                            json!({ "id": id, "kind": removed.kind.as_str(), "reason": reason }),
+                        );
                         cleared.push(id);
                     }
                     kind => {
@@ -1731,6 +1985,11 @@ impl<C> Sim<C> {
                         let (dc, rc) = self.recompute_ports_and_route(&ports, at);
                         route_changed = rc;
                         state_changed |= dc || rc;
+                        self.push_event(
+                            "fault_cleared",
+                            at,
+                            json!({ "id": id, "kind": removed.kind.as_str(), "reason": reason }),
+                        );
                         cleared.push(id);
                     }
                 }
@@ -1783,6 +2042,11 @@ impl<C> Sim<C> {
                                 state_changed = true;
                             }
                             affected_ports.extend(kind.affected_ports(&self.topo));
+                            self.push_event(
+                                "fault_cleared",
+                                at,
+                                json!({ "id": f.id, "kind": kind.as_str(), "reason": reason }),
+                            );
                         }
                     }
                 }
@@ -1823,6 +2087,13 @@ impl<C> Sim<C> {
                                 _ => true,
                             });
                             state_changed = true;
+                            for &id in &ids {
+                                self.push_event(
+                                    "fault_cleared",
+                                    at,
+                                    json!({ "id": id, "kind": "cpu", "reason": reason }),
+                                );
+                            }
                             cleared.extend(ids);
                         }
                         Err(e) => {
@@ -1859,6 +2130,13 @@ impl<C> Sim<C> {
                                 _ => true,
                             });
                             state_changed = true;
+                            for &id in &ids {
+                                self.push_event(
+                                    "fault_cleared",
+                                    at,
+                                    json!({ "id": id, "kind": "memory", "reason": reason }),
+                                );
+                            }
                             cleared.extend(ids);
                         }
                         Err(e) => {
@@ -1873,6 +2151,7 @@ impl<C> Sim<C> {
                 }
 
                 // Step 3: recover lifecycle faults, retaining any that fail.
+                // Note: resume_mid / restart_mid already emit fault_cleared via remove_machine_faults.
                 for mid in pause_mids {
                     let ids: Vec<u64> = self
                         .active_faults
@@ -1882,7 +2161,7 @@ impl<C> Sim<C> {
                             _ => None,
                         })
                         .collect();
-                    match self.resume_mid(mid, ops) {
+                    match self.resume_mid(mid, at, reason, ops) {
                         Ok(ch) => {
                             state_changed |= ch;
                             cleared.extend(ids);
@@ -1903,7 +2182,7 @@ impl<C> Sim<C> {
                             _ => None,
                         })
                         .collect();
-                    match self.restart_mid(mid, ops) {
+                    match self.restart_mid(mid, at, reason, ops) {
                         Ok(ch) => {
                             state_changed |= ch;
                             cleared.extend(ids);
@@ -1981,24 +2260,47 @@ impl<C> Sim<C> {
         let count = events.len();
         let mut last_at_ns = 0u64;
         let epoch = self.scenario_epoch;
-        for ev in events {
+        for (step_idx, ev) in events.into_iter().enumerate() {
             last_at_ns = last_at_ns.max(ev.at_ns);
             let ev_at = MonoTime(at.0 + ev.at_ns);
             self.push(
-                SimEvent::ScenarioStep { scenario_epoch: epoch, scenario_id, action: ev.action },
+                SimEvent::ScenarioStep { scenario_epoch: epoch, scenario_id, step_idx, action: ev.action },
                 ev_at,
             );
         }
         self.scenario_pending += count;
+        self.push_event(
+            "scenario_started",
+            at,
+            json!({
+                "scenario_id": scenario_id,
+                "steps": count,
+                "epoch": epoch,
+                "last_at_ns": last_at_ns,
+            }),
+        );
         Ok((scenario_id, count, last_at_ns))
     }
 
+    #[cfg(test)]
     pub fn scenario_clear(&mut self) -> usize {
+        self.scenario_clear_at(MonoTime(0))
+    }
+
+    pub fn scenario_clear_at(&mut self, at: MonoTime) -> usize {
         let cancelled = self.scenario_pending;
         self.scenario_epoch += 1;
         self.scenario_pending = 0;
         self.stale_timer_count += cancelled;
         self.compact_stale_events();
+        self.push_event(
+            "scenario_cleared",
+            at,
+            json!({
+                "cancelled": cancelled,
+                "epoch": self.scenario_epoch,
+            }),
+        );
         cancelled
     }
 
@@ -2213,7 +2515,7 @@ impl<C> Sim<C> {
         self.push(SimEvent::Reconverge { route_epoch: self.route_epoch }, reconv_at);
     }
 
-    fn apply_reconverge(&mut self, ev_epoch: u64) {
+    fn apply_reconverge(&mut self, ev_epoch: u64, at: MonoTime) {
         if ev_epoch != self.route_epoch {
             self.reconverge_superseded += 1;
             return;
@@ -2222,6 +2524,14 @@ impl<C> Sim<C> {
         self.applied_route_epoch = ev_epoch;
         self.route_version += 1;
         self.reconverge_applied += 1;
+        self.push_event(
+            "reconverge_applied",
+            at,
+            json!({
+                "route_epoch": self.route_epoch,
+                "route_version": self.route_version,
+            }),
+        );
     }
 
     fn is_partitioned_mids(&self, src_mid: Option<usize>, dst_mid: Option<usize>) -> bool {

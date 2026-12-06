@@ -1,15 +1,20 @@
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 
 use serde_json::json;
 
 use crate::Res;
 use crate::control::{CtrlMsg, CtrlReq, CtrlRsp};
+use crate::events::EventBus;
 use crate::gateway::linux::{GatewayHandle, ToGatewayMsg};
-use crate::gui::{HistSummaryJson, PcapSummaryJson, RawPortSample, server::GuiSnapshot};
+use crate::gui::{HistSummaryJson, PcapSummaryJson, RawPortSample, ServiceFrameJson, server::GuiSnapshot};
 use crate::io_err;
+use crate::metrics::{
+    MetricsGatewaySample, MetricsLateness, MetricsMachineSample, MetricsPortSample, MetricsSnapshot,
+};
 use crate::ns::{
     Machine, cgroup_create_gen, cgroup_kill_and_wait, cgroup_move_pid, cgroup_read_cpu_usage_usec,
     cgroup_read_frozen, cgroup_read_memory_current, cgroup_read_pids_current, cgroup_retire_gen,
@@ -19,6 +24,8 @@ use crate::ns::{
 };
 use crate::port::MonoTime;
 use crate::scenario::FaultSpec;
+use crate::service::ServiceSharedState;
+use crate::service::linux::{MachineWatchInfo, ServiceAttachErr, ServiceAttachOk, SupervisorWake};
 use crate::sim::{
     CgroupControllers, DeliverKind, LifecycleOps, MachineState, Sim, SimEvent, StepOutcome,
     WriteOutcome,
@@ -34,11 +41,17 @@ pub(crate) struct Args {
     pub max_inflight_bytes: u64,
     pub run_id: String,
     pub gui_port: Option<u16>,
+    pub metrics_port: Option<u16>,
     pub cgroup_dir: Option<PathBuf>,
     pub cgroup_controllers: CgroupControllers,
     pub gateways: Vec<GatewayHandle>,
     pub run_dir: PathBuf,
     pub ready_banner: String,
+    pub event_bus: Arc<EventBus>,
+    pub service_shared: ServiceSharedState,
+    pub machine_watch_tx: tokio::sync::watch::Sender<Vec<MachineWatchInfo>>,
+    pub sup_wake: Arc<SupervisorWake>,
+    pub engine_ready_tx: SyncSender<Res<()>>,
 }
 
 fn clock_ns() -> u64 {
@@ -145,6 +158,7 @@ struct Engine {
     timerfd: Option<OwnedFd>,
     buf: [u8; MAX_PACKET],
     req_rx: Receiver<CtrlMsg>,
+    last_watch: Vec<MachineWatchInfo>,
 }
 
 impl Drop for Engine {
@@ -327,12 +341,31 @@ pub(crate) fn run(mut args: Args, req_rx: Receiver<CtrlMsg>) -> Res<()> {
         timerfd: None,
         buf: [0; MAX_PACKET],
         req_rx,
+        last_watch: Vec::new(),
     };
-    e.setup()?;
+    if let Err(err) = e.setup() {
+        let _ = e.args.engine_ready_tx.try_send(Err(err.clone()));
+        return Err(err);
+    }
+    e.publish_watch_and_events();
+    e.args.event_bus.emit(
+        "sim_up",
+        mono_now(),
+        json!({
+            "machines": e.sim.topo.machines.len(),
+            "switches": e.sim.topo.switches.len(),
+            "links": e.sim.topo.link_count,
+            "services": e.sim.topo.services.len(),
+            "cgroup": e.args.cgroup_dir.is_some(),
+            "gui_port": e.args.gui_port,
+            "metrics_port": e.args.metrics_port,
+        }),
+    );
     if !e.args.ready_banner.is_empty() {
         println!("{}", e.args.ready_banner);
         let _ = std::io::stdout().flush();
     }
+    let _ = e.args.engine_ready_tx.try_send(Ok(()));
     e.loop_()
 }
 
@@ -383,7 +416,9 @@ impl Engine {
 
     fn teardown(&mut self) {
         self.accepting_exec = false;
-        self.sim.clear_pcap_taps();
+        self.args.sup_wake.signal_shutdown();
+        self.sim.clear_pcap_taps_at(mono_now());
+        self.publish_watch_and_events();
         self.sim.heap.clear();
         self.sim.inflight_bytes = 0;
         self.sim.inflight_pkts = 0;
@@ -393,6 +428,46 @@ impl Engine {
         self.timerfd = None;
         self.epfd = None;
         crate::ns::close_machines_parallel(std::mem::take(&mut self.args.machines));
+    }
+
+    fn machine_netns_dev_ino(m: Option<&Machine>) -> (u64, u64) {
+        let Some(m) = m else {
+            return (0, 0);
+        };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(m.net.as_raw_fd(), &mut st) } == 0 {
+            (st.st_dev as u64, st.st_ino as u64)
+        } else {
+            (0, 0)
+        }
+    }
+
+    fn current_watch_vec(&self) -> Vec<MachineWatchInfo> {
+        (0..self.sim.topo.machines.len())
+            .map(|mid| {
+                let (netns_dev, netns_ino) =
+                    Self::machine_netns_dev_ino(self.args.machines.get(mid).and_then(|o| o.as_ref()));
+                MachineWatchInfo {
+                    state: self.sim.machine_state[mid],
+                    epoch: self.sim.machine_epoch[mid],
+                    netns_dev,
+                    netns_ino,
+                }
+            })
+            .collect()
+    }
+
+    fn publish_watch_and_events(&mut self) {
+        let evs = self.sim.take_pending_events();
+        if !evs.is_empty() {
+            self.args.event_bus.emit_batch(evs);
+        }
+        let cur = self.current_watch_vec();
+        if cur != self.last_watch {
+            self.last_watch = cur.clone();
+            let _ = self.args.machine_watch_tx.send(cur);
+            self.args.sup_wake.notify();
+        }
     }
 
     fn loop_(&mut self) -> Res<()> {
@@ -544,6 +619,7 @@ impl Engine {
                 StepOutcome::Control { req, at } => self.control(req, at),
             }
         }
+        self.publish_watch_and_events();
     }
 
     fn write_tun(&mut self, mid: usize, nic_idx: usize, at: MonoTime, pkt: Vec<u8>, kind: DeliverKind) {
@@ -632,15 +708,32 @@ impl Engine {
                 let _ = rsp_tx.send(self.gui_snapshot(at));
                 return;
             }
+            CtrlMsg::MetricsSnapshot { rsp_tx } => {
+                let _ = rsp_tx.send(self.metrics_snapshot(at));
+                return;
+            }
+            CtrlMsg::ServiceAttach {
+                machine_id,
+                run_id,
+                expected_epoch,
+                pid,
+                rsp_tx,
+            } => {
+                let _ = rsp_tx.send(self.service_attach(machine_id, &run_id, expected_epoch, pid));
+                return;
+            }
             CtrlMsg::PcapStart { a, b, index, snaplen, sink, rsp_tx } => {
-                let _ = rsp_tx.send(self.sim.pcap_start(&a, &b, index, snaplen, sink));
+                let _ = rsp_tx.send(self.sim.pcap_start_at(&a, &b, index, snaplen, sink, at));
+                self.publish_watch_and_events();
                 return;
             }
             CtrlMsg::PcapStop { tap_id } => {
-                self.sim.pcap_stop(tap_id);
+                self.sim.pcap_stop_at(tap_id, at);
+                self.publish_watch_and_events();
                 return;
             }
         };
+        let eff_metrics_port = self.args.metrics_port.or(self.args.gui_port);
         let rsp = match req {
             CtrlReq::Info => CtrlRsp::json(&json!({
                 "ok": true,
@@ -652,6 +745,8 @@ impl Engine {
                 "links": self.sim.topo.link_count,
                 "gui_port": self.args.gui_port,
                 "gui_url": self.args.gui_port.map(|p| format!("http://127.0.0.1:{p}")),
+                "metrics_port": eff_metrics_port,
+                "metrics_url": eff_metrics_port.map(|p| format!("http://127.0.0.1:{p}/metrics")),
             })),
             CtrlReq::Stats { reset } => {
                 let snap = self.stats(at);
@@ -697,7 +792,7 @@ impl Engine {
                         run_dir: &self.args.run_dir,
                         sig_fd: self.args.sig_fd,
                     };
-                    self.sim.resume_with_ops(&machine, &mut ops)
+                    self.sim.resume_with_reason(&machine, at, "rpc", &mut ops)
                 };
                 match res {
                     Ok(changed) => {
@@ -725,7 +820,7 @@ impl Engine {
                         run_dir: &self.args.run_dir,
                         sig_fd: self.args.sig_fd,
                     };
-                    self.sim.restart_with_ops(&machine, &mut ops)
+                    self.sim.restart_with_reason(&machine, at, "rpc", &mut ops)
                 };
                 match res {
                     Ok(changed) => {
@@ -807,14 +902,22 @@ impl Engine {
                 }
             }
             CtrlReq::ScenarioClear => {
-                let cancelled = self.sim.scenario_clear();
+                let cancelled = self.sim.scenario_clear_at(at);
                 CtrlRsp::json(&json!({
                     "ok": true,
                     "cancelled": cancelled,
                 }))
             }
+            CtrlReq::Services => {
+                let services = self.args.service_shared.snapshot();
+                CtrlRsp::json(&json!({
+                    "ok": true,
+                    "services": services,
+                }))
+            }
         };
         let _ = rsp_tx.send(rsp);
+        self.publish_watch_and_events();
     }
 
     fn staging_cgroup(&self) -> Option<PathBuf> {
@@ -906,6 +1009,224 @@ impl Engine {
         CtrlRsp::fds(serde_json::Value::Object(obj), fds)
     }
 
+    fn service_attach(
+        &mut self,
+        mid: usize,
+        run_id: &str,
+        expected_epoch: Option<u64>,
+        pid: i32,
+    ) -> Result<ServiceAttachOk, ServiceAttachErr> {
+        if !self.accepting_exec {
+            return Err(ServiceAttachErr::Transient("shutdown in progress".into()));
+        }
+        if run_id != self.args.run_id {
+            return Err(ServiceAttachErr::Permanent("run_id does not match this sim".into()));
+        }
+        if mid >= self.sim.topo.machines.len() {
+            return Err(ServiceAttachErr::Permanent(format!("unknown machine index {mid}")));
+        }
+        let machine = self.machine_names[mid].clone();
+        if self.sim.machine_state[mid] != MachineState::Running {
+            return Err(ServiceAttachErr::Transient(format!(
+                "machine '{machine}' is {}",
+                self.sim.machine_state[mid].as_str()
+            )));
+        }
+        let cur_epoch = self.sim.machine_epoch[mid];
+        if let Some(exp) = expected_epoch {
+            if exp != cur_epoch {
+                return Err(ServiceAttachErr::Transient(format!(
+                    "stale machine_epoch {exp} for '{machine}' (current {cur_epoch})"
+                )));
+            }
+        }
+        let Some(ref m) = self.args.machines[mid] else {
+            return Err(ServiceAttachErr::Transient(format!(
+                "machine '{machine}' has no active namespaces"
+            )));
+        };
+
+        if let Some(gen_dir) = self.gen_cgroup(&machine, cur_epoch) {
+            if self.args.cgroup_controllers.pids {
+                if let Some(cap) = self.sim.topo.machines[mid].pids_max {
+                    match cgroup_read_pids_current(&gen_dir) {
+                        Ok(cur) if cur >= cap => {
+                            return Err(ServiceAttachErr::Transient(format!(
+                                "machine '{machine}' reached pids limit ({cap})"
+                            )));
+                        }
+                        Ok(_) => {}
+                        Err(e) => return Err(ServiceAttachErr::Transient(e)),
+                    }
+                }
+            }
+            if let Err(e) = cgroup_move_pid(&gen_dir, pid) {
+                return Err(ServiceAttachErr::Transient(e));
+            }
+        }
+
+        let dup_cloexec = |fd: i32| -> Result<OwnedFd, ServiceAttachErr> {
+            let n = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+            if n < 0 {
+                Err(ServiceAttachErr::Transient(format!(
+                    "dup fd: {}",
+                    io_err(&std::io::Error::last_os_error())
+                )))
+            } else {
+                Ok(unsafe { OwnedFd::from_raw_fd(n) })
+            }
+        };
+        let net_fd = dup_cloexec(m.net.as_raw_fd())?;
+        let uts_fd = dup_cloexec(m.uts.as_raw_fd())?;
+        let (netns_dev, netns_ino) = Self::machine_netns_dev_ino(Some(m));
+
+        let hosts_path = if self.sim.topo.dns_machine.is_some() {
+            self.args.run_dir.join("machines").join(&machine).join("hosts")
+        } else {
+            self.args.run_dir.join("hosts")
+        };
+        let resolv_path = self.args.run_dir.join("resolv.conf");
+        let (private_tmp_path, private_run_path) = if self.sim.topo.machines[mid].private_dirs {
+            let ep_dir = self
+                .args
+                .run_dir
+                .join("machines")
+                .join(&machine)
+                .join(format!("ep-{cur_epoch}"));
+            (
+                Some(ep_dir.join("tmp").display().to_string()),
+                Some(ep_dir.join("run").display().to_string()),
+            )
+        } else {
+            (None, None)
+        };
+
+        Ok(ServiceAttachOk {
+            net_fd,
+            uts_fd,
+            hosts_path: hosts_path.display().to_string(),
+            resolv_path: resolv_path.display().to_string(),
+            private_tmp_path,
+            private_run_path,
+            machine_epoch: cur_epoch,
+            netns_dev,
+            netns_ino,
+        })
+    }
+
+    fn metrics_snapshot(&self, at: MonoTime) -> MetricsSnapshot {
+        let ports = self
+            .sim
+            .ports
+            .iter()
+            .map(|p| MetricsPortSample {
+                port: p.name.clone(),
+                src: self.sim.topo.nodes[p.src_node].name.clone(),
+                dst: self.sim.topo.nodes[p.dst_node].name.clone(),
+                down: p.is_down(),
+                rx_pkts: p.stats.rx_pkts,
+                rx_bytes: p.stats.rx_bytes,
+                tx_pkts: p.stats.tx_pkts,
+                tx_bytes: p.stats.tx_bytes,
+                backlog_bytes: p.backlog_bytes_at(at),
+                buffer_bytes: p.cfg().buffer_bytes,
+                drop_queue: p.stats.drop_queue,
+                drop_loss: p.stats.drop_loss,
+                drop_mtu: p.stats.drop_mtu,
+                drop_frag: p.stats.drop_frag,
+                drop_down: p.stats.drop_down,
+                drop_overload: p.stats.drop_overload,
+                drop_no_route: p.stats.drop_no_route,
+                ecn_marked: p.stats.ecn_marked,
+                corrupted: p.stats.corrupted,
+                duplicated: p.stats.duplicated,
+                reordered: p.stats.reordered,
+            })
+            .collect();
+
+        let machines = self
+            .sim
+            .topo
+            .machines
+            .iter()
+            .enumerate()
+            .map(|(mid, m)| {
+                let st = &self.sim.machine_stats[mid];
+                let epoch = self.sim.machine_epoch[mid];
+                let gen_dir = if self.sim.machine_state[mid] == MachineState::Running {
+                    self.gen_cgroup(&m.name, epoch)
+                } else {
+                    None
+                };
+                MetricsMachineSample {
+                    machine: m.name.clone(),
+                    state: self.sim.machine_state[mid].as_str(),
+                    rx_pkts: st.rx_pkts,
+                    rx_bytes: st.rx_bytes,
+                    tx_pkts: st.tx_pkts,
+                    tx_bytes: st.tx_bytes,
+                    gen_dir,
+                    read_cpu: self.args.cgroup_controllers.cpu,
+                    read_memory: self.args.cgroup_controllers.memory,
+                    cpu_usage_usec: None,
+                    memory_current_bytes: None,
+                }
+            })
+            .collect();
+
+        let gateways = self
+            .sim
+            .topo
+            .gateways
+            .iter()
+            .enumerate()
+            .map(|(gwid, gw_spec)| {
+                let c = self.args.gateways.get(gwid).map(|h| &h.counters);
+                let sim_gw = &self.sim.gateway_stats[gwid];
+                MetricsGatewaySample {
+                    gateway: gw_spec.name.clone(),
+                    rx_pkts: sim_gw.rx_pkts,
+                    tx_pkts: sim_gw.tx_pkts,
+                    active_tcp_flows: c.map_or(0, |c| {
+                        c.active_tcp_flows
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                    }),
+                    active_udp_flows: c.map_or(0, |c| {
+                        c.active_udp_flows
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                    }),
+                    drop_policy: c.map_or(0, |c| {
+                        c.drop_policy.load(std::sync::atomic::Ordering::Relaxed)
+                    }),
+                    drop_overload: c.map_or(0, |c| {
+                        c.drop_overload.load(std::sync::atomic::Ordering::Relaxed)
+                    }),
+                }
+            })
+            .collect();
+
+        MetricsSnapshot {
+            sim: self.sim.topo.sim.clone(),
+            elapsed_ns: at.0.saturating_sub(self.start),
+            inflight_packets: self.sim.inflight_pkts,
+            inflight_bytes: self.sim.inflight_bytes,
+            active_faults: self.sim.active_faults.len(),
+            active_pcap_taps: self.sim.active_pcap_taps(),
+            pcap_dropped: self.sim.pcap_dropped,
+            events_dropped: self.args.event_bus.dropped_count(),
+            lateness: MetricsLateness {
+                samples: self.late.samples,
+                p50_ns: self.late.pct(50),
+                p99_ns: self.late.pct(99),
+                max_ns: (self.late.samples > 0).then_some(self.late.max_ns),
+            },
+            ports,
+            machines,
+            gateways,
+            services: Vec::new(),
+        }
+    }
+
     fn reset(&mut self, at: MonoTime) {
         self.sim.reset_stats_at(at);
         for gw in &self.args.gateways {
@@ -944,6 +1265,21 @@ impl Engine {
                 }
             })
             .collect();
+        let services = self
+            .args
+            .service_shared
+            .snapshot()
+            .into_iter()
+            .map(|s| ServiceFrameJson {
+                name: s.name,
+                machine: s.machine,
+                state: s.state.as_str().to_string(),
+                ready: s.ready,
+                pid: s.pid,
+                restarts: s.restarts,
+                last_exit_code: s.last_exit_code,
+            })
+            .collect();
         GuiSnapshot {
             run_id: self.args.run_id.clone(),
             reset_gen: self.reset_gen,
@@ -955,6 +1291,7 @@ impl Engine {
                 .iter()
                 .map(|s| s.as_str().to_string())
                 .collect(),
+            services,
             active_faults: self.sim.active_faults_json(at),
             lateness: HistSummaryJson {
                 samples: self.late.samples,
@@ -1513,6 +1850,9 @@ mod tests {
         let m1 = Machine { tuns: vec![devnull()], net: devnull(), uts: devnull() };
         let user_file = devnull();
         let (_tx, rx) = std::sync::mpsc::channel();
+        let (eb, _) = EventBus::new("t".into(), "rid-1".into(), 0, None);
+        let (w_tx, _w_rx) = tokio::sync::watch::channel(Vec::new());
+        let (er_tx, _er_rx) = std::sync::mpsc::sync_channel(1);
         let mut eng = Engine {
             args: Args {
                 machines: vec![Some(m0), Some(m1)],
@@ -1523,11 +1863,17 @@ mod tests {
                 max_inflight_bytes: 64 * 1024 * 1024,
                 run_id: "rid-1".into(),
                 gui_port: None,
+                metrics_port: None,
                 cgroup_dir: None,
                 cgroup_controllers: CgroupControllers::default(),
                 gateways: Vec::new(),
                 run_dir: PathBuf::from("/tmp/none"),
                 ready_banner: String::new(),
+                event_bus: eb,
+                service_shared: ServiceSharedState::default(),
+                machine_watch_tx: w_tx,
+                sup_wake: SupervisorWake::new(),
+                engine_ready_tx: er_tx,
             },
             sim: Sim::new(topo, 64 * 1024 * 1024),
             machine_names: vec!["a".into(), "b".into()],
@@ -1542,6 +1888,7 @@ mod tests {
             timerfd: None,
             buf: [0; MAX_PACKET],
             req_rx: rx,
+            last_watch: Vec::new(),
         };
 
         // 1. Paused between exec_begin and exec_attach is rejected

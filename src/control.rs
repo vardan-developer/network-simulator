@@ -14,10 +14,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, Semaphore, oneshot, watch};
 
+use crate::events::EventBus;
 use crate::gui::server::{
-    GuiAppState, GuiFrame, GuiSnapshot, run_http_server, run_sampler,
+    GuiAppState, GuiFrame, GuiSnapshot, MetricsAppState, run_http_server, run_metrics_http_server,
+    run_sampler,
 };
 use crate::gui::{RawStatsSample, StatsSamplerState, TopologyJson, format_watch_frame};
+use crate::metrics::MetricsSnapshot;
+use crate::service::ServiceSharedState;
+use crate::service::linux::{ServiceAttachErr, ServiceAttachOk};
 use crate::ns::{reexec, signal_pending};
 use crate::pcap::{
     BufferedReader, ExactRead, PCAP_CHAN_CAP, PCAP_DEFAULT_SNAPLEN, PCAP_GLOBAL_HDR_LEN,
@@ -41,6 +46,7 @@ pub(crate) enum CtrlReq {
     FaultClear { id: Option<u64> },
     ScenarioRun { events: Vec<ScenarioEvent> },
     ScenarioClear,
+    Services,
 }
 
 pub(crate) enum CtrlMsg {
@@ -50,6 +56,16 @@ pub(crate) enum CtrlMsg {
     },
     GuiSnapshot {
         rsp_tx: oneshot::Sender<GuiSnapshot>,
+    },
+    MetricsSnapshot {
+        rsp_tx: oneshot::Sender<MetricsSnapshot>,
+    },
+    ServiceAttach {
+        machine_id: usize,
+        run_id: String,
+        expected_epoch: Option<u64>,
+        pid: i32,
+        rsp_tx: std::sync::mpsc::SyncSender<Result<ServiceAttachOk, ServiceAttachErr>>,
     },
     PcapStart {
         a: String,
@@ -120,6 +136,7 @@ enum RawCtrlReq {
         events: Vec<ScenarioEvent>,
     },
     ScenarioClear {},
+    Services {},
 }
 
 pub(crate) struct CtrlRsp {
@@ -181,13 +198,17 @@ struct CmsgBuf([u8; 64]);
 
 // ---------------------------------------------------------------- control thread (tokio)
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn serve(
     listen_fd: i32,
     gui_listener: Option<(std::net::TcpListener, u16)>,
+    metrics_listener: Option<(std::net::TcpListener, u16)>,
     mut shutdown_rx: watch::Receiver<bool>,
     ctrl_efd: i32,
     req_tx: Sender<CtrlMsg>,
     topo_json: Option<Arc<TopologyJson>>,
+    service_shared: ServiceSharedState,
+    event_bus: Arc<EventBus>,
     limits: ControlLimits,
     ready_tx: std::sync::mpsc::SyncSender<Res<()>>,
 ) {
@@ -200,6 +221,7 @@ pub(crate) fn serve(
         Err(e) => {
             unsafe { libc::close(listen_fd) };
             drop(gui_listener);
+            drop(metrics_listener);
             let _ = ready_tx.send(Err(format!("tokio runtime: {e}")));
             return;
         }
@@ -229,13 +251,25 @@ pub(crate) fn serve(
             },
             None => None,
         };
+        let tokio_metrics = match metrics_listener {
+            Some((std_tcp, _port)) => match tokio::net::TcpListener::from_std(std_tcp) {
+                Ok(tl) => Some(tl),
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("tokio metrics listener: {e}")));
+                    return;
+                }
+            },
+            None => None,
+        };
 
         let (frame_tx, frame_rx) = watch::channel::<Option<Arc<GuiFrame>>>(None);
         let active_sse = Arc::new(AtomicUsize::new(0));
         let wake_sampler = Arc::new(Notify::new());
+        let metrics_sem = Arc::new(Semaphore::new(4));
 
         let mut sampler_handle = None;
         let mut http_handle = None;
+        let mut metrics_http_handle = None;
         if let Some(tcp_listener) = tokio_gui {
             let s_req_tx = req_tx.clone();
             let s_active = Arc::clone(&active_sse);
@@ -254,15 +288,35 @@ pub(crate) fn serve(
             let app_state = GuiAppState {
                 topo_json: topo_str,
                 sse_sem: Arc::new(Semaphore::new(limits.max_sse_clients)),
+                metrics_sem: Arc::clone(&metrics_sem),
                 active_sse,
                 wake_sampler,
                 frame_rx,
                 shutdown_rx: shutdown_rx.clone(),
+                req_tx: req_tx.clone(),
+                ctrl_efd,
+                service_shared: service_shared.clone(),
+                event_bus: Arc::clone(&event_bus),
             };
             let h_shutdown = shutdown_rx.clone();
             let max_http_conns = limits.max_http_conns;
             http_handle = Some(tokio::spawn(async move {
                 run_http_server(tcp_listener, app_state, max_http_conns, h_shutdown).await;
+            }));
+        }
+
+        if let Some(tcp_listener) = tokio_metrics {
+            let m_state = MetricsAppState {
+                metrics_sem: Arc::clone(&metrics_sem),
+                shutdown_rx: shutdown_rx.clone(),
+                req_tx: req_tx.clone(),
+                ctrl_efd,
+                service_shared: service_shared.clone(),
+            };
+            let m_shutdown = shutdown_rx.clone();
+            let max_http_conns = limits.max_http_conns;
+            metrics_http_handle = Some(tokio::spawn(async move {
+                run_metrics_http_server(tcp_listener, m_state, max_http_conns, m_shutdown).await;
             }));
         }
 
@@ -320,6 +374,9 @@ pub(crate) fn serve(
             if let Some(ref mut h) = http_handle {
                 let _ = h.await;
             }
+            if let Some(ref mut h) = metrics_http_handle {
+                let _ = h.await;
+            }
             if let Some(ref mut h) = sampler_handle {
                 let _ = h.await;
             }
@@ -330,6 +387,9 @@ pub(crate) fn serve(
         {
             tasks.abort_all();
             if let Some(h) = http_handle {
+                h.abort();
+            }
+            if let Some(h) = metrics_http_handle {
                 h.abort();
             }
             if let Some(h) = sampler_handle {
@@ -419,6 +479,7 @@ async fn handle_unix_client(
             RawCtrlReq::FaultClear { id } => CtrlReq::FaultClear { id },
             RawCtrlReq::ScenarioRun { events } => CtrlReq::ScenarioRun { events },
             RawCtrlReq::ScenarioClear {} => CtrlReq::ScenarioClear,
+            RawCtrlReq::Services {} => CtrlReq::Services,
         };
 
         let begin_machine = match &req {
@@ -739,6 +800,7 @@ struct SimInfo {
     switches: u64,
     links: u64,
     gui_url: Option<String>,
+    metrics_url: Option<String>,
 }
 
 fn poll_fd(fd: i32, events: i16, deadline: Instant) -> bool {
@@ -872,6 +934,10 @@ fn probe_sim(sim_dir: &Path) -> Option<SimInfo> {
                     .get("gui_url")
                     .and_then(|g| g.as_str())
                     .map(str::to_string),
+                metrics_url: v
+                    .get("metrics_url")
+                    .and_then(|g| g.as_str())
+                    .map(str::to_string),
             });
         }
         if buf.len() >= PROBE_MAX_LINE {
@@ -957,6 +1023,15 @@ pub(crate) fn ls_client() -> Res<()> {
     } else {
         for s in live {
             let gui = s.gui_url.as_deref().unwrap_or("disabled");
+            if s.gui_url.is_none() {
+                if let Some(ref murl) = s.metrics_url {
+                    println!(
+                        "{}\trun_id={}\tmachines={}\tswitches={}\tlinks={}\tgui={}\tmetrics={}",
+                        s.sim, s.run_id, s.machines, s.switches, s.links, gui, murl
+                    );
+                    continue;
+                }
+            }
             println!(
                 "{}\trun_id={}\tmachines={}\tswitches={}\tlinks={}\tgui={}",
                 s.sim, s.run_id, s.machines, s.switches, s.links, gui
@@ -1498,7 +1573,167 @@ pub(crate) fn scenario_clear_client(sim: Option<&str>) -> Res<()> {
     Ok(())
 }
 
-pub(crate) fn exec_client(sim: Option<&str>, machine: &str, cmd: Vec<String>) -> Res<()> {
+pub(crate) fn services_client(sim: Option<&str>, json_out: bool) -> Res<()> {
+    let v = run_simple_cmd(sim, &json!({ "cmd": "services" }))?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&v).unwrap());
+        return Ok(());
+    }
+    let list = v
+        .get("services")
+        .and_then(|s| s.as_array())
+        .ok_or_else(|| "missing services array in reply".to_string())?;
+    if list.is_empty() {
+        println!("no services configured");
+        return Ok(());
+    }
+    let w_name = list
+        .iter()
+        .filter_map(|x| x.get("name").and_then(|s| s.as_str()).map(str::len))
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    let w_mach = list
+        .iter()
+        .filter_map(|x| x.get("machine").and_then(|s| s.as_str()).map(str::len))
+        .max()
+        .unwrap_or(7)
+        .max(7);
+    println!(
+        "{:<w_name$}  {:<w_mach$}  {:<10}  {:<5}  {:>7}  {:>8}  {:>5}  LOG",
+        "NAME", "MACHINE", "STATE", "READY", "PID", "RESTARTS", "EXIT"
+    );
+    for item in list {
+        let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("?");
+        let machine = item.get("machine").and_then(|x| x.as_str()).unwrap_or("?");
+        let state = item.get("state").and_then(|x| x.as_str()).unwrap_or("?");
+        let ready = item.get("ready").and_then(|x| x.as_bool()).unwrap_or(false);
+        let pid = item
+            .get("pid")
+            .and_then(|x| x.as_u64())
+            .map_or_else(|| "-".to_string(), |p| p.to_string());
+        let restarts = item.get("restarts").and_then(|x| x.as_u64()).unwrap_or(0);
+        let exit_code = item
+            .get("last_exit_code")
+            .and_then(|x| x.as_i64())
+            .map_or_else(|| "-".to_string(), |c| c.to_string());
+        let log_path = item.get("log_path").and_then(|x| x.as_str()).unwrap_or("-");
+        println!(
+            "{name:<w_name$}  {machine:<w_mach$}  {state:<10}  {:<5}  {pid:>7}  {restarts:>8}  {exit_code:>5}  {log_path}",
+            if ready { "true" } else { "false" }
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn logs_client(sim: Option<&str>, service: &str, tail: usize) -> Res<()> {
+    let sim_name = resolve_sim(sim)?;
+    let sock = connect(&sim_name)?;
+    send_cmd(sock.as_raw_fd(), &json!({ "cmd": "services" }))?;
+    let (v, fds) = read_frame(sock.as_raw_fd())?;
+    if !fds.is_empty() {
+        return Err(format!("unexpected {} fds in reply", fds.len()));
+    }
+    let list = v
+        .get("services")
+        .and_then(|s| s.as_array())
+        .ok_or_else(|| "missing services array in reply".to_string())?;
+    let matched_name = list
+        .iter()
+        .filter_map(|x| x.get("name").and_then(|s| s.as_str()))
+        .find(|&n| n == service)
+        .or_else(|| {
+            list.iter()
+                .filter_map(|x| x.get("name").and_then(|s| s.as_str()))
+                .find(|&n| n.eq_ignore_ascii_case(service))
+        })
+        .ok_or_else(|| format!("unknown service '{service}'"))?
+        .to_string();
+
+    let services_dir = PathBuf::from(run_dir_of(&sim_name)).join("services");
+    let dir_c = CString::new(services_dir.as_os_str().as_encoded_bytes())
+        .map_err(|_| "invalid services dir path".to_string())?;
+    let dir_fd = unsafe {
+        libc::open(
+            dir_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        return Err(format!(
+            "open {}: {}",
+            services_dir.display(),
+            io_err(&Error::last_os_error())
+        ));
+    }
+    let _dir_guard = unsafe { OwnedFd::from_raw_fd(dir_fd) };
+
+    let log_fname = format!("{matched_name}.log");
+    let log_c = CString::new(log_fname.as_str()).map_err(|_| "invalid log filename".to_string())?;
+    let log_fd = unsafe {
+        libc::openat(
+            dir_fd,
+            log_c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if log_fd < 0 {
+        return Err(format!(
+            "open {}/{log_fname}: {}",
+            services_dir.display(),
+            io_err(&Error::last_os_error())
+        ));
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(log_fd, &mut st) } != 0 {
+        let e = Error::last_os_error();
+        unsafe { libc::close(log_fd) };
+        return Err(format!("fstat {log_fname}: {e}"));
+    }
+    if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
+        unsafe { libc::close(log_fd) };
+        return Err(format!("{log_fname} is not a regular file"));
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(log_fd) };
+    let mut out = std::io::stdout().lock();
+
+    if tail == 0 {
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf).map_err(|e| format!("read {log_fname}: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            if let Err(e) = out.write_all(&buf[..n]) {
+                if e.kind() == ErrorKind::BrokenPipe {
+                    return Ok(());
+                }
+                return Err(format!("stdout: {e}"));
+            }
+        }
+        let _ = out.flush();
+    } else {
+        let data = crate::service::read_tail_lines_from_file(
+            &mut file,
+            tail,
+            crate::service::MAX_TAIL_BYTES,
+        )
+        .map_err(|e| format!("read {log_fname}: {e}"))?;
+        if let Err(e) = out.write_all(&data).and_then(|_| out.flush()) {
+            if e.kind() != ErrorKind::BrokenPipe {
+                return Err(format!("stdout: {e}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn exec_client(
+    sim: Option<&str>,
+    machine: &str,
+    workdir: Option<&str>,
+    cmd: Vec<String>,
+) -> Res<()> {
     let sim = resolve_sim(sim)?;
     let sock = connect(&sim)?;
     send_cmd(sock.as_raw_fd(), &json!({ "cmd": "exec_begin", "machine": machine }))?;
@@ -1579,6 +1814,34 @@ pub(crate) fn exec_client(sim: Option<&str>, machine: &str, cmd: Vec<String>) ->
     setns_or_err(fds[2].as_raw_fd(), libc::CLONE_NEWUTS, "uts")?;
     drop(fds);
 
+    enter_private_mounts_and_cwd(
+        &hosts,
+        &resolv,
+        private_tmp.as_deref(),
+        private_run.as_deref(),
+        orig_cwd.as_deref(),
+        workdir,
+    )?;
+
+    std::env::remove_var("NETSIM_EXEC_SCOPED");
+    let c: Vec<CString> = cmd
+        .iter()
+        .map(|s| CString::new(s.as_str()).unwrap_or_else(|_| CString::new("").unwrap()))
+        .collect();
+    let mut ptrs: Vec<*const libc::c_char> = c.iter().map(|s| s.as_ptr()).collect();
+    ptrs.push(std::ptr::null());
+    unsafe { libc::execvp(c[0].as_ptr(), ptrs.as_ptr()) };
+    Err(format!("execvp {}: {}", cmd[0], io_err(&Error::last_os_error())))
+}
+
+pub(crate) fn enter_private_mounts_and_cwd(
+    hosts: &str,
+    resolv: &str,
+    private_tmp: Option<&str>,
+    private_run: Option<&str>,
+    orig_cwd: Option<&Path>,
+    workdir: Option<&str>,
+) -> Res<()> {
     if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
         return Err(format!(
             "unshare(CLONE_NEWNS): {}",
@@ -1588,10 +1851,10 @@ pub(crate) fn exec_client(sim: Option<&str>, machine: &str, cmd: Vec<String>) ->
     mount_path(None, "/", libc::MS_REC | libc::MS_PRIVATE)?;
 
     // Pin all source directory FDs AFTER unshare(CLONE_NEWNS)+MS_PRIVATE and BEFORE overlaying /tmp or /run.
-    let (hosts_dir_fd, hosts_name) = split_parent_and_name(&hosts)?;
-    let (resolv_dir_fd, resolv_name) = split_parent_and_name(&resolv)?;
-    let fd_tmp = private_tmp.as_deref().map(|p| open_dir_fd(Path::new(p))).transpose()?;
-    let fd_run = private_run.as_deref().map(|p| open_dir_fd(Path::new(p))).transpose()?;
+    let (hosts_dir_fd, hosts_name) = split_parent_and_name(hosts)?;
+    let (resolv_dir_fd, resolv_name) = split_parent_and_name(resolv)?;
+    let fd_tmp = private_tmp.map(|p| open_dir_fd(Path::new(p))).transpose()?;
+    let fd_run = private_run.map(|p| open_dir_fd(Path::new(p))).transpose()?;
 
     if let Some(ref fd) = fd_tmp {
         fchdir_fd(fd.as_raw_fd(), "private /tmp")?;
@@ -1615,23 +1878,17 @@ pub(crate) fn exec_client(sim: Option<&str>, machine: &str, cmd: Vec<String>) ->
     mount_path(Some(&resolv_name), "/etc/resolv.conf", libc::MS_BIND)?;
 
     drop((hosts_dir_fd, resolv_dir_fd, fd_tmp, fd_run));
-    if let Some(ref cwd) = orig_cwd {
+    if let Some(cwd) = orig_cwd {
         if std::env::set_current_dir(cwd).is_err() {
             let _ = std::env::set_current_dir("/");
         }
     } else {
         let _ = std::env::set_current_dir("/");
     }
-
-    std::env::remove_var("NETSIM_EXEC_SCOPED");
-    let c: Vec<CString> = cmd
-        .iter()
-        .map(|s| CString::new(s.as_str()).unwrap_or_else(|_| CString::new("").unwrap()))
-        .collect();
-    let mut ptrs: Vec<*const libc::c_char> = c.iter().map(|s| s.as_ptr()).collect();
-    ptrs.push(std::ptr::null());
-    unsafe { libc::execvp(c[0].as_ptr(), ptrs.as_ptr()) };
-    Err(format!("execvp {}: {}", cmd[0], io_err(&Error::last_os_error())))
+    if let Some(wd) = workdir {
+        std::env::set_current_dir(wd).map_err(|e| format!("chdir {wd}: {e}"))?;
+    }
+    Ok(())
 }
 
 fn open_dir_fd(dir: &Path) -> Res<OwnedFd> {
@@ -2072,13 +2329,17 @@ mod tests {
         });
 
         let ctrl_thread = std::thread::spawn(move || {
+            let (eb, _) = EventBus::new("test".into(), "r".into(), 0, None);
             serve(
                 listen_fd,
+                None,
                 None,
                 shutdown_rx,
                 efd_val,
                 req_tx,
                 Some(topo_json),
+                ServiceSharedState::default(),
+                eb,
                 ControlLimits::default(),
                 ready_tx,
             );
@@ -2240,6 +2501,7 @@ mod tests {
                             elapsed_ns: start.elapsed().as_nanos() as u64,
                             ports: Vec::new(),
                             machines: vec!["running".into(), "running".into()],
+                            services: Vec::new(),
                             active_faults: Vec::new(),
                             lateness: HistSummaryJson { samples: 0, p50_ns: None, p99_ns: None, max_ns: None },
                             tun_write: HistSummaryJson { samples: 0, p50_ns: None, p99_ns: None, max_ns: None },
@@ -2254,13 +2516,17 @@ mod tests {
         });
 
         let ctrl_thread = std::thread::spawn(move || {
+            let (eb, _) = EventBus::new("test".into(), "r".into(), 0, None);
             serve(
                 listen_fd,
                 Some((std_tcp, port)),
+                None,
                 shutdown_rx,
                 efd_val,
                 req_tx,
                 Some(topo_json),
+                ServiceSharedState::default(),
+                eb,
                 ControlLimits::default(),
                 ready_tx,
             );
@@ -2469,7 +2735,20 @@ mod tests {
 
         let limits = ControlLimits { max_clients: 2, max_http_conns: 4, max_sse_clients: 2 };
         let ctrl_thread = std::thread::spawn(move || {
-            serve(listen_fd, None, shutdown_rx, efd_val, req_tx, None, limits, ready_tx);
+            let (eb, _) = EventBus::new("test".into(), "r".into(), 0, None);
+            serve(
+                listen_fd,
+                None,
+                None,
+                shutdown_rx,
+                efd_val,
+                req_tx,
+                None,
+                ServiceSharedState::default(),
+                eb,
+                limits,
+                ready_tx,
+            );
         });
         ready_rx.recv().unwrap().unwrap();
 

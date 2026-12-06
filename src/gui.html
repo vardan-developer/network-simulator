@@ -9,7 +9,7 @@
     --bg: #141417;
     --surface-1: #1d1d22;
     --surface-2: #2d2d33;
-    --border-subtle: rgb(255 255 255 / 0.08);
+    --border-subtle: rgb(255 255 255 / 0.10);
     --border-strong: rgb(255 255 255 / 0.16);
     --ink: #f6f4f2;
     --ink-muted: #b4b1af;
@@ -143,6 +143,7 @@
     font-size: 12px;
     font-weight: 600;
     color: var(--ink);
+    font-variant-numeric: tabular-nums;
   }
 
   .metric-chip.warn {
@@ -175,7 +176,7 @@
 
   main.workspace {
     display: grid;
-    grid-template-columns: 1fr 370px;
+    grid-template-columns: 1fr 380px;
     min-height: 0;
     overflow: hidden;
   }
@@ -228,6 +229,131 @@
     border-radius: 2px;
   }
 
+  /* Concentric floating bottom-right toolbar (10px outer, 4px pad, 6px inner) */
+  .canvas-toolbar {
+    position: absolute;
+    right: 12px;
+    bottom: 12px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 10px;
+    background: var(--surface-2);
+    border: 1px solid var(--border-strong);
+    z-index: 20;
+  }
+
+  .search-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
+  .tb-input {
+    width: 204px;
+    height: 28px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--surface-1);
+    color: var(--ink);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    outline: none;
+  }
+
+  .tb-input::placeholder {
+    color: var(--ink-muted);
+  }
+
+  .tb-input:focus {
+    border-color: var(--border-strong);
+  }
+
+  .search-dropdown {
+    position: absolute;
+    bottom: 34px;
+    left: 0;
+    width: 280px;
+    max-height: 240px;
+    overflow-y: auto;
+    background: var(--surface-2);
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    padding: 4px;
+    display: none;
+    flex-direction: column;
+    gap: 2px;
+    z-index: 30;
+  }
+
+  .search-dropdown.open {
+    display: flex;
+  }
+
+  .search-opt {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    background: transparent;
+    border: none;
+    color: var(--ink);
+    text-align: left;
+    cursor: pointer;
+    font-family: var(--font-mono);
+    font-size: 12px;
+  }
+
+  .search-opt:hover {
+    background: var(--surface-1);
+  }
+
+  .search-opt-sub {
+    font-size: 10.5px;
+    color: var(--ink-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tb-btn {
+    appearance: none;
+    height: 28px;
+    min-width: 28px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--surface-1);
+    color: var(--ink);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    white-space: nowrap;
+  }
+
+  .tb-btn:hover {
+    border-color: var(--border-strong);
+    background: #25252b;
+  }
+
+  .tb-zoom {
+    min-width: 46px;
+    padding: 0 6px;
+    text-align: center;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--ink-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
   aside.inspector {
     background: var(--surface-1);
     border-left: 1px solid var(--border-subtle);
@@ -274,27 +400,38 @@
     border: 1px solid var(--border-subtle);
     background: var(--surface-1);
     color: var(--ink-muted);
+    font-variant-numeric: tabular-nums;
   }
 
-  .badge.up, .badge.running {
+  .badge.up, .badge.running, .badge.ready {
     color: var(--green);
     border-color: rgb(34 197 94 / 0.35);
   }
 
-  .badge.paused {
+  .badge.paused, .badge.unready, .badge.starting, .badge.restarting {
     color: var(--amber);
     border-color: rgb(245 158 11 / 0.4);
   }
 
-  .badge.down, .badge.crashed, .badge.crashing {
+  .badge.down, .badge.crashed, .badge.crashing, .badge.failed {
     color: var(--red);
     border-color: rgb(239 68 68 / 0.45);
+  }
+
+  .badge.exited {
+    color: var(--ink-muted);
+    border-color: var(--border-subtle);
   }
 
   .list {
     display: flex;
     flex-direction: column;
     gap: 6px;
+  }
+
+  .scroll-list {
+    max-height: 220px;
+    overflow-y: auto;
   }
 
   .row-item {
@@ -339,6 +476,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    font-variant-numeric: tabular-nums;
   }
 
   .kv-grid {
@@ -367,6 +505,7 @@
     font-weight: 600;
     color: var(--ink);
     margin-top: 1px;
+    font-variant-numeric: tabular-nums;
   }
 
   .spark-box {
@@ -419,6 +558,10 @@
     pointer-events: none;
   }
 
+  .cluster-card, .collapse-pill {
+    cursor: pointer;
+  }
+
   @media (max-width: 900px) {
     main.workspace {
       grid-template-columns: 1fr;
@@ -427,6 +570,9 @@
     aside.inspector {
       border-left: none;
       border-top: 1px solid var(--border-subtle);
+    }
+    .tb-input {
+      width: 120px;
     }
   }
 </style>
@@ -470,6 +616,17 @@
         <span class="legend-item"><span class="legend-swatch" style="background:#ef4444"></span>100% / down</span>
         <span class="legend-item"><span class="legend-swatch" style="background:#38bdf8"></span>unlimited</span>
       </div>
+      <div id="canvas-toolbar" class="canvas-toolbar">
+        <div class="search-wrap">
+          <input id="search-input" class="tb-input" type="text" placeholder="Search nodes, IPs, svcs…" autocomplete="off" spellcheck="false">
+          <div id="search-dropdown" class="search-dropdown"></div>
+        </div>
+        <button id="zoom-out-btn" class="tb-btn" type="button" title="Zoom out">−</button>
+        <span id="zoom-readout" class="tb-zoom">100%</span>
+        <button id="zoom-in-btn" class="tb-btn" type="button" title="Zoom in">+</button>
+        <button id="fit-btn" class="tb-btn" type="button">Fit</button>
+        <button id="toggle-racks-btn" class="tb-btn" type="button" style="display:none">Expand All</button>
+      </div>
     </div>
     <aside id="inspector" class="inspector"></aside>
   </main>
@@ -481,15 +638,35 @@
 
   const SVG_NS = "http://www.w3.org/2000/svg";
   const HIST_LEN = 240;
+  const MAX_EVENT_ROWS = 50;
 
   let topo = null;
   let lastStats = null;
   let selectedLinkId = null;
-  let linkViews = [];
-  let nodeViews = [];
+  let selectedNodeId = null;
+
+  let nodeById = new Map();
+  let incidentLinks = new Map();
+  let machineIndexByNodeId = new Map();
+  let machineNodesOrdered = [];
+  let clusters = []; // [{ id, switchId, switchName, switchTier, members: [node], memberIds: Set, memberLinks: [link], abPortIds: [], baPortIds: [] }]
+  let clusterById = new Map();
+  let nodeToClusterId = new Map();
+  let collapsedClusters = new Set();
+
+  let linkViews = [];   // regular links
+  let trunkViews = [];  // cluster aggregate trunk edges
+  let nodeViews = [];   // visible topo nodes
+  let clusterViews = []; // visible collapsed cluster cards
+  let visibleCoords = new Map(); // id (node.id or cluster.id) -> {x, y}
+
   let inspectorMode = null; // "overview" | "link:<id>"
   let overviewRefs = null;
   let linkInspectorRefs = null;
+
+  // Incremental live events buffer (bounded to MAX_EVENT_ROWS)
+  let eventItems = [];
+  let eventsPausedReason = null;
 
   // Compact typed-array 60s history
   let histElapsedSec = new Float64Array(HIST_LEN);
@@ -503,14 +680,19 @@
   let panX = 0;
   let panY = 0;
   let scale = 1;
+  let minScale = 0.15;
   let contentBounds = { minX: 0, minY: 0, maxX: 800, maxY: 500 };
+  let suppressNextClick = false;
 
-  const svgEl = document.getElementById("topo-svg");
   const viewportEl = document.getElementById("viewport");
   const linksLayer = document.getElementById("links-layer");
   const nodesLayer = document.getElementById("nodes-layer");
   const canvasWrap = document.getElementById("canvas-wrap");
   const inspectorEl = document.getElementById("inspector");
+  const zoomReadoutEl = document.getElementById("zoom-readout");
+  const toggleRacksBtn = document.getElementById("toggle-racks-btn");
+  const searchInput = document.getElementById("search-input");
+  const searchDropdown = document.getElementById("search-dropdown");
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -530,35 +712,42 @@
   }
 
   function fmtRate(bps) {
-    if (bps === null || bps === undefined) return "-";
+    if (bps === null || bps === undefined) return "—";
     if (bps >= 1e9) return (bps / 1e9).toFixed(2) + " Gbps";
     if (bps >= 1e6) return (bps / 1e6).toFixed(2) + " Mbps";
     if (bps >= 1e3) return (bps / 1e3).toFixed(1) + " Kbps";
     return bps + " bps";
   }
 
+  function fmtShortRate(bps) {
+    if (bps === null || bps === undefined) return "—";
+    if (bps >= 1e9) return (bps / 1e9).toFixed(1) + "G";
+    if (bps >= 1e6) return (bps / 1e6).toFixed(1) + "M";
+    if (bps >= 1e3) return (bps / 1e3).toFixed(0) + "K";
+    return bps + "b";
+  }
+
   function fmtBytes(b) {
-    if (b === null || b === undefined) return "-";
+    if (b === null || b === undefined) return "—";
     if (b >= 1e6) return (b / 1e6).toFixed(2) + " MB";
     if (b >= 1e3) return (b / 1e3).toFixed(1) + " KB";
     return b + " B";
   }
 
   function fmtNs(ns) {
-    if (ns === null || ns === undefined) return "-";
+    if (ns === null || ns === undefined) return "—";
     if (ns >= 1e6) return (ns / 1e6).toFixed(2) + "ms";
     if (ns >= 1e3) return (ns / 1e3).toFixed(1) + "us";
     return ns + "ns";
   }
 
   function fmtPct(u) {
-    if (u === null || u === undefined) return "-";
+    if (u === null || u === undefined) return "—";
     return (u * 100).toFixed(1) + "%";
   }
 
   function oklchRamp(util) {
     const u = Math.max(0, Math.min(1, util));
-    // #22c55e (0.723, 0.191, 142.5) -> #f59e0b (0.769, 0.171, 70.1) -> #ef4444 (0.637, 0.208, 25.3)
     let L, C, H;
     if (u <= 0.5) {
       const t = u * 2.0;
@@ -582,11 +771,29 @@
     };
   }
 
+  function computeFitScale() {
+    const rect = canvasWrap.getBoundingClientRect();
+    const w = Math.max(200, rect.width);
+    const h = Math.max(200, rect.height);
+    const bw = Math.max(120, contentBounds.maxX - contentBounds.minX);
+    const bh = Math.max(120, contentBounds.maxY - contentBounds.minY);
+    const pad = 48;
+    return Math.min((w - pad * 2) / bw, (h - pad * 2) / bh, 1.8);
+  }
+
+  function updateMinScale() {
+    const fit = computeFitScale();
+    minScale = Math.max(0.01, Math.min(0.15, fit * 0.85));
+  }
+
   function applyTransform() {
     viewportEl.setAttribute(
       "transform",
       "translate(" + panX.toFixed(2) + " " + panY.toFixed(2) + ") scale(" + scale.toFixed(4) + ")"
     );
+    if (zoomReadoutEl) {
+      zoomReadoutEl.textContent = Math.round(scale * 100) + "%";
+    }
   }
 
   function fitView() {
@@ -595,57 +802,107 @@
     const h = Math.max(200, rect.height);
     const bw = Math.max(120, contentBounds.maxX - contentBounds.minX);
     const bh = Math.max(120, contentBounds.maxY - contentBounds.minY);
-    const pad = 48;
-    scale = Math.min((w - pad * 2) / bw, (h - pad * 2) / bh, 1.8);
-    scale = Math.max(0.15, scale);
+    const fit = computeFitScale();
+    minScale = Math.max(0.01, Math.min(0.15, fit * 0.85));
+    scale = Math.max(minScale, fit);
     panX = (w - bw * scale) / 2 - contentBounds.minX * scale;
     panY = (h - bh * scale) / 2 - contentBounds.minY * scale;
     applyTransform();
   }
 
+  function zoomAroundCenter(factor) {
+    const rect = canvasWrap.getBoundingClientRect();
+    const mx = rect.width / 2;
+    const my = rect.height / 2;
+    const nextScale = Math.max(minScale, Math.min(4.0, scale * factor));
+    const ratio = nextScale / scale;
+    panX = mx - (mx - panX) * ratio;
+    panY = my - (my - panY) * ratio;
+    scale = nextScale;
+    applyTransform();
+  }
+
+  function focusOnPoint(x, y) {
+    const rect = canvasWrap.getBoundingClientRect();
+    const w = Math.max(200, rect.width);
+    const h = Math.max(200, rect.height);
+    scale = Math.max(scale, 0.85);
+    scale = Math.min(4.0, Math.max(minScale, scale));
+    panX = w / 2 - x * scale;
+    panY = h / 2 - y * scale;
+    applyTransform();
+  }
+
   function initPanZoom() {
-    let dragging = false;
+    let pointerActive = false;
+    let didDrag = false;
+    let pointerId = null;
     let startX = 0;
     let startY = 0;
     let origPanX = 0;
     let origPanY = 0;
 
+    canvasWrap.addEventListener("click", function (ev) {
+      if (suppressNextClick) {
+        suppressNextClick = false;
+        ev.stopPropagation();
+        ev.preventDefault();
+      }
+    }, true);
+
     canvasWrap.addEventListener("pointerdown", function (ev) {
-      if (ev.target && ev.target.classList && ev.target.classList.contains("link-hit")) {
+      if (ev.button !== 0) return;
+      if (ev.target && ev.target.closest && ev.target.closest(".canvas-toolbar, input, button, .search-dropdown")) {
         return;
       }
-      dragging = true;
+      pointerActive = true;
+      didDrag = false;
+      pointerId = ev.pointerId;
       startX = ev.clientX;
       startY = ev.clientY;
       origPanX = panX;
       origPanY = panY;
-      canvasWrap.classList.add("dragging");
-      canvasWrap.setPointerCapture(ev.pointerId);
     });
 
     canvasWrap.addEventListener("pointermove", function (ev) {
-      if (!dragging) return;
-      panX = origPanX + (ev.clientX - startX);
-      panY = origPanY + (ev.clientY - startY);
+      if (!pointerActive) return;
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (!didDrag) {
+        if (Math.hypot(dx, dy) < 4) return;
+        didDrag = true;
+        canvasWrap.classList.add("dragging");
+        try { canvasWrap.setPointerCapture(pointerId); } catch (_) {}
+      }
+      panX = origPanX + dx;
+      panY = origPanY + dy;
       applyTransform();
     });
 
     function endDrag(ev) {
-      if (!dragging) return;
-      dragging = false;
-      canvasWrap.classList.remove("dragging");
-      try { canvasWrap.releasePointerCapture(ev.pointerId); } catch (_) {}
+      if (!pointerActive) return;
+      pointerActive = false;
+      if (didDrag) {
+        suppressNextClick = true;
+        setTimeout(() => { suppressNextClick = false; }, 0);
+        canvasWrap.classList.remove("dragging");
+        try { canvasWrap.releasePointerCapture(ev.pointerId); } catch (_) {}
+      }
+      didDrag = false;
     }
     canvasWrap.addEventListener("pointerup", endDrag);
     canvasWrap.addEventListener("pointercancel", endDrag);
 
     canvasWrap.addEventListener("wheel", function (ev) {
+      if (ev.target && ev.target.closest && ev.target.closest(".search-dropdown")) {
+        return;
+      }
       ev.preventDefault();
       const rect = canvasWrap.getBoundingClientRect();
       const mx = ev.clientX - rect.left;
       const my = ev.clientY - rect.top;
       const factor = ev.deltaY < 0 ? 1.12 : 0.89;
-      const nextScale = Math.max(0.1, Math.min(4.0, scale * factor));
+      const nextScale = Math.max(minScale, Math.min(4.0, scale * factor));
       const ratio = nextScale / scale;
       panX = mx - (mx - panX) * ratio;
       panY = my - (my - panY) * ratio;
@@ -654,46 +911,189 @@
     }, { passive: false });
 
     document.getElementById("reset-view-btn").addEventListener("click", fitView);
+    document.getElementById("fit-btn").addEventListener("click", fitView);
+    document.getElementById("zoom-in-btn").addEventListener("click", function () { zoomAroundCenter(1.2); });
+    document.getElementById("zoom-out-btn").addEventListener("click", function () { zoomAroundCenter(1 / 1.2); });
+    toggleRacksBtn.addEventListener("click", function () {
+      if (clusters.length === 0) return;
+      const allCollapsed = collapsedClusters.size === clusters.length;
+      if (allCollapsed) {
+        collapsedClusters.clear();
+      } else {
+        for (const c of clusters) collapsedClusters.add(c.id);
+      }
+      updateToggleRacksButton();
+      buildTopologySvg({ fit: false });
+      if (lastStats) applyStatsToSvg(lastStats);
+    });
   }
 
-  function buildTopologySvg() {
+  function updateToggleRacksButton() {
+    if (clusters.length === 0) {
+      toggleRacksBtn.style.display = "none";
+      return;
+    }
+    toggleRacksBtn.style.display = "inline-flex";
+    const anyCollapsed = collapsedClusters.size > 0;
+    toggleRacksBtn.textContent = anyCollapsed ? "Expand All" : "Collapse Racks";
+  }
+
+  function indexFullTopology() {
+    nodeById = new Map();
+    incidentLinks = new Map();
+    machineIndexByNodeId = new Map();
+    machineNodesOrdered = [];
+    clusters = [];
+    clusterById = new Map();
+    nodeToClusterId = new Map();
+    collapsedClusters = new Set();
+
+    let seqMachineIdx = 0;
+    for (const n of topo.nodes) {
+      nodeById.set(n.id, n);
+      incidentLinks.set(n.id, []);
+      if (n.kind === "machine") {
+        const mid = (typeof n.machine_index === "number") ? n.machine_index : seqMachineIdx;
+        machineIndexByNodeId.set(n.id, mid);
+        machineNodesOrdered.push({ node: n, machineIndex: mid });
+        seqMachineIdx++;
+      }
+    }
+    for (const l of topo.links) {
+      if (incidentLinks.has(l.a_id)) incidentLinks.get(l.a_id).push(l);
+      if (incidentLinks.has(l.b_id)) incidentLinks.get(l.b_id).push(l);
+    }
+
+    // Strict physical-link rack clustering:
+    // M.kind === "machine" && !M.ip_forward && nics.length <= 1
+    // && incidentLinks[M.id].length === 1 && peer S.kind === "switch", >= 4 hosts per S.
+    const bySwitch = new Map();
+    for (const n of topo.nodes) {
+      if (n.kind !== "machine" || n.ip_forward || (n.nics && n.nics.length > 1)) {
+        continue;
+      }
+      const inc = incidentLinks.get(n.id) || [];
+      if (inc.length !== 1) continue;
+      const l = inc[0];
+      const peerId = l.a_id === n.id ? l.b_id : l.a_id;
+      const peer = nodeById.get(peerId);
+      if (!peer || peer.kind !== "switch") continue;
+      if (!bySwitch.has(peerId)) bySwitch.set(peerId, []);
+      bySwitch.get(peerId).push({ node: n, link: l });
+    }
+
+    for (const [swId, items] of bySwitch.entries()) {
+      if (items.length < 4) continue;
+      const sw = nodeById.get(swId);
+      const cid = "cluster:" + swId;
+      const members = items.map((x) => x.node).sort((a, b) => a.order - b.order);
+      const memberIds = new Set(members.map((m) => m.id));
+      const memberMachineIndices = members.map((m) => machineIndexByNodeId.get(m.id));
+      const abPortIds = [];
+      const baPortIds = [];
+      for (const { node: m, link: l } of items) {
+        if (l.a_id === m.id) {
+          abPortIds.push(l.port_ab_id); // host -> switch
+          baPortIds.push(l.port_ba_id); // switch -> host
+        } else {
+          abPortIds.push(l.port_ba_id); // host -> switch
+          baPortIds.push(l.port_ab_id); // switch -> host
+        }
+        nodeToClusterId.set(m.id, cid);
+      }
+      const cl = {
+        id: cid,
+        switchId: swId,
+        switchName: sw.name,
+        switchTier: sw.tier,
+        switchOrder: sw.order,
+        members,
+        memberIds,
+        memberMachineIndices,
+        abPortIds,
+        baPortIds,
+        tier: sw.tier + 1,
+      };
+      clusters.push(cl);
+      clusterById.set(cid, cl);
+    }
+
+    if (topo.nodes.length > 48) {
+      for (const c of clusters) {
+        collapsedClusters.add(c.id);
+      }
+    }
+    updateToggleRacksButton();
+
+    const totalPorts = topo.links.length * 2;
+    portRateMbps = Array.from({ length: totalPorts }, () => new Float32Array(HIST_LEN));
+    portQFillPct = Array.from({ length: totalPorts }, () => new Uint8Array(HIST_LEN));
+  }
+
+  function buildTopologySvg(opts) {
+    const shouldFit = !opts || opts.fit !== false;
     while (linksLayer.firstChild) linksLayer.removeChild(linksLayer.firstChild);
     while (nodesLayer.firstChild) nodesLayer.removeChild(nodesLayer.firstChild);
     linkViews = [];
+    trunkViews = [];
     nodeViews = [];
+    clusterViews = [];
+    visibleCoords = new Map();
+
+    const hiddenNodeIds = new Set();
+    for (const cid of collapsedClusters) {
+      const cl = clusterById.get(cid);
+      if (cl) {
+        for (const mid of cl.memberIds) hiddenNodeIds.add(mid);
+      }
+    }
 
     const tierGroups = new Map();
+    const pushTierItem = (tier, item) => {
+      if (!tierGroups.has(tier)) tierGroups.set(tier, []);
+      tierGroups.get(tier).push(item);
+    };
+
     for (const n of topo.nodes) {
-      if (!tierGroups.has(n.tier)) tierGroups.set(n.tier, []);
-      tierGroups.get(n.tier).push(n);
+      if (hiddenNodeIds.has(n.id)) continue;
+      pushTierItem(n.tier, { isCluster: false, sortOrder: n.order, node: n });
     }
+    for (const cl of clusters) {
+      if (!collapsedClusters.has(cl.id)) continue;
+      pushTierItem(cl.tier, { isCluster: true, sortOrder: cl.switchOrder * 10000 + cl.switchId, cluster: cl });
+    }
+
     const tiers = Array.from(tierGroups.keys()).sort((a, b) => a - b);
     for (const t of tiers) {
-      tierGroups.get(t).sort((a, b) => a.order - b.order);
+      tierGroups.get(t).sort((a, b) => a.sortOrder - b.sortOrder);
     }
 
     const maxTierWidth = Math.max(1, ...tiers.map((t) => tierGroups.get(t).length));
-    const nodeW = maxTierWidth > 16 ? 112 : 144;
+    const nodeW = maxTierWidth > 16 ? 116 : 148;
     const nodeH = 44;
-    const xGap = maxTierWidth > 16 ? 124 : 172;
-    const yGap = 136;
+    const clW = 160;
+    const clH = 54;
+    const xGap = maxTierWidth > 16 ? 128 : 178;
+    const yGap = 140;
 
-    const coords = new Array(topo.nodes.length);
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-
     for (let ti = 0; ti < tiers.length; ti++) {
       const t = tiers[ti];
       const group = tierGroups.get(t);
       const y = ti * yGap;
-      const totalW = (group.length - 1) * xGap;
+      const slotGap = group.some((g) => g.isCluster) ? Math.max(xGap, clW + 24) : xGap;
+      const totalW = (group.length - 1) * slotGap;
       for (let idx = 0; idx < group.length; idx++) {
-        const n = group[idx];
-        const x = idx * xGap - totalW / 2;
-        coords[n.id] = { x, y };
-        minX = Math.min(minX, x - nodeW / 2);
-        maxX = Math.max(maxX, x + nodeW / 2);
-        minY = Math.min(minY, y - nodeH / 2);
-        maxY = Math.max(maxY, y + nodeH / 2);
+        const item = group[idx];
+        const x = idx * slotGap - totalW / 2;
+        const w = item.isCluster ? clW : nodeW;
+        const h = item.isCluster ? clH : nodeH;
+        const key = item.isCluster ? item.cluster.id : item.node.id;
+        visibleCoords.set(key, { x, y, w, h });
+        minX = Math.min(minX, x - w / 2);
+        maxX = Math.max(maxX, x + w / 2);
+        minY = Math.min(minY, y - h / 2);
+        maxY = Math.max(maxY, y + h / 2);
       }
     }
     contentBounds = {
@@ -702,14 +1102,19 @@
       maxX: isFinite(maxX) ? maxX : 100,
       maxY: isFinite(maxY) ? maxY : 100,
     };
+    updateMinScale();
 
     const anyBounded = topo.links.some((l) => l.bw_ab_bps !== null || l.bw_ba_bps !== null);
 
+    // Regular visible links
     for (const l of topo.links) {
-      const p1 = coords[l.a_id];
-      const p2 = coords[l.b_id];
-      const pLo = coords[Math.min(l.a_id, l.b_id)];
-      const pHi = coords[Math.max(l.a_id, l.b_id)];
+      if (hiddenNodeIds.has(l.a_id) || hiddenNodeIds.has(l.b_id)) continue;
+      const p1 = visibleCoords.get(l.a_id);
+      const p2 = visibleCoords.get(l.b_id);
+      if (!p1 || !p2) continue;
+
+      const pLo = visibleCoords.get(Math.min(l.a_id, l.b_id));
+      const pHi = visibleCoords.get(Math.max(l.a_id, l.b_id));
       const cdx = pHi.x - pLo.x;
       const cdy = pHi.y - pLo.y;
       const len = Math.hypot(cdx, cdy) || 1;
@@ -719,10 +1124,9 @@
       const offset = (l.parallel_index - (l.parallel_total - 1) / 2) * spread;
       const cx = (p1.x + p2.x) / 2 + nx * offset;
       const cy = (p1.y + p2.y) / 2 + ny * offset;
-      const d =
-        l.parallel_total > 1
-          ? "M " + p1.x + " " + p1.y + " Q " + cx.toFixed(1) + " " + cy.toFixed(1) + " " + p2.x + " " + p2.y
-          : "M " + p1.x + " " + p1.y + " L " + p2.x + " " + p2.y;
+      const d = l.parallel_total > 1
+        ? "M " + p1.x + " " + p1.y + " Q " + cx.toFixed(1) + " " + cy.toFixed(1) + " " + p2.x + " " + p2.y
+        : "M " + p1.x + " " + p1.y + " L " + p2.x + " " + p2.y;
 
       let width = 3.0;
       if (anyBounded) {
@@ -731,26 +1135,13 @@
           const logBw = Math.log10(bw);
           const norm = Math.max(0, Math.min(1, (logBw - 5) / 6));
           width = 2.2 + norm * 5.8;
-        } else {
-          width = 3.0;
         }
       }
 
-      const haloPath = svg("path", {
-        d,
-        class: "link-halo",
-        "stroke-width": (width + 7).toFixed(1),
-      });
-      const visPath = svg("path", {
-        d,
-        class: "link-vis",
-        "stroke-width": width.toFixed(2),
-        stroke: "rgb(255 255 255 / 0.22)",
-      });
-      const hitPath = svg("path", {
-        d,
-        class: "link-hit",
-      });
+      const haloPath = svg("path", { d, class: "link-halo", "stroke-width": (width + 7).toFixed(1) });
+      if (selectedLinkId === l.id) haloPath.style.display = "inline";
+      const visPath = svg("path", { d, class: "link-vis", "stroke-width": width.toFixed(2), stroke: "rgb(255 255 255 / 0.22)" });
+      const hitPath = svg("path", { d, class: "link-hit" });
       hitPath.addEventListener("click", function (ev) {
         ev.stopPropagation();
         selectLink(l.id);
@@ -758,9 +1149,7 @@
 
       const ptAb = quadPoint(p1.x, p1.y, cx, cy, p2.x, p2.y, 0.28);
       const ptBa = quadPoint(p1.x, p1.y, cx, cy, p2.x, p2.y, 0.72);
-      const qW = 22;
-      const qH = 5;
-
+      const qW = 22, qH = 5;
       function makeQBar(pt) {
         const g = svg("g", { transform: "translate(" + (pt.x - qW / 2).toFixed(1) + " " + (pt.y - qH / 2).toFixed(1) + ")", "pointer-events": "none" });
         const bg = svg("rect", { width: qW, height: qH, rx: 2, fill: "rgb(20 20 23 / 0.88)", stroke: "rgb(255 255 255 / 0.16)", "stroke-width": "0.8" });
@@ -769,7 +1158,6 @@
         g.appendChild(fill);
         return { g, fill };
       }
-
       const qAb = makeQBar(ptAb);
       const qBa = makeQBar(ptBa);
 
@@ -779,63 +1167,66 @@
       linksLayer.appendChild(qBa.g);
       linksLayer.appendChild(hitPath);
 
-      linkViews.push({
-        link: l,
-        haloPath,
-        visPath,
-        qFillAb: qAb.fill,
-        qFillBa: qBa.fill,
-        qMaxW: qW,
+      linkViews.push({ link: l, haloPath, visPath, qFillAb: qAb.fill, qFillBa: qBa.fill, qMaxW: qW });
+    }
+
+    // Aggregate trunk edges for collapsed clusters
+    for (const cl of clusters) {
+      if (!collapsedClusters.has(cl.id)) continue;
+      const pCl = visibleCoords.get(cl.id);
+      const pSw = visibleCoords.get(cl.switchId);
+      if (!pCl || !pSw) continue;
+      const d = "M " + pCl.x + " " + pCl.y + " L " + pSw.x + " " + pSw.y;
+      const visPath = svg("path", {
+        d,
+        class: "link-vis",
+        "stroke-width": "4.2",
+        stroke: "rgb(255 255 255 / 0.26)",
       });
+      const hitPath = svg("path", { d, class: "link-hit" });
+      hitPath.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        expandCluster(cl.id);
+      });
+      linksLayer.appendChild(visPath);
+      linksLayer.appendChild(hitPath);
+      trunkViews.push({ cluster: cl, visPath });
+    }
+
+    // Visible topo nodes
+    const expandedSwitchIds = new Set();
+    for (const cl of clusters) {
+      if (!collapsedClusters.has(cl.id)) expandedSwitchIds.add(cl.switchId);
     }
 
     for (const n of topo.nodes) {
-      const c = coords[n.id];
+      if (hiddenNodeIds.has(n.id)) continue;
+      const c = visibleCoords.get(n.id);
       const g = svg("g", { transform: "translate(" + (c.x - nodeW / 2) + " " + (c.y - nodeH / 2) + ")" });
       const isSw = n.kind === "switch";
       const isGw = n.kind === "gateway";
       const isHost = !isSw && !isGw;
+      const isSelected = selectedNodeId === n.id;
+
+      const baseStroke = isGw ? "rgb(34 197 94 / 0.48)" : isSw ? "rgb(56 189 248 / 0.38)" : "rgb(255 255 255 / 0.16)";
       const rect = svg("rect", {
         width: nodeW,
         height: nodeH,
         rx: (isSw || isGw) ? 10 : 6,
         fill: (isSw || isGw) ? "#1d1d22" : "#2d2d33",
-        stroke: isGw ? "rgb(34 197 94 / 0.48)" : isSw ? "rgb(56 189 248 / 0.38)" : "rgb(255 255 255 / 0.18)",
-        "stroke-width": "1.2",
+        stroke: isSelected ? "#f6f4f2" : baseStroke,
+        "stroke-width": isSelected ? "2" : "1.2",
       });
       g.appendChild(rect);
 
       let stateDot = null;
       if (isHost) {
-        stateDot = svg("circle", {
-          cx: 12,
-          cy: 15,
-          r: 4,
-          fill: "#22c55e",
-        });
+        stateDot = svg("circle", { cx: 12, cy: 15, r: 4, fill: "#22c55e" });
         g.appendChild(stateDot);
       } else if (isGw) {
-        const gwBadge = svg("circle", {
-          cx: 12,
-          cy: 15,
-          r: 4.5,
-          fill: "none",
-          stroke: "#22c55e",
-          "stroke-width": "1.6",
-        });
-        g.appendChild(gwBadge);
+        g.appendChild(svg("circle", { cx: 12, cy: 15, r: 4.5, fill: "none", stroke: "#22c55e", "stroke-width": "1.6" }));
       } else {
-        const swBadge = svg("rect", {
-          x: 8,
-          y: 10,
-          width: 9,
-          height: 9,
-          rx: 2,
-          fill: "none",
-          stroke: "#38bdf8",
-          "stroke-width": "1.5",
-        });
-        g.appendChild(swBadge);
+        g.appendChild(svg("rect", { x: 8, y: 10, width: 9, height: 9, rx: 2, fill: "none", stroke: "#38bdf8", "stroke-width": "1.5" }));
       }
 
       const titleTip = svg("title");
@@ -847,10 +1238,7 @@
 
       const baseChars = maxTierWidth > 16 ? 12 : 16;
       const maxChars = ((isHost && n.ip_forward) || isGw) ? Math.max(7, baseChars - 4) : baseChars;
-      const shortName =
-        n.name.length > maxChars
-          ? n.name.slice(0, 4) + "…" + n.name.slice(-(maxChars - 5))
-          : n.name;
+      const shortName = n.name.length > maxChars ? n.name.slice(0, 4) + "…" + n.name.slice(-(maxChars - 5)) : n.name;
       const label = svg("text", {
         x: 23,
         y: 18,
@@ -866,27 +1254,9 @@
         const tagColor = isGw ? "#22c55e" : "#38bdf8";
         const tagFill = isGw ? "rgb(34 197 94 / 0.16)" : "rgb(56 189 248 / 0.16)";
         const tagStroke = isGw ? "rgb(34 197 94 / 0.5)" : "rgb(56 189 248 / 0.5)";
-        const fwdRect = svg("rect", {
-          x: nodeW - 31,
-          y: 6,
-          width: 25,
-          height: 13,
-          rx: 3,
-          fill: tagFill,
-          stroke: tagStroke,
-          "stroke-width": "0.8",
-        });
-        const fwdText = svg("text", {
-          x: nodeW - 18.5,
-          y: 15.5,
-          fill: tagColor,
-          "font-size": "8.5",
-          "font-weight": "700",
-          "text-anchor": "middle",
-          "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
-        });
+        g.appendChild(svg("rect", { x: nodeW - 31, y: 6, width: 25, height: 13, rx: 3, fill: tagFill, stroke: tagStroke, "stroke-width": "0.8" }));
+        const fwdText = svg("text", { x: nodeW - 18.5, y: 15.5, fill: tagColor, "font-size": "8.5", "font-weight": "700", "text-anchor": "middle", "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace" });
         fwdText.textContent = isGw ? "GW" : "FWD";
-        g.appendChild(fwdRect);
         g.appendChild(fwdText);
       }
 
@@ -907,16 +1277,134 @@
       sub.textContent = subText;
       g.appendChild(sub);
 
+      // Compact collapse pill on expanded switch racks
+      if (isSw && expandedSwitchIds.has(n.id)) {
+        const clId = "cluster:" + n.id;
+        const pillG = svg("g", { class: "collapse-pill", transform: "translate(" + (nodeW - 56) + " " + (nodeH - 15) + ")" });
+        pillG.appendChild(svg("rect", { width: 52, height: 13, rx: 3, fill: "#2d2d33", stroke: "rgb(255 255 255 / 0.22)", "stroke-width": "0.8" }));
+        const pillTxt = svg("text", { x: 26, y: 9.5, fill: "#b4b1af", "font-size": "8.5", "font-weight": "600", "text-anchor": "middle", "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace" });
+        pillTxt.textContent = "▾ rack";
+        pillG.appendChild(pillTxt);
+        pillG.addEventListener("click", function (ev) {
+          ev.stopPropagation();
+          collapseCluster(clId);
+        });
+        g.appendChild(pillG);
+      }
+
       nodesLayer.appendChild(g);
-      nodeViews.push({ node: n, rect, stateDot });
+      nodeViews.push({ node: n, machineIndex: machineIndexByNodeId.get(n.id), rect, stateDot, baseStroke });
     }
 
-    const totalPorts = topo.links.length * 2;
-    portRateMbps = Array.from({ length: totalPorts }, () => new Float32Array(HIST_LEN));
-    portQFillPct = Array.from({ length: totalPorts }, () => new Uint8Array(HIST_LEN));
+    // Visible collapsed Rack Cluster Cards (160x54 px)
+    for (const cl of clusters) {
+      if (!collapsedClusters.has(cl.id)) continue;
+      const c = visibleCoords.get(cl.id);
+      const g = svg("g", {
+        class: "cluster-card",
+        transform: "translate(" + (c.x - clW / 2) + " " + (c.y - clH / 2) + ")",
+      });
+      // Stacked-card accent top strip
+      g.appendChild(svg("rect", {
+        x: 6,
+        y: -4,
+        width: clW - 12,
+        height: 6,
+        rx: 3,
+        fill: "#25252b",
+        stroke: "rgb(255 255 255 / 0.14)",
+        "stroke-width": "1",
+      }));
+      const cardRect = svg("rect", {
+        width: clW,
+        height: clH,
+        rx: 6,
+        fill: "#2d2d33",
+        stroke: "rgb(255 255 255 / 0.18)",
+        "stroke-width": "1.2",
+      });
+      g.appendChild(cardRect);
 
-    fitView();
+      const maxLabel = 14;
+      const swShort = cl.switchName.length > maxLabel ? cl.switchName.slice(0, 5) + "…" + cl.switchName.slice(-(maxLabel - 6)) : cl.switchName;
+      const title = svg("text", {
+        x: 10,
+        y: 18,
+        fill: "#f6f4f2",
+        "font-size": "11",
+        "font-weight": "600",
+        "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
+      });
+      title.textContent = swShort + " · " + cl.members.length + "h";
+      g.appendChild(title);
+
+      const expandCue = svg("text", {
+        x: clW - 10,
+        y: 18,
+        fill: "#b4b1af",
+        "font-size": "11",
+        "text-anchor": "end",
+        "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
+      });
+      expandCue.textContent = "▸";
+      g.appendChild(expandCue);
+
+      const dot = svg("circle", { cx: 14, cy: 36, r: 4, fill: "#22c55e" });
+      g.appendChild(dot);
+
+      const countsText = svg("text", {
+        x: 23,
+        y: 39.5,
+        fill: "#b4b1af",
+        "font-size": "10",
+        "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
+      });
+      countsText.textContent = cl.members.length + " ok";
+      g.appendChild(countsText);
+
+      const rateText = svg("text", {
+        x: clW - 10,
+        y: 39.5,
+        fill: "#f6f4f2",
+        "font-size": "10",
+        "font-weight": "600",
+        "text-anchor": "end",
+        "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
+      });
+      rateText.textContent = "—";
+      g.appendChild(rateText);
+
+      g.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        expandCluster(cl.id);
+      });
+
+      nodesLayer.appendChild(g);
+      clusterViews.push({ cluster: cl, cardRect, dot, countsText, rateText });
+    }
+
+    if (shouldFit) {
+      fitView();
+    } else {
+      applyTransform();
+    }
     renderInspector();
+  }
+
+  function expandCluster(cid) {
+    if (!collapsedClusters.has(cid)) return;
+    collapsedClusters.delete(cid);
+    updateToggleRacksButton();
+    buildTopologySvg({ fit: false });
+    if (lastStats) applyStatsToSvg(lastStats);
+  }
+
+  function collapseCluster(cid) {
+    if (collapsedClusters.has(cid)) return;
+    collapsedClusters.add(cid);
+    updateToggleRacksButton();
+    buildTopologySvg({ fit: false });
+    if (lastStats) applyStatsToSvg(lastStats);
   }
 
   function selectLink(linkId) {
@@ -925,6 +1413,15 @@
       lv.haloPath.style.display = lv.link.id === linkId ? "inline" : "none";
     }
     renderInspector();
+  }
+
+  function selectNodeHighlight(nodeId) {
+    selectedNodeId = nodeId;
+    for (const nv of nodeViews) {
+      const sel = nv.node.id === nodeId;
+      nv.rect.setAttribute("stroke", sel ? "#f6f4f2" : nv.baseStroke);
+      nv.rect.setAttribute("stroke-width", sel ? "2" : "1.2");
+    }
   }
 
   function pushHistory(stats) {
@@ -956,20 +1453,16 @@
     const minSec = latestSec - 60.0;
     const start = (histHead + HIST_LEN - histCount) % HIST_LEN;
     const pts = [];
-    let firstX = null;
-    let lastX = null;
+    let firstX = null, lastX = null;
     let peak = maxHint || 0;
 
     for (let k = 0; k < histCount; k++) {
       const idx = (start + k) % HIST_LEN;
       const t = histElapsedSec[idx];
-      if (t >= minSec) {
-        if (arr[idx] > peak) peak = arr[idx];
-      }
+      if (t >= minSec && arr[idx] > peak) peak = arr[idx];
     }
     const scaleY = peak > 0 ? peak : 1;
-    const w = 280;
-    const h = 40;
+    const w = 280, h = 40;
     for (let k = 0; k < histCount; k++) {
       const idx = (start + k) % HIST_LEN;
       const t = histElapsedSec[idx];
@@ -985,17 +1478,64 @@
     if (areaEl) {
       areaEl.setAttribute(
         "points",
-        pts.length > 1
-          ? firstX.toFixed(1) + "," + h + " " + polyStr + " " + lastX.toFixed(1) + "," + h
-          : ""
+        pts.length > 1 ? firstX.toFixed(1) + "," + h + " " + polyStr + " " + lastX.toFixed(1) + "," + h : ""
       );
     }
     return peak;
   }
 
+  function createEventRow(ev) {
+    const item = el("div", "row-item");
+    const left = el("div", "row-main");
+    const seqStr = ev.seq !== undefined ? "#" + ev.seq + " " : "";
+    left.appendChild(el("span", "row-name", seqStr + (ev.event || "event")));
+    let detail = "";
+    if (ev.data && typeof ev.data === "object") {
+      const d = ev.data;
+      if (d.service) detail = d.service + " (" + (d.state || "") + ")";
+      else if (d.machine) detail = d.machine + (d.to ? " -> " + d.to : "");
+      else if (d.kind) detail = d.kind + (d.id !== undefined ? " #" + d.id : "");
+      else if (d.target) detail = d.target + (d.reason ? " (" + d.reason + ")" : "");
+      else if (d.missed_through !== undefined) detail = "missed through #" + d.missed_through;
+      else if (d.skipped !== undefined) detail = "lagged " + d.skipped + " events";
+      else detail = JSON.stringify(d);
+    }
+    left.appendChild(el("span", "row-sub", detail));
+    item.appendChild(left);
+    if (ev.data && ev.data.state) {
+      item.appendChild(el("span", "badge " + ev.data.state, ev.data.state));
+    }
+    return item;
+  }
+
+  function appendLiveEventIncremental(ev) {
+    eventItems.unshift(ev);
+    if (eventItems.length > MAX_EVENT_ROWS) {
+      eventItems.pop();
+    }
+    if (overviewRefs && overviewRefs.eventsList) {
+      if (overviewRefs.eventsEmptyNote) {
+        overviewRefs.eventsEmptyNote.remove();
+        overviewRefs.eventsEmptyNote = null;
+      }
+      const list = overviewRefs.eventsList;
+      const row = createEventRow(ev);
+      if (list.firstChild) {
+        list.insertBefore(row, list.firstChild);
+      } else {
+        list.appendChild(row);
+      }
+      while (list.children.length > MAX_EVENT_ROWS) {
+        list.removeChild(list.lastChild);
+      }
+      overviewRefs.eventsBadge.textContent = String(eventItems.length);
+    }
+  }
+
   function buildOverviewInspector() {
     while (inspectorEl.firstChild) inspectorEl.removeChild(inspectorEl.firstChild);
 
+    // 1. Active Faults
     const faultsCard = el("div", "card");
     const fh = el("div", "card-head");
     fh.appendChild(el("span", "card-title", "Active Faults"));
@@ -1004,27 +1544,75 @@
     faultsCard.appendChild(fh);
     const faultsList = el("div", "list");
     faultsCard.appendChild(faultsList);
+    inspectorEl.appendChild(faultsCard);
 
+    // 2. Services (when configured)
+    let svcRefs = null;
+    if (topo && topo.services && topo.services.length > 0) {
+      const svcCard = el("div", "card");
+      const sh = el("div", "card-head");
+      sh.appendChild(el("span", "card-title", "Services"));
+      sh.appendChild(el("span", "badge", topo.services.length));
+      svcCard.appendChild(sh);
+      const svcList = el("div", "list scroll-list");
+      const svcRows = new Map();
+      for (const s of topo.services) {
+        const item = el("div", "row-item");
+        const left = el("div", "row-main");
+        left.appendChild(el("span", "row-name", s.name));
+        const sub = el("span", "row-sub", s.machine + (s.ready_tcp ? " · :" + s.ready_tcp : ""));
+        left.appendChild(sub);
+        item.appendChild(left);
+        const badge = el("span", "badge starting", "starting");
+        item.appendChild(badge);
+        svcList.appendChild(item);
+        svcRows.set(s.name, { sub, badge, machine: s.machine, readyTcp: s.ready_tcp });
+      }
+      svcCard.appendChild(svcList);
+      inspectorEl.appendChild(svcCard);
+      svcRefs = { svcRows };
+    }
+
+    // 3. Machines (persistent rows updated in place using explicit machine_index)
     const machCard = el("div", "card");
     const mh = el("div", "card-head");
     mh.appendChild(el("span", "card-title", "Machines"));
-    const machBadge = el("span", "badge", topo ? topo.nodes.filter((n) => n.kind === "machine").length : 0);
-    mh.appendChild(machBadge);
+    mh.appendChild(el("span", "badge", machineNodesOrdered.length));
     machCard.appendChild(mh);
-    const machList = el("div", "list");
+    const machList = el("div", "list scroll-list");
+    const machBadges = [];
+    for (const { node: mn, machineIndex } of machineNodesOrdered) {
+      const item = el("div", "row-item");
+      const left = el("div", "row-main");
+      left.appendChild(el("span", "row-name", mn.name));
+      if (mn.nics && mn.nics.length > 1) {
+        for (const nic of mn.nics) {
+          left.appendChild(el("span", "row-sub", nic.name + ": " + nic.ips.join(", ") + " (mtu " + nic.mtu + ")"));
+        }
+      } else {
+        left.appendChild(el("span", "row-sub", mn.ips.join(", ")));
+      }
+      item.appendChild(left);
+      const badges = el("div");
+      badges.style.display = "inline-flex";
+      badges.style.gap = "4px";
+      badges.style.alignItems = "center";
+      if (mn.ip_forward) {
+        const fwd = el("span", "badge", "FWD");
+        fwd.style.color = "var(--cyan)";
+        fwd.style.borderColor = "rgb(56 189 248 / 0.4)";
+        badges.appendChild(fwd);
+      }
+      const stBadge = el("span", "badge running", "running");
+      badges.appendChild(stBadge);
+      item.appendChild(badges);
+      machList.appendChild(item);
+      machBadges.push({ machineIndex, stBadge });
+    }
     machCard.appendChild(machList);
-
-    const topCard = el("div", "card");
-    const th = el("div", "card-head");
-    th.appendChild(el("span", "card-title", "Top Active Links"));
-    th.appendChild(el("span", "badge", "click to inspect"));
-    topCard.appendChild(th);
-    const topList = el("div", "list");
-    topCard.appendChild(topList);
-
-    inspectorEl.appendChild(faultsCard);
     inspectorEl.appendChild(machCard);
 
+    // 4. Gateways
     let gwList = null;
     const gws = topo ? topo.nodes.filter((n) => n.kind === "gateway") : [];
     if (gws.length > 0) {
@@ -1040,25 +1628,64 @@
         left.appendChild(el("span", "row-name", gw.name));
         left.appendChild(el("span", "row-sub", (gw.infra_ip || "") + " · host.netsim"));
         item.appendChild(left);
-        const gb = el("span", "badge up", "GW");
-        item.appendChild(gb);
+        item.appendChild(el("span", "badge up", "GW"));
         gwList.appendChild(item);
       }
       gwCard.appendChild(gwList);
       inspectorEl.appendChild(gwCard);
     }
 
+    // 5. Top Active Links
+    const topCard = el("div", "card");
+    const th = el("div", "card-head");
+    th.appendChild(el("span", "card-title", "Top Active Links"));
+    th.appendChild(el("span", "badge", "click to inspect"));
+    topCard.appendChild(th);
+    const topList = el("div", "list");
+    topCard.appendChild(topList);
     inspectorEl.appendChild(topCard);
 
-    overviewRefs = { faultCountBadge, faultsList, machList, gwList, topList };
+    // 6. Live Events
+    const evCard = el("div", "card");
+    const eh = el("div", "card-head");
+    eh.appendChild(el("span", "card-title", "Live Events"));
+    const eventsBadge = el("span", "badge", String(eventItems.length));
+    eh.appendChild(eventsBadge);
+    evCard.appendChild(eh);
+    const eventsList = el("div", "list scroll-list");
+    let eventsEmptyNote = null;
+    if (eventsPausedReason) {
+      eventsEmptyNote = el("div", "empty-note", eventsPausedReason);
+      eventsList.appendChild(eventsEmptyNote);
+    } else if (eventItems.length === 0) {
+      eventsEmptyNote = el("div", "empty-note", "Waiting for events…");
+      eventsList.appendChild(eventsEmptyNote);
+    } else {
+      for (const ev of eventItems) {
+        eventsList.appendChild(createEventRow(ev));
+      }
+    }
+    evCard.appendChild(eventsList);
+    inspectorEl.appendChild(evCard);
+
+    overviewRefs = {
+      faultCountBadge,
+      faultsList,
+      svcRefs,
+      machBadges,
+      gwList,
+      topList,
+      eventsBadge,
+      eventsList,
+      eventsEmptyNote,
+    };
   }
 
   function buildDirCard(titleText) {
     const card = el("div", "card");
     const head = el("div", "card-head");
-    const title = el("span", "card-title", titleText);
+    head.appendChild(el("span", "card-title", titleText));
     const badge = el("span", "badge up", "UP");
-    head.appendChild(title);
     head.appendChild(badge);
     card.appendChild(head);
 
@@ -1069,7 +1696,7 @@
     function mkKv(label) {
       const box = el("div", "kv-box");
       box.appendChild(el("div", "k", label));
-      const v = el("div", "v", "-");
+      const v = el("div", "v", "—");
       box.appendChild(v);
       kv.appendChild(box);
       return v;
@@ -1130,9 +1757,7 @@
     hRow.appendChild(el("span", "row-name", aLabel + " <-> " + bLabel));
     const backBtn = el("button", "btn", "Overview");
     backBtn.type = "button";
-    backBtn.addEventListener("click", function () {
-      selectLink(null);
-    });
+    backBtn.addEventListener("click", function () { selectLink(null); });
     hRow.appendChild(backBtn);
     headCard.appendChild(hRow);
     inspectorEl.appendChild(headCard);
@@ -1190,37 +1815,22 @@
         }
       }
 
-      while (overviewRefs.machList.firstChild) {
-        overviewRefs.machList.removeChild(overviewRefs.machList.firstChild);
+      if (overviewRefs.svcRefs && lastStats.services) {
+        for (const s of lastStats.services) {
+          const row = overviewRefs.svcRefs.svcRows.get(s.name);
+          if (!row) continue;
+          row.badge.className = "badge " + s.state;
+          row.badge.textContent = s.state;
+          const pidTxt = s.pid ? "pid " + s.pid : "no pid";
+          const rstTxt = s.restarts > 0 ? " · restarts=" + s.restarts : "";
+          row.sub.textContent = s.machine + " · " + pidTxt + rstTxt;
+        }
       }
-      const machines = topo.nodes.filter((n) => n.kind === "machine");
-      for (let i = 0; i < machines.length; i++) {
-        const mn = machines[i];
-        const st = lastStats.machines[i] || "running";
-        const item = el("div", "row-item");
-        const left = el("div", "row-main");
-        left.appendChild(el("span", "row-name", mn.name));
-        if (mn.nics && mn.nics.length > 1) {
-          for (const nic of mn.nics) {
-            left.appendChild(el("span", "row-sub", nic.name + ": " + nic.ips.join(", ") + " (mtu " + nic.mtu + ")"));
-          }
-        } else {
-          left.appendChild(el("span", "row-sub", mn.ips.join(", ")));
-        }
-        item.appendChild(left);
-        const badges = el("div");
-        badges.style.display = "inline-flex";
-        badges.style.gap = "4px";
-        badges.style.alignItems = "center";
-        if (mn.ip_forward) {
-          const fwd = el("span", "badge", "FWD");
-          fwd.style.color = "var(--cyan)";
-          fwd.style.borderColor = "rgb(56 189 248 / 0.4)";
-          badges.appendChild(fwd);
-        }
-        badges.appendChild(el("span", "badge " + st, st));
-        item.appendChild(badges);
-        overviewRefs.machList.appendChild(item);
+
+      for (const mb of overviewRefs.machBadges) {
+        const st = lastStats.machines[mb.machineIndex] || "running";
+        mb.stBadge.className = "badge " + st;
+        mb.stBadge.textContent = st;
       }
 
       while (overviewRefs.topList.firstChild) {
@@ -1230,20 +1840,20 @@
         .map((l) => {
           const pa = lastStats.ports[l.port_ab_id];
           const pb = lastStats.ports[l.port_ba_id];
-          const maxRate = Math.max(pa && pa.rate_bps ? pa.rate_bps : 0, pb && pb.rate_bps ? pb.rate_bps : 0);
+          const ra = pa && pa.rate_bps !== null ? pa.rate_bps : null;
+          const rb = pb && pb.rate_bps !== null ? pb.rate_bps : null;
+          const maxRate = ra === null && rb === null ? null : Math.max(ra || 0, rb || 0);
           const anyDown = (pa && pa.down) || (pb && pb.down);
           return { l, pa, pb, maxRate, anyDown };
         })
-        .sort((x, y) => y.maxRate - x.maxRate || x.l.id - y.l.id)
+        .sort((x, y) => (y.maxRate ?? -1) - (x.maxRate ?? -1) || x.l.id - y.l.id)
         .slice(0, 8);
       for (const r of ranked) {
         const item = el("div", "row-item clickable");
         item.addEventListener("click", function () { selectLink(r.l.id); });
         const left = el("div", "row-main");
-        left.appendChild(
-          el("span", "row-name", fmtEndpoint(r.l.a_name, r.l.a_nic) + " <-> " + fmtEndpoint(r.l.b_name, r.l.b_nic))
-        );
-        const subStr = fmtRate(r.pa ? r.pa.rate_bps : 0) + " / " + fmtRate(r.pb ? r.pb.rate_bps : 0);
+        left.appendChild(el("span", "row-name", fmtEndpoint(r.l.a_name, r.l.a_nic) + " <-> " + fmtEndpoint(r.l.b_name, r.l.b_nic)));
+        const subStr = fmtRate(r.pa ? r.pa.rate_bps : null) + " / " + fmtRate(r.pb ? r.pb.rate_bps : null);
         left.appendChild(el("span", "row-sub", subStr));
         item.appendChild(left);
         const badgeText = r.anyDown ? "DOWN" : fmtRate(r.maxRate);
@@ -1259,27 +1869,133 @@
         refs.badge.className = "badge " + (ps.down ? "down" : "up");
         const effBw = ps.bw_bps;
         const bwText = effBw === null ? "unlimited" : fmtRate(effBw);
-        const throttleNote =
-          effBw !== baseBw
-            ? " (base " + (baseBw === null ? "unlimited" : fmtRate(baseBw)) + ")"
-            : "";
+        const throttleNote = effBw !== baseBw
+          ? " (base " + (baseBw === null ? "unlimited" : fmtRate(baseBw)) + ")"
+          : "";
         refs.sub.textContent = "bw " + bwText + throttleNote + " · delay " + fmtNs(delayNs);
         refs.vRate.textContent = fmtRate(ps.rate_bps);
-        refs.vPps.textContent = ps.pps === null ? "-" : ps.pps + " pps";
+        refs.vPps.textContent = ps.pps === null ? "—" : ps.pps + " pps";
         refs.vUtil.textContent = ps.bw_bps === null ? "unlim" : fmtPct(ps.util);
-        refs.vQueue.textContent =
-          fmtBytes(ps.backlog_bytes) + " / " + fmtBytes(ps.buffer_bytes) + " (" + Math.round(ps.queue_fill * 100) + "%)";
+        refs.vQueue.textContent = fmtBytes(ps.backlog_bytes) + " / " + fmtBytes(ps.buffer_bytes) + " (" + Math.round(ps.queue_fill * 100) + "%)";
         const peakMbps = drawSparkline(refs.srPoly, refs.srArea, portRateMbps[pid], 0.1);
         refs.srPeak.textContent = "peak " + peakMbps.toFixed(2) + " Mbps";
         const peakQ = drawSparkline(refs.sqPoly, refs.sqArea, portQFillPct[pid], 100);
         refs.sqPeak.textContent = "0.." + peakQ + "%";
-        refs.dropsLine.textContent =
-          "Drops: q=" + ps.drop_queue + " loss=" + ps.drop_loss + " mtu=" + ps.drop_mtu + " frag=" + ps.drop_frag + " down=" + ps.drop_down;
-        refs.impLine.textContent =
-          "ECN=" + ps.ecn_marked + " corrupt=" + ps.corrupted + " dup=" + ps.duplicated + " reorder=" + ps.reordered;
+        refs.dropsLine.textContent = "Drops: q=" + ps.drop_queue + " loss=" + ps.drop_loss + " mtu=" + ps.drop_mtu + " frag=" + ps.drop_frag + " down=" + ps.drop_down;
+        refs.impLine.textContent = "ECN=" + ps.ecn_marked + " corrupt=" + ps.corrupted + " dup=" + ps.duplicated + " reorder=" + ps.reordered;
       }
       updateDir(dirAb, link.port_ab_id, link.bw_ab_bps, link.delay_ab_ns);
       updateDir(dirBa, link.port_ba_id, link.bw_ba_bps, link.delay_ba_ns);
+    }
+  }
+
+  function applyPortVisual(visPath, portsArr) {
+    let allDown = true;
+    let anyDown = false;
+    let anyActive = false;
+    let anyFiniteUtil = false;
+    let maxUtil = 0;
+
+    for (const p of portsArr) {
+      if (p.down) anyDown = true;
+      else allDown = false;
+      if ((p.rate_bps || 0) > 0) anyActive = true;
+      if (p.util !== null && p.util !== undefined) {
+        anyFiniteUtil = true;
+        if (p.util > maxUtil) maxUtil = p.util;
+      }
+    }
+
+    if (allDown) {
+      visPath.setAttribute("stroke", "#ef4444");
+      visPath.setAttribute("stroke-dasharray", "6 5");
+    } else if (anyDown) {
+      visPath.setAttribute("stroke", "#f59e0b");
+      visPath.setAttribute("stroke-dasharray", "6 5");
+    } else {
+      visPath.removeAttribute("stroke-dasharray");
+      if (!anyActive) {
+        visPath.setAttribute("stroke", "rgb(255 255 255 / 0.22)");
+      } else if (!anyFiniteUtil) {
+        visPath.setAttribute("stroke", "#38bdf8");
+      } else {
+        visPath.setAttribute("stroke", oklchRamp(maxUtil));
+      }
+    }
+  }
+
+  function applyStatsToSvg(stats) {
+    // Mutate persistent regular links in place
+    for (const lv of linkViews) {
+      const pa = stats.ports[lv.link.port_ab_id];
+      const pb = stats.ports[lv.link.port_ba_id];
+      if (!pa || !pb) continue;
+      applyPortVisual(lv.visPath, [pa, pb]);
+
+      const wAb = Math.max(0, Math.min(1, pa.queue_fill)) * lv.qMaxW;
+      const wBa = Math.max(0, Math.min(1, pb.queue_fill)) * lv.qMaxW;
+      lv.qFillAb.setAttribute("width", wAb.toFixed(1));
+      lv.qFillAb.setAttribute("fill", pa.queue_fill > 0.7 ? "#ef4444" : pa.queue_fill > 0.3 ? "#f59e0b" : "#22c55e");
+      lv.qFillBa.setAttribute("width", wBa.toFixed(1));
+      lv.qFillBa.setAttribute("fill", pb.queue_fill > 0.7 ? "#ef4444" : pb.queue_fill > 0.3 ? "#f59e0b" : "#22c55e");
+    }
+
+    // Mutate aggregate cluster trunk edges in place
+    for (const tv of trunkViews) {
+      const ps = [];
+      for (const pid of tv.cluster.abPortIds) {
+        if (stats.ports[pid]) ps.push(stats.ports[pid]);
+      }
+      for (const pid of tv.cluster.baPortIds) {
+        if (stats.ports[pid]) ps.push(stats.ports[pid]);
+      }
+      if (ps.length > 0) applyPortVisual(tv.visPath, ps);
+    }
+
+    // Mutate visible machine state dots in place using explicit machine_index
+    for (const nv of nodeViews) {
+      if (nv.node.kind === "machine" && nv.stateDot && nv.machineIndex !== undefined) {
+        const st = stats.machines[nv.machineIndex] || "running";
+        nv.stateDot.setAttribute(
+          "fill",
+          st === "running" ? "#22c55e" : st === "paused" ? "#f59e0b" : "#ef4444"
+        );
+      }
+    }
+
+    // Mutate collapsed cluster summary cards in place
+    for (const cv of clusterViews) {
+      const cl = cv.cluster;
+      let ok = 0, paused = 0, crashed = 0;
+      for (const mid of cl.memberMachineIndices) {
+        const st = stats.machines[mid] || "running";
+        if (st === "running") ok++;
+        else if (st === "paused") paused++;
+        else crashed++;
+      }
+      let parts = [ok + " ok"];
+      if (paused > 0) parts.push(paused + " psd");
+      if (crashed > 0) parts.push(crashed + " crsh");
+      cv.countsText.textContent = parts.join(" · ");
+      cv.dot.setAttribute("fill", crashed > 0 ? "#ef4444" : paused > 0 ? "#f59e0b" : "#22c55e");
+
+      let knownAny = false;
+      let sumRate = 0;
+      for (const pid of cl.abPortIds) {
+        const p = stats.ports[pid];
+        if (p && p.rate_bps !== null && p.rate_bps !== undefined) {
+          knownAny = true;
+          sumRate += p.rate_bps;
+        }
+      }
+      for (const pid of cl.baPortIds) {
+        const p = stats.ports[pid];
+        if (p && p.rate_bps !== null && p.rate_bps !== undefined) {
+          knownAny = true;
+          sumRate += p.rate_bps;
+        }
+      }
+      cv.rateText.textContent = knownAny ? fmtShortRate(sumRate) : "—";
     }
   }
 
@@ -1289,15 +2005,19 @@
 
     document.getElementById("elapsed-pill").textContent = (stats.elapsed_ns / 1e9).toFixed(1) + "s";
 
+    let anyKnownRate = false;
     let totalRate = 0;
     let totalDrops = 0;
     let totalEcn = 0;
     for (const p of stats.ports) {
-      if (p.rate_bps) totalRate += p.rate_bps;
+      if (p.rate_bps !== null && p.rate_bps !== undefined) {
+        anyKnownRate = true;
+        totalRate += p.rate_bps;
+      }
       totalDrops += p.drop_queue + p.drop_loss + p.drop_mtu + p.drop_frag + p.drop_down;
       totalEcn += p.ecn_marked;
     }
-    document.getElementById("m-tput").textContent = fmtRate(totalRate);
+    document.getElementById("m-tput").textContent = anyKnownRate ? fmtRate(totalRate) : "—";
     document.getElementById("m-drops").textContent = String(totalDrops);
     document.getElementById("m-ecn").textContent = String(totalEcn);
     document.getElementById("m-late").textContent =
@@ -1310,58 +2030,140 @@
     document.getElementById("m-faults").textContent = String(fLen);
     document.getElementById("faults-chip").className = "metric-chip" + (fLen > 0 ? " warn" : "");
 
-    // Mutate persistent SVG links in place
-    for (const lv of linkViews) {
-      const pa = stats.ports[lv.link.port_ab_id];
-      const pb = stats.ports[lv.link.port_ba_id];
-      if (!pa || !pb) continue;
-
-      if (pa.down && pb.down) {
-        lv.visPath.setAttribute("stroke", "#ef4444");
-        lv.visPath.setAttribute("stroke-dasharray", "6 5");
-      } else if (pa.down || pb.down) {
-        lv.visPath.setAttribute("stroke", "#f59e0b");
-        lv.visPath.setAttribute("stroke-dasharray", "6 5");
-      } else {
-        lv.visPath.removeAttribute("stroke-dasharray");
-        const active = (pa.rate_bps || 0) > 0 || (pb.rate_bps || 0) > 0;
-        if (!active) {
-          lv.visPath.setAttribute("stroke", "rgb(255 255 255 / 0.22)");
-        } else if (pa.util === null && pb.util === null) {
-          lv.visPath.setAttribute("stroke", "#38bdf8");
-        } else {
-          const u = Math.max(pa.util || 0, pb.util || 0);
-          lv.visPath.setAttribute("stroke", oklchRamp(u));
-        }
-      }
-
-      const wAb = Math.max(0, Math.min(1, pa.queue_fill)) * lv.qMaxW;
-      const wBa = Math.max(0, Math.min(1, pb.queue_fill)) * lv.qMaxW;
-      lv.qFillAb.setAttribute("width", wAb.toFixed(1));
-      lv.qFillAb.setAttribute("fill", pa.queue_fill > 0.7 ? "#ef4444" : pa.queue_fill > 0.3 ? "#f59e0b" : "#22c55e");
-      lv.qFillBa.setAttribute("width", wBa.toFixed(1));
-      lv.qFillBa.setAttribute("fill", pb.queue_fill > 0.7 ? "#ef4444" : pb.queue_fill > 0.3 ? "#f59e0b" : "#22c55e");
-    }
-
-    // Mutate machine state dots in place
-    let machIdx = 0;
-    for (const nv of nodeViews) {
-      if (nv.node.kind === "machine") {
-        const st = stats.machines[machIdx] || "running";
-        if (nv.stateDot) {
-          nv.stateDot.setAttribute(
-            "fill",
-            st === "running" ? "#22c55e" : st === "paused" ? "#f59e0b" : "#ef4444"
-          );
-        }
-        machIdx++;
-      }
-    }
-
+    applyStatsToSvg(stats);
     renderInspector();
   }
 
-  function connectSse() {
+  function jumpToSearchMatch(match) {
+    searchDropdown.classList.remove("open");
+    searchInput.value = "";
+    const nid = match.nodeId;
+    const clId = nodeToClusterId.get(nid);
+    if (clId && collapsedClusters.has(clId)) {
+      collapsedClusters.delete(clId);
+      updateToggleRacksButton();
+      buildTopologySvg({ fit: false });
+      if (lastStats) applyStatsToSvg(lastStats);
+    }
+    if (selectedLinkId !== null) {
+      selectLink(null);
+    }
+    selectNodeHighlight(nid);
+    const pt = visibleCoords.get(nid);
+    if (pt) {
+      focusOnPoint(pt.x, pt.y);
+    }
+  }
+
+  function initSearch() {
+    function updateDropdown() {
+      if (!topo) return;
+      const q = searchInput.value.trim().toLowerCase();
+      while (searchDropdown.firstChild) searchDropdown.removeChild(searchDropdown.firstChild);
+      if (!q) {
+        searchDropdown.classList.remove("open");
+        return;
+      }
+      const matches = [];
+      for (const n of topo.nodes) {
+        if (matches.length >= 16) break;
+        const ipList = (n.ips || []).concat(n.infra_ip ? [n.infra_ip] : []);
+        const nicText = (n.nics || []).map((nic) => nic.name + " " + (nic.ips || []).join(" ")).join(" ");
+        const hay = (n.name + " " + ipList.join(" ") + " " + nicText).toLowerCase();
+        if (hay.includes(q)) {
+          matches.push({
+            label: n.name,
+            sub: n.infra_ip || (n.ips && n.ips[0]) || n.kind,
+            nodeId: n.id,
+          });
+        }
+      }
+      if (topo.services) {
+        for (const s of topo.services) {
+          if (matches.length >= 20) break;
+          const hay = (s.name + " " + s.machine).toLowerCase();
+          if (hay.includes(q)) {
+            const target = topo.nodes.find((n) => n.name === s.machine);
+            if (target) {
+              matches.push({
+                label: "svc:" + s.name,
+                sub: "on " + s.machine,
+                nodeId: target.id,
+              });
+            }
+          }
+        }
+      }
+      if (matches.length === 0) {
+        const empty = el("div", "empty-note", "No matches");
+        empty.style.padding = "6px 8px";
+        searchDropdown.appendChild(empty);
+      } else {
+        for (const m of matches) {
+          const btn = el("button", "search-opt");
+          btn.type = "button";
+          btn.appendChild(el("span", null, m.label));
+          btn.appendChild(el("span", "search-opt-sub", m.sub));
+          btn.addEventListener("click", function () { jumpToSearchMatch(m); });
+          searchDropdown.appendChild(btn);
+        }
+      }
+      searchDropdown.classList.add("open");
+    }
+
+    searchInput.addEventListener("input", updateDropdown);
+    searchInput.addEventListener("focus", updateDropdown);
+    searchInput.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape") {
+        searchDropdown.classList.remove("open");
+        searchInput.blur();
+      } else if (ev.key === "Enter") {
+        const firstBtn = searchDropdown.querySelector(".search-opt");
+        if (firstBtn) firstBtn.click();
+      }
+    });
+    document.addEventListener("click", function (ev) {
+      if (ev.target && !ev.target.closest(".search-wrap")) {
+        searchDropdown.classList.remove("open");
+      }
+    });
+  }
+
+  function connectEventsSse() {
+    let everOpened = false;
+    const es = new EventSource("/api/events");
+    es.onopen = function () {
+      everOpened = true;
+      eventsPausedReason = null;
+    };
+    es.onmessage = function (ev) {
+      try {
+        const parsed = JSON.parse(ev.data);
+        if (parsed && parsed.event === "events_gap") {
+          appendLiveEventIncremental({ event: "events_gap", data: parsed });
+        } else {
+          appendLiveEventIncremental(parsed);
+        }
+      } catch (_) {}
+    };
+    es.addEventListener("lag", function (ev) {
+      try {
+        const parsed = JSON.parse(ev.data);
+        appendLiveEventIncremental({ event: "lag", data: parsed });
+      } catch (_) {}
+    });
+    es.onerror = function () {
+      if (!everOpened) {
+        eventsPausedReason = "Events paused (SSE limit)";
+        es.close();
+        if (overviewRefs && overviewRefs.eventsEmptyNote) {
+          overviewRefs.eventsEmptyNote.textContent = eventsPausedReason;
+        }
+      }
+    };
+  }
+
+  function connectStatsSse() {
     const pill = document.getElementById("live-pill");
     const text = document.getElementById("live-text");
     const es = new EventSource("/api/stats");
@@ -1384,14 +2186,17 @@
   }
 
   initPanZoom();
+  initSearch();
   fetch("/api/topology")
     .then((r) => r.json())
     .then((t) => {
       topo = t;
       document.title = "netsim — " + topo.sim;
       document.getElementById("sim-name").textContent = topo.sim;
-      buildTopologySvg();
-      connectSse();
+      indexFullTopology();
+      buildTopologySvg({ fit: true });
+      connectStatsSse();
+      connectEventsSse();
     })
     .catch(() => {
       document.getElementById("live-text").textContent = "OFFLINE";

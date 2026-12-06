@@ -118,6 +118,7 @@ pub fn compute_capacity(inp: &CapacityInput) -> CapacityEstimate {
         DEFAULT_MAX_HTTP_CONNS,
         false,
         None,
+        0,
     ) as u64;
     let max_by_nofile_soft = inp.rlimit_nofile_soft.saturating_sub(fixed_fds) / 3;
     let max_by_nofile_hard = inp
@@ -2338,16 +2339,20 @@ mod tests {
 
     #[test]
     fn compute_needed_fds_and_capacity_bottlenecks() {
-        // 16 open, 0 machines, 0 nics, 64 clients, 64 http, gui enabled -> 16 + 0 + 256 + 64 + 128 = 464
-        assert_eq!(compute_needed_fds(16, 0, 0, 64, 64, false, None), 464);
-        // --no-gui drops gui_fds -> 400
-        assert_eq!(compute_needed_fds(16, 0, 0, 64, 64, true, None), 400);
-        // 1000 single-NIC machines -> 464 + 3000 = 3464
-        assert_eq!(compute_needed_fds(16, 1000, 1000, 64, 64, false, None), 3464);
-        // 10 multi-NIC machines with 64 NICs each -> 464 + 20 + 640 = 1124
-        assert_eq!(compute_needed_fds(16, 10, 640, 64, 64, false, None), 1124);
+        // 16 open, 0 machines, 0 nics, 64 clients, 64 http (+16), gui/metrics enabled -> 16 + 0 + 256 + 80 + 128 = 480
+        assert_eq!(compute_needed_fds(16, 0, 0, 64, 64, false, None, 0), 480);
+        // --no-gui without --metrics-port drops http_fds -> 400
+        assert_eq!(compute_needed_fds(16, 0, 0, 64, 64, true, None, 0), 400);
+        // 1000 single-NIC machines -> 480 + 3000 = 3480
+        assert_eq!(compute_needed_fds(16, 1000, 1000, 64, 64, false, None, 0), 3480);
+        // 10 multi-NIC machines with 64 NICs each -> 480 + 20 + 640 = 1140
+        assert_eq!(compute_needed_fds(16, 10, 640, 64, 64, false, None, 0), 1140);
         // With gateway max_flows=512 -> adds 16 + 1024 = 1040
-        assert_eq!(compute_needed_fds(16, 1, 1, 64, 64, false, Some(512)), 464 + 3 + 1040);
+        assert_eq!(compute_needed_fds(16, 1, 1, 64, 64, false, Some(512), 0), 480 + 3 + 1040);
+        // With 10 services -> adds min(10, 16) * 4 + 10 = 50
+        assert_eq!(compute_needed_fds(16, 0, 0, 64, 64, false, None, 10), 480 + 50);
+        // With 256 services -> bounded launches 16 * 4 + 256 = 320
+        assert_eq!(compute_needed_fds(16, 0, 0, 64, 64, false, None, 256), 480 + 320);
 
         let base = CapacityInput {
             open_fds_baseline: 16,
@@ -2372,7 +2377,7 @@ mod tests {
         assert_eq!(c_ram.max_by_ram_est, 12_288);
         assert_eq!(c_ram.est_max_machines_upper_bound, 12_288);
         assert_eq!(c_ram.bottleneck, "host_ram");
-        assert_eq!(c_ram.max_by_nofile_soft, (1024 - 464) / 3);
+        assert_eq!(c_ram.max_by_nofile_soft, (1024 - 480) / 3);
 
         // 2. Cgroup memory bottleneck
         let mut cg_mem = base.clone();
@@ -2385,7 +2390,7 @@ mod tests {
         let mut nf_hard = base.clone();
         nf_hard.rlimit_nofile_hard = Some(1024);
         let c_nf = compute_capacity(&nf_hard);
-        assert_eq!(c_nf.est_max_machines_upper_bound, (1024 - 464) / 3);
+        assert_eq!(c_nf.est_max_machines_upper_bound, (1024 - 480) / 3);
         assert_eq!(c_nf.bottleneck, "rlimit_nofile_hard");
 
         // 4. RLIM_INFINITY (None) does not cap capacity

@@ -17,6 +17,7 @@ pub struct TopoNicJson {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct TopoNodeJson {
     pub id: usize,
+    pub machine_index: Option<usize>,
     pub name: String,
     pub kind: &'static str,
     pub tier: u32,
@@ -25,6 +26,14 @@ pub struct TopoNodeJson {
     pub infra_ip: Option<String>,
     pub ip_forward: bool,
     pub nics: Vec<TopoNicJson>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TopoServiceJson {
+    pub name: String,
+    pub machine: String,
+    pub ready_tcp: Option<u16>,
+    pub restart: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -55,6 +64,7 @@ pub struct TopologyJson {
     pub gui_port: Option<u16>,
     pub nodes: Vec<TopoNodeJson>,
     pub links: Vec<TopoLinkJson>,
+    pub services: Vec<TopoServiceJson>,
     pub max_tier: u32,
 }
 
@@ -162,7 +172,7 @@ impl TopologyJson {
             let tier = tiers[nid];
             let order = *tier_counts.get(&tier).unwrap_or(&0);
             tier_counts.insert(tier, order + 1);
-            let (kind, ips, infra_ip, ip_forward, nics) = match n.kind {
+            let (kind, machine_index, ips, infra_ip, ip_forward, nics) = match n.kind {
                 NodeKind::Machine(mid) => {
                     let m = &topo.machines[mid];
                     let ips = m
@@ -179,10 +189,11 @@ impl TopologyJson {
                             mtu: nic.mtu,
                         })
                         .collect();
-                    ("machine", ips, None, m.ip_forward, nics)
+                    ("machine", Some(mid), ips, None, m.ip_forward, nics)
                 }
                 NodeKind::Switch(sid) => (
                     "switch",
+                    None,
                     Vec::new(),
                     Some(fmt_ip(topo.switches[sid].infra_ip)),
                     false,
@@ -190,6 +201,7 @@ impl TopologyJson {
                 ),
                 NodeKind::Gateway(gwid) => (
                     "gateway",
+                    None,
                     Vec::new(),
                     Some(fmt_ip(topo.gateways[gwid].ip)),
                     false,
@@ -198,6 +210,7 @@ impl TopologyJson {
             };
             nodes.push(TopoNodeJson {
                 id: nid,
+                machine_index,
                 name: n.name.clone(),
                 kind,
                 tier,
@@ -251,12 +264,24 @@ impl TopologyJson {
             });
         }
 
+        let services = topo
+            .services
+            .iter()
+            .map(|s| TopoServiceJson {
+                name: s.name.clone(),
+                machine: s.machine.clone(),
+                ready_tcp: s.ready_tcp,
+                restart: s.restart.as_str().to_string(),
+            })
+            .collect();
+
         TopologyJson {
             sim: topo.sim.clone(),
             run_id: run_id.to_string(),
             gui_port,
             nodes,
             links,
+            services,
             max_tier,
         }
     }
@@ -296,6 +321,17 @@ pub struct RawPortSample {
     pub reordered: u64,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ServiceFrameJson {
+    pub name: String,
+    pub machine: String,
+    pub state: String,
+    pub ready: bool,
+    pub pid: Option<u32>,
+    pub restarts: u64,
+    pub last_exit_code: Option<i32>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RawStatsSample {
     pub run_id: String,
@@ -303,6 +339,7 @@ pub struct RawStatsSample {
     pub elapsed_ns: u64,
     pub ports: Vec<RawPortSample>,
     pub machines: Vec<String>,
+    pub services: Vec<ServiceFrameJson>,
     pub active_faults: Vec<Value>,
     pub lateness: HistSummaryJson,
     pub tun_write: HistSummaryJson,
@@ -414,6 +451,7 @@ impl RawStatsSample {
                 elapsed_ns,
                 ports,
                 machines,
+                services: Vec::new(),
                 active_faults: vec![Value::Null; faults_count_placeholder],
                 lateness: parse_hist("lateness"),
                 tun_write: parse_hist("tun_write"),
@@ -454,6 +492,7 @@ pub struct ComputedStatsFrame {
     pub elapsed_ns: u64,
     pub ports: Vec<ComputedPortStats>,
     pub machines: Vec<String>,
+    pub services: Vec<ServiceFrameJson>,
     pub active_faults: Vec<Value>,
     pub lateness: HistSummaryJson,
     pub tun_write: HistSummaryJson,
@@ -597,6 +636,7 @@ impl StatsSamplerState {
             elapsed_ns: cur.elapsed_ns,
             ports: out_ports,
             machines: cur.machines.clone(),
+            services: cur.services.clone(),
             active_faults: cur.active_faults.clone(),
             lateness: cur.lateness.clone(),
             tun_write: cur.tun_write.clone(),
@@ -738,6 +778,7 @@ pub fn validate_watch_args(
 
 #[cfg(target_os = "linux")]
 pub mod server {
+    use std::collections::VecDeque;
     use std::convert::Infallible;
     use std::future::Future;
     use std::io::{self, ErrorKind};
@@ -750,19 +791,25 @@ pub mod server {
     use std::time::Duration;
 
     use axum::extract::State;
-    use axum::http::{StatusCode, header};
+    use axum::http::{HeaderMap, StatusCode, header};
     use axum::response::{Html, IntoResponse, Response, sse::Event, sse::Sse};
     use axum::routing::get;
     use axum::{Router, serve::Listener};
     use futures_core::Stream;
+    use serde_json::json;
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use tokio::sync::broadcast::error::RecvError;
     use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
     use super::{
         ComputedStatsFrame, HistSummaryJson, PcapSummaryJson, RawPortSample, RawStatsSample,
-        StatsSamplerState,
+        ServiceFrameJson, StatsSamplerState,
     };
     use crate::control::CtrlMsg;
+    use crate::events::EventBus;
+    use crate::metrics::{MetricsServiceSample, MetricsSnapshot, format_prometheus};
+    use crate::ns::{cgroup_read_cpu_usage_usec, cgroup_read_memory_current};
+    use crate::service::ServiceSharedState;
     use crate::{Res, write_all};
 
     #[allow(dead_code)]
@@ -778,6 +825,7 @@ pub mod server {
         pub elapsed_ns: u64,
         pub ports: Vec<RawPortSample>,
         pub machines: Vec<String>,
+        pub services: Vec<ServiceFrameJson>,
         pub active_faults: Vec<serde_json::Value>,
         pub lateness: HistSummaryJson,
         pub tun_write: HistSummaryJson,
@@ -794,6 +842,7 @@ pub mod server {
                 elapsed_ns: g.elapsed_ns,
                 ports: g.ports,
                 machines: g.machines,
+                services: g.services,
                 active_faults: g.active_faults,
                 lateness: g.lateness,
                 tun_write: g.tun_write,
@@ -807,6 +856,18 @@ pub mod server {
     pub struct GuiFrame {
         pub seq: u64,
         pub json: Arc<String>,
+    }
+
+    pub fn bind_metrics_listener(port: u16) -> Res<(StdTcpListener, u16)> {
+        if port == 0 {
+            return Err("metrics_port must be 1..=65535, got 0".into());
+        }
+        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        let l = StdTcpListener::bind(addr)
+            .map_err(|e| format!("cannot bind metrics listener on 127.0.0.1:{port}: {e}"))?;
+        l.set_nonblocking(true)
+            .map_err(|e| format!("metrics listener nonblocking: {e}"))?;
+        Ok((l, port))
     }
 
     pub fn bind_gui_listener(
@@ -848,10 +909,24 @@ pub mod server {
     pub struct GuiAppState {
         pub topo_json: Arc<String>,
         pub sse_sem: Arc<Semaphore>,
+        pub metrics_sem: Arc<Semaphore>,
         pub active_sse: Arc<AtomicUsize>,
         pub wake_sampler: Arc<Notify>,
         pub frame_rx: watch::Receiver<Option<Arc<GuiFrame>>>,
         pub shutdown_rx: watch::Receiver<bool>,
+        pub req_tx: Sender<CtrlMsg>,
+        pub ctrl_efd: i32,
+        pub service_shared: ServiceSharedState,
+        pub event_bus: Arc<EventBus>,
+    }
+
+    #[derive(Clone)]
+    pub struct MetricsAppState {
+        pub metrics_sem: Arc<Semaphore>,
+        pub shutdown_rx: watch::Receiver<bool>,
+        pub req_tx: Sender<CtrlMsg>,
+        pub ctrl_efd: i32,
+        pub service_shared: ServiceSharedState,
     }
 
     pub fn build_router(state: GuiAppState) -> Router {
@@ -859,7 +934,242 @@ pub mod server {
             .route("/", get(get_index))
             .route("/api/topology", get(get_topology))
             .route("/api/stats", get(get_stats))
+            .route("/api/events", get(get_events))
+            .route("/metrics", get(get_metrics_gui))
             .with_state(state)
+    }
+
+    pub fn build_metrics_router(state: MetricsAppState) -> Router {
+        Router::new()
+            .route("/metrics", get(get_metrics_headless))
+            .with_state(state)
+    }
+
+    async fn get_metrics_gui(State(st): State<GuiAppState>) -> Response {
+        serve_metrics_common(
+            st.metrics_sem,
+            st.shutdown_rx,
+            st.req_tx,
+            st.ctrl_efd,
+            st.service_shared,
+        )
+        .await
+    }
+
+    async fn get_metrics_headless(State(st): State<MetricsAppState>) -> Response {
+        serve_metrics_common(
+            st.metrics_sem,
+            st.shutdown_rx,
+            st.req_tx,
+            st.ctrl_efd,
+            st.service_shared,
+        )
+        .await
+    }
+
+    async fn serve_metrics_common(
+        metrics_sem: Arc<Semaphore>,
+        mut shutdown_rx: watch::Receiver<bool>,
+        req_tx: Sender<CtrlMsg>,
+        ctrl_efd: i32,
+        service_shared: ServiceSharedState,
+    ) -> Response {
+        if *shutdown_rx.borrow() {
+            return (StatusCode::SERVICE_UNAVAILABLE, "sim is shutting down").into_response();
+        }
+        let permit = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {
+                return (StatusCode::SERVICE_UNAVAILABLE, "sim is shutting down").into_response();
+            }
+            res = tokio::time::timeout(Duration::from_secs(2), metrics_sem.acquire_owned()) => match res {
+                Ok(Ok(p)) => p,
+                _ => return (StatusCode::SERVICE_UNAVAILABLE, "too many concurrent metrics scrapes").into_response(),
+            }
+        };
+        let _permit = permit;
+
+        let (rsp_tx, rsp_rx) = oneshot::channel::<MetricsSnapshot>();
+        if req_tx.send(CtrlMsg::MetricsSnapshot { rsp_tx }).is_err() {
+            return (StatusCode::SERVICE_UNAVAILABLE, "sim is shutting down").into_response();
+        }
+        if write_all(ctrl_efd, &1u64.to_ne_bytes()).is_err() {
+            return (StatusCode::SERVICE_UNAVAILABLE, "sim is shutting down").into_response();
+        }
+
+        let mut snap = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {
+                return (StatusCode::SERVICE_UNAVAILABLE, "sim is shutting down").into_response();
+            }
+            r = rsp_rx => match r {
+                Ok(s) => s,
+                Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "sim is shutting down").into_response(),
+            }
+        };
+
+        let body_res = tokio::task::spawn_blocking(move || {
+            for m in &mut snap.machines {
+                if let Some(ref gd) = m.gen_dir {
+                    if m.read_cpu {
+                        m.cpu_usage_usec = cgroup_read_cpu_usage_usec(gd);
+                    }
+                    if m.read_memory {
+                        m.memory_current_bytes = cgroup_read_memory_current(gd);
+                    }
+                }
+            }
+            snap.services = service_shared
+                .snapshot()
+                .into_iter()
+                .map(|s| MetricsServiceSample {
+                    service: s.name,
+                    machine: s.machine,
+                    up: s.state.is_up(),
+                    ready: s.ready,
+                    restarts: s.restarts,
+                })
+                .collect();
+            format_prometheus(&snap)
+        })
+        .await;
+
+        match body_res {
+            Ok(body) => (
+                [
+                    (header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                body,
+            )
+                .into_response(),
+            Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "metrics formatting failed").into_response(),
+        }
+    }
+
+    type EventRecvResult = Result<(u64, Arc<String>), RecvError>;
+    type EventWaitState = (
+        tokio::sync::broadcast::Receiver<(u64, Arc<String>)>,
+        watch::Receiver<bool>,
+    );
+
+    struct EventsSseStream {
+        _permit: OwnedSemaphorePermit,
+        run_id: String,
+        high_water_seq: u64,
+        closed: bool,
+        pending_items: VecDeque<Event>,
+        wait_state: Option<EventWaitState>,
+        pending_fut: Option<Pin<Box<dyn Future<Output = (EventWaitState, Option<EventRecvResult>)> + Send>>>,
+    }
+
+    impl Stream for EventsSseStream {
+        type Item = Result<Event, Infallible>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            loop {
+                if let Some(ev) = self.pending_items.pop_front() {
+                    return Poll::Ready(Some(Ok(ev)));
+                }
+                if self.closed {
+                    return Poll::Ready(None);
+                }
+                if self.pending_fut.is_none() {
+                    let Some((mut live_rx, mut srx)) = self.wait_state.take() else {
+                        return Poll::Ready(None);
+                    };
+                    if *srx.borrow() {
+                        return Poll::Ready(None);
+                    }
+                    self.pending_fut = Some(Box::pin(async move {
+                        let out = tokio::select! {
+                            biased;
+                            _ = srx.changed() => None,
+                            r = live_rx.recv() => Some(r),
+                        };
+                        ((live_rx, srx), out)
+                    }));
+                }
+                let fut = self.pending_fut.as_mut().unwrap();
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready((state, out)) => {
+                        self.pending_fut = None;
+                        self.wait_state = Some(state);
+                        match out {
+                            None | Some(Err(RecvError::Closed)) => {
+                                self.closed = true;
+                                return Poll::Ready(None);
+                            }
+                            Some(Err(RecvError::Lagged(skipped))) => {
+                                let ev = Event::default()
+                                    .event("lag")
+                                    .data(json!({ "skipped": skipped }).to_string());
+                                return Poll::Ready(Some(Ok(ev)));
+                            }
+                            Some(Ok((seq, line))) => {
+                                if seq <= self.high_water_seq {
+                                    continue;
+                                }
+                                let ev = Event::default()
+                                    .id(format!("{}:{seq}", self.run_id))
+                                    .data(line.as_str());
+                                return Poll::Ready(Some(Ok(ev)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn get_events(State(st): State<GuiAppState>, headers: HeaderMap) -> Response {
+        if *st.shutdown_rx.borrow() {
+            return (StatusCode::SERVICE_UNAVAILABLE, "sim is shutting down").into_response();
+        }
+        let Ok(permit) = st.sse_sem.clone().try_acquire_owned() else {
+            return (StatusCode::SERVICE_UNAVAILABLE, "too many SSE clients").into_response();
+        };
+        let last_event_id = headers.get("last-event-id").and_then(|v| v.to_str().ok());
+        let sub = st.event_bus.subscribe_and_snapshot(last_event_id);
+        let mut pending_items = VecDeque::with_capacity(sub.snapshot.len() + 1);
+        if let Some(missed) = sub.gap_missed_through {
+            pending_items.push_back(
+                Event::default().data(
+                    json!({
+                        "event": "events_gap",
+                        "missed_through": missed,
+                    })
+                    .to_string(),
+                ),
+            );
+        }
+        for (seq, line) in sub.snapshot {
+            pending_items.push_back(
+                Event::default()
+                    .id(format!("{}:{seq}", sub.run_id))
+                    .data(line.as_str()),
+            );
+        }
+        let stream = EventsSseStream {
+            _permit: permit,
+            run_id: sub.run_id,
+            high_water_seq: sub.high_water_seq,
+            closed: sub.closed,
+            pending_items,
+            wait_state: Some((sub.live_rx, st.shutdown_rx.clone())),
+            pending_fut: None,
+        };
+        (
+            [
+                (header::CACHE_CONTROL, "no-cache"),
+                (header::HeaderName::from_static("x-accel-buffering"), "no"),
+            ],
+            Sse::new(stream).keep_alive(
+                axum::response::sse::KeepAlive::new().interval(Duration::from_secs(10)),
+            ),
+        )
+            .into_response()
     }
 
     async fn get_index() -> impl IntoResponse {
@@ -1169,6 +1479,27 @@ pub mod server {
             shutdown_rx: shutdown_rx.clone(),
         };
         let app = build_router(state);
+        let _ = axum::serve(bounded, app)
+            .with_graceful_shutdown(async move {
+                if !*shutdown_rx.borrow() {
+                    let _ = shutdown_rx.changed().await;
+                }
+            })
+            .await;
+    }
+
+    pub async fn run_metrics_http_server(
+        listener: tokio::net::TcpListener,
+        state: MetricsAppState,
+        max_http_conns: usize,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) {
+        let bounded = BoundedListener {
+            inner: listener,
+            sem: Arc::new(Semaphore::new(max_http_conns)),
+            shutdown_rx: shutdown_rx.clone(),
+        };
+        let app = build_metrics_router(state);
         let _ = axum::serve(bounded, app)
             .with_graceful_shutdown(async move {
                 if !*shutdown_rx.borrow() {
@@ -1641,6 +1972,7 @@ between = ["gw:eth0", "dc.spine-1"]
                     },
                 ],
                 machines: vec!["running".into(), "running".into()],
+                services: Vec::new(),
                 active_faults: Vec::new(),
                 lateness: HistSummaryJson { samples: 0, p50_ns: None, p99_ns: None, max_ns: None },
                 tun_write: HistSummaryJson { samples: 0, p50_ns: None, p99_ns: None, max_ns: None },
@@ -1760,6 +2092,7 @@ between = ["gw:eth0", "dc.spine-1"]
                 })
                 .collect(),
             machines: vec!["running".into(); 64],
+            services: Vec::new(),
             active_faults: Vec::new(),
             lateness: HistSummaryJson { samples: 1, p50_ns: Some(1000), p99_ns: Some(2000), max_ns: Some(2000) },
             tun_write: HistSummaryJson { samples: 1, p50_ns: Some(1000), p99_ns: Some(2000), max_ns: Some(2000) },
@@ -1804,5 +2137,201 @@ between = ["sw1", "gw"]
         let gw_node = tj.nodes.iter().find(|n| n.name == "gw").unwrap();
         assert_eq!(gw_node.kind, "gateway");
         assert_eq!(gw_node.infra_ip.as_deref(), Some("10.0.0.254"));
+        assert_eq!(gw_node.machine_index, None);
+        let a_node = tj.nodes.iter().find(|n| n.name == "a").unwrap();
+        assert_eq!(a_node.machine_index, Some(0));
+    }
+
+    #[test]
+    fn topology_json_512_machine_spine_leaf_has_machine_index_and_services() {
+        let sl_toml = r#"
+[[spine_leaf]]
+name = "dc"
+spines = 4
+leaves = 16
+hosts_per_leaf = 32
+subnet = "10.0.0.0/16"
+
+[[service]]
+name = "web"
+machine = "dc.leaf-1.host-1"
+cmd = ["true"]
+ready_tcp = 8080
+"#;
+        let t = Topology::parse_str("sl512.toml", sl_toml).unwrap();
+        let tj = TopologyJson::from_topology(&t, "rid-512", Some(7700));
+        assert_eq!(tj.nodes.len(), 4 + 16 + 512);
+        let mut seen_mids = std::collections::HashSet::new();
+        for n in &tj.nodes {
+            if n.kind == "machine" {
+                let mid = n.machine_index.expect("machine must have machine_index");
+                assert!(seen_mids.insert(mid));
+            } else {
+                assert_eq!(n.machine_index, None);
+            }
+        }
+        assert_eq!(seen_mids.len(), 512);
+        assert_eq!(tj.services.len(), 1);
+        assert_eq!(tj.services[0].name, "web");
+        assert_eq!(tj.services[0].ready_tcp, Some(8080));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn metrics_and_events_sse_endpoints_work_and_shutdown_cleanly() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::time::Duration;
+
+        let _fd_guard = crate::test_fd_lock();
+        let (std_gui, gui_port) = server::bind_gui_listener(None, false).unwrap().unwrap();
+        // Find a free port for headless metrics listener
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mport = probe.local_addr().unwrap().port();
+        drop(probe);
+        let (std_met, _) = server::bind_metrics_listener(mport).unwrap();
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (req_tx, req_rx) = std::sync::mpsc::channel();
+        let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        assert!(efd >= 0);
+
+        let (eb, _) = crate::events::EventBus::new("m10".into(), "rid-m10".into(), 0, None);
+        eb.emit("sim_up", crate::port::MonoTime(100), serde_json::json!({ "ok": true }));
+        eb.emit("fault_applied", crate::port::MonoTime(200), serde_json::json!({ "id": 1 }));
+
+        let svc_shared = crate::service::ServiceSharedState::new(vec![
+            crate::service::ServiceRuntimeInfo {
+                name: "api".into(),
+                machine: "a".into(),
+                state: crate::service::ServiceState::Ready,
+                ready: true,
+                pid: Some(42),
+                restarts: 0,
+                last_exit_code: None,
+                log_path: "/tmp/api.log".into(),
+            },
+        ]);
+
+        let eng_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let eng_stop2 = std::sync::Arc::clone(&eng_stop);
+        let eng_thread = std::thread::spawn(move || {
+            while !eng_stop2.load(std::sync::atomic::Ordering::Acquire) {
+                while let Ok(msg) = req_rx.try_recv() {
+                    if let crate::control::CtrlMsg::MetricsSnapshot { rsp_tx } = msg {
+                        let _ = rsp_tx.send(crate::metrics::MetricsSnapshot {
+                            sim: "m10".into(),
+                            elapsed_ns: 2_000_000_000,
+                            inflight_packets: 0,
+                            inflight_bytes: 0,
+                            active_faults: 1,
+                            active_pcap_taps: 0,
+                            pcap_dropped: 0,
+                            events_dropped: 0,
+                            lateness: crate::metrics::MetricsLateness {
+                                samples: 0,
+                                p50_ns: None,
+                                p99_ns: None,
+                                max_ns: None,
+                            },
+                            ports: Vec::new(),
+                            machines: Vec::new(),
+                            gateways: Vec::new(),
+                            services: Vec::new(),
+                        });
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let eb2 = std::sync::Arc::clone(&eb);
+        let svc2 = svc_shared.clone();
+        let srx2 = shutdown_rx.clone();
+        let req2 = req_tx.clone();
+        let rt_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .enable_time()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let (_, frame_rx) = tokio::sync::watch::channel(None);
+                let gui_state = server::GuiAppState {
+                    topo_json: std::sync::Arc::new("{}".into()),
+                    sse_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+                    metrics_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+                    active_sse: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    wake_sampler: std::sync::Arc::new(tokio::sync::Notify::new()),
+                    frame_rx,
+                    shutdown_rx: srx2.clone(),
+                    req_tx: req2.clone(),
+                    ctrl_efd: efd,
+                    service_shared: svc2.clone(),
+                    event_bus: eb2,
+                };
+                let met_state = server::MetricsAppState {
+                    metrics_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+                    shutdown_rx: srx2.clone(),
+                    req_tx: req2,
+                    ctrl_efd: efd,
+                    service_shared: svc2,
+                };
+                let tl_gui = tokio::net::TcpListener::from_std(std_gui).unwrap();
+                let tl_met = tokio::net::TcpListener::from_std(std_met).unwrap();
+                tokio::join!(
+                    server::run_http_server(tl_gui, gui_state, 16, srx2.clone()),
+                    server::run_metrics_http_server(tl_met, met_state, 16, srx2),
+                );
+            });
+        });
+
+        // 1. Headless metrics router serves 200 on /metrics and 404 on /
+        let mut s_root = std::net::TcpStream::connect(("127.0.0.1", mport)).unwrap();
+        s_root.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s_root.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+        let mut root_rsp = String::new();
+        s_root.read_to_string(&mut root_rsp).unwrap();
+        assert!(root_rsp.starts_with("HTTP/1.1 404"), "{root_rsp}");
+
+        let mut s_met = std::net::TcpStream::connect(("127.0.0.1", mport)).unwrap();
+        s_met.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s_met.write_all(b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+        let mut met_rsp = String::new();
+        s_met.read_to_string(&mut met_rsp).unwrap();
+        assert!(met_rsp.starts_with("HTTP/1.1 200"), "{met_rsp}");
+        assert!(met_rsp.to_ascii_lowercase().contains("text/plain; version=0.0.4"));
+        assert!(met_rsp.contains("netsim_service_ready{sim=\"m10\",service=\"api\",machine=\"a\"} 1"));
+
+        // 2. /api/events SSE with Last-Event-ID replays seq 2, then streams seq 3 live
+        let mut s_ev = std::net::TcpStream::connect(("127.0.0.1", gui_port)).unwrap();
+        s_ev.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s_ev.write_all(b"GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\nLast-Event-ID: rid-m10:1\r\n\r\n").unwrap();
+        let mut br = BufReader::new(s_ev);
+        let mut seen_seq2 = false;
+        let mut seen_seq3 = false;
+        for _ in 0..30 {
+            let mut line = String::new();
+            if br.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            if line.contains("\"seq\":2") {
+                seen_seq2 = true;
+                // Emit seq 3 live while connected
+                eb.emit("fault_cleared", crate::port::MonoTime(300), serde_json::json!({ "id": 1 }));
+            }
+            if line.contains("\"seq\":3") {
+                seen_seq3 = true;
+                break;
+            }
+        }
+        assert!(seen_seq2 && seen_seq3, "seq2={seen_seq2} seq3={seen_seq3}");
+        drop(br);
+
+        // 3. Clean shutdown closes runtime promptly
+        let _ = shutdown_tx.send(true);
+        eng_stop.store(true, std::sync::atomic::Ordering::Release);
+        rt_thread.join().unwrap();
+        eng_thread.join().unwrap();
+        unsafe { libc::close(efd) };
     }
 }
