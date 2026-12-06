@@ -1016,7 +1016,7 @@ fn resolve_sim(sim: Option<&str>) -> Res<String> {
     ))
 }
 
-pub(crate) fn ls_client() -> Res<()> {
+pub fn ls_client() -> Res<()> {
     let live = discover_live_sims();
     if live.is_empty() {
         println!("no running sims");
@@ -1131,6 +1131,7 @@ fn read_frame(fd: i32) -> Res<(Value, Vec<OwnedFd>)> {
             }
             return Err(format!("read: {e}"));
         }
+        let mut unexpected_cmsg = false;
         unsafe {
             let mut hc = libc::CMSG_FIRSTHDR(&msg);
             while !hc.is_null() {
@@ -1149,10 +1150,13 @@ fn read_frame(fd: i32) -> Res<(Value, Vec<OwnedFd>)> {
                         fds.push(OwnedFd::from_raw_fd(raw));
                     }
                 } else {
-                    return Err("unexpected control message".into());
+                    unexpected_cmsg = true;
                 }
                 hc = libc::CMSG_NXTHDR(&msg, hc);
             }
+        }
+        if unexpected_cmsg {
+            return Err("unexpected control message".into());
         }
         if msg.msg_flags & libc::MSG_CTRUNC != 0 {
             return Err("truncated control message (MSG_CTRUNC)".into());
@@ -1195,7 +1199,7 @@ fn run_simple_cmd(sim: Option<&str>, req: &Value) -> Res<Value> {
     Ok(v)
 }
 
-pub(crate) fn stats_client(sim: Option<&str>, reset: bool) -> Res<()> {
+pub fn stats_client(sim: Option<&str>, reset: bool) -> Res<()> {
     let v = run_simple_cmd(sim, &json!({ "cmd": "stats", "reset": reset }))?;
     println!(
         "{}",
@@ -1204,7 +1208,7 @@ pub(crate) fn stats_client(sim: Option<&str>, reset: bool) -> Res<()> {
     Ok(())
 }
 
-pub(crate) fn stats_watch_client(
+pub fn stats_watch_client(
     sim: Option<&str>,
     interval_ns: u64,
     count: Option<usize>,
@@ -1388,7 +1392,7 @@ impl Read for FdRecvReader {
     }
 }
 
-pub(crate) fn pcap_client(
+pub fn pcap_client(
     sim: Option<&str>,
     a: &str,
     b: &str,
@@ -1508,7 +1512,7 @@ pub(crate) fn pcap_client(
     Ok(())
 }
 
-pub(crate) fn fault_down_client(
+pub fn fault_down_client(
     sim: Option<&str>,
     a: &str,
     b: &str,
@@ -1523,7 +1527,7 @@ pub(crate) fn fault_down_client(
     Ok(())
 }
 
-pub(crate) fn fault_apply_client(
+pub fn fault_apply_client(
     sim: Option<&str>,
     spec: FaultSpec,
     duration_ns: Option<u64>,
@@ -1536,44 +1540,44 @@ pub(crate) fn fault_apply_client(
     Ok(())
 }
 
-pub(crate) fn fault_resume_client(sim: Option<&str>, machine: &str) -> Res<()> {
+pub fn fault_resume_client(sim: Option<&str>, machine: &str) -> Res<()> {
     let v = run_simple_cmd(sim, &json!({ "cmd": "fault_resume", "machine": machine }))?;
     println!("{}", serde_json::to_string(&v).unwrap());
     Ok(())
 }
 
-pub(crate) fn fault_restart_client(sim: Option<&str>, machine: &str) -> Res<()> {
+pub fn fault_restart_client(sim: Option<&str>, machine: &str) -> Res<()> {
     let v = run_simple_cmd(sim, &json!({ "cmd": "fault_restart", "machine": machine }))?;
     println!("{}", serde_json::to_string(&v).unwrap());
     Ok(())
 }
 
-pub(crate) fn fault_ls_client(sim: Option<&str>) -> Res<()> {
+pub fn fault_ls_client(sim: Option<&str>) -> Res<()> {
     let v = run_simple_cmd(sim, &json!({ "cmd": "fault_ls" }))?;
     println!("{}", serde_json::to_string(&v).unwrap());
     Ok(())
 }
 
-pub(crate) fn fault_clear_client(sim: Option<&str>, id: Option<u64>) -> Res<()> {
+pub fn fault_clear_client(sim: Option<&str>, id: Option<u64>) -> Res<()> {
     let v = run_simple_cmd(sim, &json!({ "cmd": "fault_clear", "id": id }))?;
     println!("{}", serde_json::to_string(&v).unwrap());
     Ok(())
 }
 
-pub(crate) fn scenario_run_client(sim: Option<&str>, path: &Path) -> Res<()> {
+pub fn scenario_run_client(sim: Option<&str>, path: &Path) -> Res<()> {
     let events = parse_scenario_file(path)?;
     let v = run_simple_cmd(sim, &json!({ "cmd": "scenario_run", "events": events }))?;
     println!("{}", serde_json::to_string(&v).unwrap());
     Ok(())
 }
 
-pub(crate) fn scenario_clear_client(sim: Option<&str>) -> Res<()> {
+pub fn scenario_clear_client(sim: Option<&str>) -> Res<()> {
     let v = run_simple_cmd(sim, &json!({ "cmd": "scenario_clear" }))?;
     println!("{}", serde_json::to_string(&v).unwrap());
     Ok(())
 }
 
-pub(crate) fn services_client(sim: Option<&str>, json_out: bool) -> Res<()> {
+pub fn services_client(sim: Option<&str>, json_out: bool) -> Res<()> {
     let v = run_simple_cmd(sim, &json!({ "cmd": "services" }))?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&v).unwrap());
@@ -1626,7 +1630,7 @@ pub(crate) fn services_client(sim: Option<&str>, json_out: bool) -> Res<()> {
     Ok(())
 }
 
-pub(crate) fn logs_client(sim: Option<&str>, service: &str, tail: usize) -> Res<()> {
+pub fn logs_client(sim: Option<&str>, service: &str, tail: usize) -> Res<()> {
     let sim_name = resolve_sim(sim)?;
     let sock = connect(&sim_name)?;
     send_cmd(sock.as_raw_fd(), &json!({ "cmd": "services" }))?;
@@ -1728,7 +1732,7 @@ pub(crate) fn logs_client(sim: Option<&str>, service: &str, tail: usize) -> Res<
     Ok(())
 }
 
-pub(crate) fn exec_client(
+pub fn exec_client(
     sim: Option<&str>,
     machine: &str,
     workdir: Option<&str>,
@@ -1999,10 +2003,8 @@ pub(crate) fn recv_msg_with_fds(fd: i32, max_fds: usize) -> Res<(Vec<u8>, Vec<Ow
             }
             return Err(format!("recvmsg: {}", io_err(&e)));
         }
-        if msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
-            return Err("truncated seqpacket control message".into());
-        }
-        buf.truncate(r as usize);
+        // Adopt all received SCM_RIGHTS FDs into OwnedFd BEFORE validating truncation flags
+        // so truncated payload or cmsg buffers never leak descriptors.
         let mut fds = Vec::new();
         unsafe {
             let mut hc = libc::CMSG_FIRSTHDR(&msg);
@@ -2025,6 +2027,11 @@ pub(crate) fn recv_msg_with_fds(fd: i32, max_fds: usize) -> Res<(Vec<u8>, Vec<Ow
                 hc = libc::CMSG_NXTHDR(&msg, hc);
             }
         }
+        if msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
+            drop(fds);
+            return Err("truncated seqpacket control message".into());
+        }
+        buf.truncate(r as usize);
         return Ok((buf, fds));
     }
 }
@@ -2342,6 +2349,46 @@ mod tests {
             drop(s_cli2);
         });
         assert_eq!(open_fd_count(), base_fds, "fd leak after SCM_RIGHTS send/abort");
+    }
+
+    #[test]
+    fn recv_msg_with_fds_adopts_and_closes_fds_on_truncation() {
+        let _fd_guard = crate::test_fd_lock();
+        let base_fds = open_fd_count();
+        {
+            let mut sv = [-1i32; 2];
+            assert_eq!(
+                unsafe {
+                    libc::socketpair(
+                        libc::AF_UNIX,
+                        libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                        0,
+                        sv.as_mut_ptr(),
+                    )
+                },
+                0
+            );
+            let s0 = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+            let s1 = unsafe { OwnedFd::from_raw_fd(sv[1]) };
+            // Send 3 FDs with a normal payload, then receive with max_fds=1 so MSG_CTRUNC fires.
+            let mut sent_fds = Vec::new();
+            for _ in 0..3 {
+                let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+                assert!(fd >= 0);
+                sent_fds.push(unsafe { OwnedFd::from_raw_fd(fd) });
+            }
+            let raw_fds: Vec<i32> = sent_fds.iter().map(|f| f.as_raw_fd()).collect();
+            send_msg_with_fds(s0.as_raw_fd(), b"hello", &raw_fds).unwrap();
+            drop(sent_fds);
+
+            let err = recv_msg_with_fds(s1.as_raw_fd(), 1).unwrap_err();
+            assert!(err.contains("truncated"), "expected truncation error, got: {err}");
+        }
+        assert_eq!(
+            open_fd_count(),
+            base_fds,
+            "FD leaked when recv_msg_with_fds rejected truncated control message"
+        );
     }
 
     #[test]

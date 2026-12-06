@@ -2,13 +2,17 @@
 #
 # `fw` has two real TUN interfaces (eth0, eth1) with `ip_forward = true`, so real
 # Linux kernel forwarding, iptables/nftables rules, and per-NIC tcpdump all work.
+# Host prerequisites: `ping`, `iptables` (and optionally `traceroute`).
 #
-# Run:
+# Terminal 1:
 #   netsim up examples/router_firewall.toml
-#   netsim exec --sim router-fw client -- traceroute -n 10.2.0.10
+#
+# Terminal 2 — verify baseline, block ICMP on `fw`, confirm block, then restore:
+#   netsim exec --sim router-fw client -- ping -c 2 -W 1 10.2.0.10               # succeeds (2/2)
 #   netsim exec --sim router-fw fw -- iptables -A FORWARD -p icmp -j DROP
-#   netsim exec --sim router-fw client -- ping -c 2 -W 1 10.2.0.10   # blocked!
-#   netsim exec --sim router-fw fw -- iptables -F FORWARD
+#   netsim exec --sim router-fw client -- ping -c 2 -W 1 10.2.0.10               # 100% loss (blocked by fw)
+#   netsim exec --sim router-fw fw -- iptables -D FORWARD -p icmp -j DROP
+#   netsim exec --sim router-fw client -- ping -c 2 -W 1 10.2.0.10               # succeeds again (2/2)
 
 name = "router-fw"
 seed = 7

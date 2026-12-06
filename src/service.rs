@@ -1,3 +1,6 @@
+//! Declarative service state machine, readiness probes (`tcp`, `http`, `exec`), restart
+//! policies, log-tail reader, and (on Linux) rootless service supervisor.
+
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::collections::BTreeMap;
@@ -313,7 +316,7 @@ pub mod linux {
         fl >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFD, fl | libc::FD_CLOEXEC) } == 0
     }
 
-    fn send_seqpacket(fd: i32, bytes: &[u8], fds: &[i32]) -> Res<()> {
+    pub(super) fn send_seqpacket(fd: i32, bytes: &[u8], fds: &[i32]) -> Res<()> {
         let mut iov = libc::iovec {
             iov_base: bytes.as_ptr().cast::<std::ffi::c_void>() as *mut std::ffi::c_void,
             iov_len: bytes.len(),
@@ -356,7 +359,7 @@ pub mod linux {
         }
     }
 
-    enum RecvFrame {
+    pub(super) enum RecvFrame {
         Data {
             bytes: Vec<u8>,
             fds: Vec<OwnedFd>,
@@ -367,7 +370,7 @@ pub mod linux {
         Err(String),
     }
 
-    fn recv_seqpacket(fd: i32, max_len: usize, nonblock: bool) -> RecvFrame {
+    pub(super) fn recv_seqpacket(fd: i32, max_len: usize, nonblock: bool) -> RecvFrame {
         let mut buf = vec![0u8; max_len];
         let mut cbuf = CmsgBuf([0u8; 128]);
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -395,14 +398,8 @@ pub mod linux {
             }
             break n;
         };
-        if r == 0 {
-            return RecvFrame::Eof;
-        }
-        if msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
-            return RecvFrame::Err("truncated seqpacket message".into());
-        }
-        buf.truncate(r as usize);
-
+        // Adopt all received SCM_RIGHTS FDs into OwnedFd BEFORE validating EOF or truncation
+        // flags so truncated frames never leak descriptors.
         let mut fds = Vec::new();
         let mut peer_pid = None;
         unsafe {
@@ -442,6 +439,15 @@ pub mod linux {
                 hc = libc::CMSG_NXTHDR(&msg, hc);
             }
         }
+        if r == 0 {
+            drop(fds);
+            return RecvFrame::Eof;
+        }
+        if msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
+            drop(fds);
+            return RecvFrame::Err("truncated seqpacket message".into());
+        }
+        buf.truncate(r as usize);
         RecvFrame::Data {
             bytes: buf,
             fds,
@@ -1335,7 +1341,7 @@ pub mod linux {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn spawn_service_supervisor(
+    pub(crate) fn spawn_service_supervisor(
         specs: Vec<ServiceSpec>,
         run_id: String,
         run_dir: PathBuf,
@@ -2647,5 +2653,39 @@ mod tests {
         assert_eq!(capped.len(), 1024);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recv_frame_closes_fds_on_truncated_message() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let _fd_guard = crate::test_fd_lock();
+        let count_fds = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+        let base_fds = count_fds();
+        {
+            let mut sv = [-1i32; 2];
+            assert_eq!(
+                unsafe {
+                    libc::socketpair(
+                        libc::AF_UNIX,
+                        libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                        0,
+                        sv.as_mut_ptr(),
+                    )
+                },
+                0
+            );
+            let s0 = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+            let s1 = unsafe { OwnedFd::from_raw_fd(sv[1]) };
+            let efd = unsafe { OwnedFd::from_raw_fd(libc::eventfd(0, libc::EFD_CLOEXEC)) };
+            // Send payload larger than recv_seqpacket's 8-byte buffer alongside an SCM_RIGHTS FD.
+            linux::send_seqpacket(s0.as_raw_fd(), b"0123456789abcdef", &[efd.as_raw_fd()]).unwrap();
+            drop(efd);
+            match linux::recv_seqpacket(s1.as_raw_fd(), 8, false) {
+                linux::RecvFrame::Err(e) => assert!(e.contains("truncated"), "got: {e}"),
+                _ => panic!("expected truncated RecvFrame::Err"),
+            }
+        }
+        assert_eq!(count_fds(), base_fds, "FD leaked on truncated service recv_frame");
     }
 }

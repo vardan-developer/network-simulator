@@ -68,6 +68,8 @@ if [ "$(uname -s)" != "Linux" ]; then
 fi
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/lib_common.sh
+source "$ROOT/scripts/lib_common.sh"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 NETSIM="${NETSIM_BIN:-$TARGET_DIR/release/netsim}"
 LOADGEN="${LOADGEN_BIN:-$TARGET_DIR/release/loadgen}"
@@ -85,7 +87,7 @@ if [ ! -x "${NETSIM:-}" ] || [ ! -x "${LOADGEN:-}" ]; then
 fi
 command -v python3 >/dev/null 2>&1 || { echo "stress_bench.sh: python3 required" >&2; exit 1; }
 
-BASE="${XDG_RUNTIME_DIR:-/tmp/netsim-$(id -u)}/netsim"
+BASE="$(netsim_base_dir)"
 TMP="$(mktemp -d /tmp/netsim-stress-bench.XXXXXX)"
 OWNED_STATE="$TMP/owned.jsonl"
 : >"$OWNED_STATE"
@@ -822,7 +824,7 @@ for m in raw_sizes:
             except OSError:
                 pass
             up_proc.wait(timeout=2.0)
-        stage3_rows.append({"M": m, "skip": f"error: {exc}"})
+        stage3_rows.append({"M": m, "error": str(exc)})
         log(f"  M={m}: FAILED ({exc})")
 
 # ================================================================ Stage 4
@@ -838,8 +840,12 @@ for r in stage2_rows:
 
 log()
 log(f"{'M':>5} {'S':>4} {'R':>8} {'Boot(ms)':>9} {'TD(ms)':>8} {'EngRSS(MiB)':>12} {'KiB/M':>7} {'FDs':>5} {'NOFILE':>16} {'RTT(ms)':>9} {'Fault(ms)':>10}")
+stage3_failures = 0
 for r in stage3_rows:
-    if "skip" in r:
+    if "error" in r:
+        stage3_failures += 1
+        log(f"{r['M']:>5}  FAILED: {r['error']}")
+    elif "skip" in r:
         log(f"{r['M']:>5}  SKIPPED: {r['skip']}")
     else:
         log(f"{r['M']:>5} {r['S']:>4} {r['R']:>8} {r['boot_ms']:>9.0f} {r['teardown_ms']:>8.0f} {r['engine_rss_mib']:>12.1f} {r['engine_kb_per_machine']:>7.1f} {r['fd_cnt']:>5} {r['nofile']:>16} {r['rtt_ms']:>9.3f} {r['fault_rpc_ms']:>10.1f}")
@@ -848,4 +854,8 @@ if OUT_FILE:
     with open(OUT_FILE, "w") as f:
         f.write("\n".join(report_lines) + "\n")
     log(f"\nWrote summary to {OUT_FILE}")
+
+if stage3_failures > 0:
+    log(f"\nERROR: {stage3_failures} Stage 3 scale step(s) failed")
+    sys.exit(1)
 PY

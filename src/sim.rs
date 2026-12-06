@@ -1,3 +1,23 @@
+//! Single-threaded discrete-event L3 network simulation engine.
+//!
+//! [`Sim`] owns the simulated forwarding tables, per-direction [`crate::port::Port`] queues,
+//! active fault overlay stack, timed scenario runner, machine lifecycle states, and live PCAP
+//! taps. All packet forwarding and fault composition are deterministic given a seed and event
+//! timestamps, and can be driven directly in memory via [`Sim::enqueue_ingress`] and [`Sim::step`].
+//!
+//! # Example
+//!
+//! ```rust
+//! use netsim::port::MonoTime;
+//! use netsim::sim::Sim;
+//! use netsim::topo::Topology;
+//!
+//! let toml = "name = \"s\"\n[[node]]\nname = \"a\"\nkind = \"machine\"\nip = \"10.0.0.1/24\"\n[[node]]\nname = \"b\"\nkind = \"machine\"\nip = \"10.0.0.2/24\"\n[[link]]\nbetween = [\"a\", \"b\"]\nlatency = \"5ms\"\n";
+//! let topo = Topology::parse_str("inline.toml", toml).unwrap();
+//! let mut sim: Sim<()> = Sim::new(topo, 16 * 1024 * 1024);
+//! assert!(sim.step().is_none());
+//! ```
+
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::cmp::Ordering;
@@ -81,10 +101,8 @@ pub(crate) trait LifecycleOps {
     fn create_and_attach_machine(&mut self, mid: usize, epoch: u64, spec: &MachineSpec) -> Result<(), String>;
 }
 
-#[cfg(test)]
 pub(crate) struct NoopLifecycleOps;
 
-#[cfg(test)]
 impl LifecycleOps for NoopLifecycleOps {
     fn has_cgroups(&self) -> bool {
         false
@@ -560,6 +578,11 @@ impl<C> Sim<C> {
         }
     }
 
+    /// Return the timestamp of the earliest queued event without popping it.
+    pub fn next_event_time(&self) -> Option<MonoTime> {
+        self.heap.peek().map(|h| h.at)
+    }
+
     pub fn pop_event(&mut self) -> Option<HeapItem<C>> {
         let item = self.heap.pop()?;
         match &item.ev {
@@ -578,7 +601,15 @@ impl<C> Sim<C> {
         Some(item)
     }
 
-    #[cfg(test)]
+    /// Pop and process the next due discrete event using no-op lifecycle hooks.
+    ///
+    /// Returns `None` when the event heap is empty.
+    pub fn step(&mut self) -> Option<StepOutcome<C>> {
+        let item = self.pop_event()?;
+        Some(self.process_item(item))
+    }
+
+    /// Process a previously popped [`HeapItem`] using no-op lifecycle hooks (no Linux cgroups).
     pub fn process_item(&mut self, item: HeapItem<C>) -> StepOutcome<C> {
         self.process_item_with_ops(item, &mut NoopLifecycleOps)
     }
@@ -740,7 +771,7 @@ impl<C> Sim<C> {
         self.pcap_dropped = 0;
     }
 
-    #[cfg(test)]
+    /// Reset port and latency counters at timestamp `MonoTime(0)`.
     pub fn reset_stats(&mut self) {
         self.reset_stats_at(MonoTime(0));
     }
@@ -792,7 +823,7 @@ impl<C> Sim<C> {
             .count()
     }
 
-    #[cfg(test)]
+    /// Attach a PCAP tap on link `(a, b)` at timestamp `MonoTime(0)`.
     pub fn pcap_start(
         &mut self,
         a: &str,
@@ -846,7 +877,7 @@ impl<C> Sim<C> {
         Ok((tap_id, port_name, snaplen))
     }
 
-    #[cfg(test)]
+    /// Detach a PCAP tap at timestamp `MonoTime(0)`.
     pub fn pcap_stop(&mut self, tap_id: u64) {
         self.pcap_stop_at(tap_id, MonoTime(0));
     }
@@ -996,7 +1027,17 @@ impl<C> Sim<C> {
             .collect()
     }
 
-    #[cfg(test)]
+    /// Apply any deterministic fault specification using no-op lifecycle hooks.
+    pub fn fault_apply(
+        &mut self,
+        spec: FaultSpec,
+        duration_ns: Option<u64>,
+        at: MonoTime,
+    ) -> Result<FaultApplyResult, String> {
+        self.fault_apply_with_ops(spec, duration_ns, at, &mut NoopLifecycleOps)
+    }
+
+    /// Take down link `(a, b)` (both directions) at simulated time `at`.
     pub fn fault_down(
         &mut self,
         a: &str,
@@ -1012,7 +1053,7 @@ impl<C> Sim<C> {
         )
     }
 
-    #[cfg(test)]
+    /// Clear a single fault by ID (`Some(id)`) or all active faults (`None`) at time `at`.
     pub fn fault_clear(
         &mut self,
         opt_id: Option<u64>,
@@ -2282,7 +2323,7 @@ impl<C> Sim<C> {
         Ok((scenario_id, count, last_at_ns))
     }
 
-    #[cfg(test)]
+    /// Cancel all pending scheduled scenario actions at timestamp `MonoTime(0)`.
     pub fn scenario_clear(&mut self) -> usize {
         self.scenario_clear_at(MonoTime(0))
     }

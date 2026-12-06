@@ -1,3 +1,37 @@
+//! Directional link port queue and impairment pipeline.
+//!
+//! Each simulated link has two independent [`Port`] instances (`a -> b` and `b -> a`). Each port
+//! models MTU/fragmentation checks, tail-drop byte/packet buffers, ECN CE marking, exact-rational
+//! wire serialization (zero cumulative rounding drift), propagation delay, correlated jitter
+//! (Exponential / Pareto / Uniform via Gaussian copula), Bernoulli + Gilbert-Elliott loss,
+//! payload corruption, duplication, and bounded reordering.
+//!
+//! # Example
+//!
+//! ```rust
+//! use netsim::port::{Framing, JitterDist, LossModel, PortConfig};
+//!
+//! let cfg = PortConfig {
+//!     bw_bps: Some(100_000_000),
+//!     delay_ns: 10_000_000,
+//!     jitter_mean_ns: 0,
+//!     jitter_dist: JitterDist::Exp,
+//!     jitter_corr: 0.0,
+//!     buffer_bytes: 256 * 1024,
+//!     ecn_k_bytes: None,
+//!     mtu: 1500,
+//!     blackhole: false,
+//!     fwd_delay_ns: 0,
+//!     framing: Framing::Ethernet,
+//!     loss: LossModel::None,
+//!     corrupt_p: 0.0,
+//!     duplicate_p: 0.0,
+//!     reorder_p: 0.0,
+//!     reorder_delay_ns: 0,
+//! };
+//! assert_eq!(cfg.framing.wire_len(1500), 1538);
+//! ```
+
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::collections::{HashSet, VecDeque};

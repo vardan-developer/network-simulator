@@ -1,215 +1,149 @@
 # Faults & Chaos Scenarios
 
-`netsim` lets you inject, stack, expire, and clear live network and machine faults at runtime without restarting the simulation — either interactively via `netsim fault` or reproducibly via timed `netsim scenario` TOML files.
+Every fault in `netsim` is applied dynamically over the control socket without restarting machines or recreating namespaces, and every fault accepts an optional `--duration <dur>` for automatic expiration.
 
-Pass `--sim <name>` whenever multiple simulations are running.
+## Try It First: Inject, Observe, Recover
 
----
+Start a two-machine simulation with a `100Mbps` base link and `5ms` delay:
 
-## 1. Common Flags for Link Faults
+**Terminal 1:**
 
-All link faults take two endpoints (`<a> <b>`, where multi-NIC machines can be addressed as `machine:nic` or `machine` when unambiguous) plus:
-
-| Flag | Default | Meaning |
-|---|---|---|
-| `--dir <both\|a2b\|b2a>` | `both` | Apply to both directions or only `a -> b` / `b -> a` (not used by `down` / `flap`, which always affect both directions) |
-| `--index <n>` | `0` (when unique) | Disambiguate parallel ECMP links between `a` and `b` |
-| `--duration <dur>` | persistent | Automatically expire and revert the fault after `<dur>` (e.g. `10s`, `500ms`) |
-
----
-
-## 2. Live Link Faults
-
-### Outages & Flapping
 ```bash
-# Hard link cut (drops both directions, schedules route reconvergence after `reconverge`)
-netsim fault down spine-1 leaf-1 --duration 15s
-
-# Repeated link flapping (minimum up/down period: 100us)
-netsim fault flap spine-1 leaf-1 --up 2s --down 1s --duration 30s
+netsim up --sim chaos --bw 100Mbps --delay 5ms
 ```
 
-### Packet Loss (Bernoulli & Gilbert–Elliott Burst Loss)
+**Terminal 2** — measure baseline RTT, inject a 10-second delay + loss fault, inspect active faults, and watch it recover:
+
 ```bash
-# Independent Bernoulli packet loss (percent or 0..1 probability)
-netsim fault loss a b 2% --dir a2b --duration 10s
-netsim fault loss a b --p 0.05
+# 1. Baseline (~10 ms RTT, 0% loss)
+netsim exec --sim chaos a -- ping -c 4 -i 0.2 b
 
-# Gilbert–Elliott 2-state Markov burst loss
-netsim fault loss a b --ge-p-bad 0.02 --ge-p-good 0.25 --ge-loss-bad 0.6 --ge-loss-good 0.0 --duration 20s
-```
+# 2. Add +40 ms delay and 10% loss for 10 seconds
+netsim fault delay --sim chaos a b 40ms --duration 10s
+netsim fault loss  --sim chaos a b 10% --duration 10s
 
-### Delay, Jitter & Bandwidth Throttling
-```bash
-# Add extra one-way propagation delay (stacks additively on top of base link latency)
-netsim fault delay a b 40ms --dir a2b --duration 15s
+# 3. Inspect active fault IDs and remaining durations
+netsim fault ls --sim chaos
 
-# Add correlated jitter (`exp`, `pareto`, or `uniform`; lag-1 correlation rho in (-1, 1))
-netsim fault jitter a b 8ms --dist pareto --corr 0.5 --duration 15s
+# 4. Observe increased RTT (~90 ms) and drops
+netsim exec --sim chaos a -- ping -c 6 -i 0.2 b
 
-# Override link bandwidth ceiling (takes minimum across active throttles & base rate)
-netsim fault throttle a b 10Mbps --dir both --duration 20s
-```
-
-### MTU & Path-MTU Blackhole
-```bash
-# Lower wire MTU (emits RFC 1812 ICMP Fragmentation Needed for DF packets unless blackholed)
-netsim fault mtu a b 1200 --duration 20s
-
-# Silently drop oversized DF packets (simulates broken firewalls blocking ICMP Type 3 Code 4)
-netsim fault blackhole a b --duration 20s
-```
-
-### Corruption, Duplication & Reordering
-```bash
-# Flip 1 random bit in the IPv4 payload (transport checksums will reject the packet)
-netsim fault corrupt a b 0.5% --duration 10s
-
-# Duplicate admitted packets (copies pass through the same queue/capacity checks)
-netsim fault duplicate a b 1% --duration 10s
-
-# Reorder packets by adding extra delay exempt from FIFO ordering (default extra delay: 10ms)
-netsim fault reorder a b 5% --delay 15ms --duration 10s
+# 5. Clear all faults immediately (or let --duration expire)
+netsim fault clear --sim chaos
+netsim exec --sim chaos a -- ping -c 4 -i 0.2 b
 ```
 
 ---
 
-## 3. Topology & Machine Faults
+## Live Fault CLI Reference
 
-### Network Partitions & Machine Isolation
+All subcommands accept `--sim <name>` (optional if only one simulation is running) and `--duration <dur>` (except `resume`, `restart`, `ls`, `clear`).
+
+### Link Faults
+
+For parallel links between `a` and `b`, pass `--index <n>`. Most directional link faults accept `--dir both|a2b|b2a` (default `both`).
+
+| Command | Effect |
+|---|---|
+| `netsim fault down <a> <b>` | Marks link ports down and triggers L3 route reconvergence. |
+| `netsim fault flap <a> <b> --up <dur> --down <dur>` | Periodically toggles link down and up on an exact timer schedule. |
+| `netsim fault delay <a> <b> <dur>` | Adds extra propagation delay on top of the base link. |
+| `netsim fault jitter <a> <b> <dur> [--dist exp\|pareto\|uniform] [--corr <rho>]` | Adds correlated jitter on top of the base link. |
+| `netsim fault throttle <a> <b> <rate>` | Overrides active link bandwidth ceiling (see exact stacking rule below). |
+| `netsim fault loss <a> <b> <prob>` | Adds Bernoulli packet loss probability (`0.0..=1.0` or `0%..=100%`). |
+| `netsim fault loss <a> <b> --ge-p-bad <p> --ge-p-good <p> --ge-loss-bad <p> [--ge-loss-good <p>]` | Applies a 2-state Gilbert-Elliott bursty loss fault. |
+| `netsim fault mtu <a> <b> <bytes>` | Lowers effective link MTU (oversized DF packets elicit ICMP Fragmentation Needed). |
+| `netsim fault blackhole <a> <b>` | Drops oversized DF packets silently without sending ICMP Fragmentation Needed. |
+| `netsim fault corrupt <a> <b> <prob>` | Flips a random payload byte (after the IPv4 header) with probability `prob`. |
+| `netsim fault duplicate <a> <b> <prob>` | Clones eligible packets with probability `prob`. |
+| `netsim fault reorder <a> <b> <prob> [--delay <dur>]` | Holds back selected packets by `--delay` (default `10ms`) so subsequent packets overtake them. |
+
+### Group & Node Faults
+
+| Command | Effect |
+|---|---|
+| `netsim fault partition <group_a> <group_b>` | Drops all packets (new and already in-flight) crossing between comma-separated machine sets `<group_a>` and `<group_b>` without changing routing tables. |
+| `netsim fault isolate <machine>` | Takes `<machine>`'s attached ports down **without** reconverging routes (simulating a silent blackhole outage). |
+| `netsim fault pause <machine>` | Freezes `<machine>`'s cgroup v2 (`cgroup.freeze = 1`). Requires cgroups. |
+| `netsim fault resume <machine>` | Thaws a paused machine immediately. |
+| `netsim fault crash <machine>` | Kills all processes in `<machine>` via `cgroup.kill`, marks the machine `crashed`, and drops traffic to/from it. Requires cgroups. |
+| `netsim fault restart <machine>` | Advances `<machine>`'s epoch, clears stale in-flight packets, recreates private dirs if enabled, and restarts its declared `[[service]]` units and storage mounts. |
+| `netsim fault cpu <machine> <quota>` | Overrides cgroup v2 `cpu.max` (e.g. `"25%"`, `"0.5"`). Requires cgroups. |
+| `netsim fault memory <machine> <size>` | Overrides cgroup v2 `memory.max` (e.g. `"64MiB"`). Requires cgroups. |
+
+### Inspection & Cleanup
+
 ```bash
-# Split-brain partition: drop all traffic between groups while keeping intra-group traffic alive
-netsim fault partition "a,b" "c,d" --duration 30s
-# Or explicitly with --group:
-netsim fault partition --group a,b --group c,d --group e --duration 30s
-
-# Isolate a single machine (takes its link(s) down without triggering switch reconvergence)
-netsim fault isolate db-1 --duration 15s
-```
-
-### Freeze (`pause`/`resume`) & Power Loss (`crash`/`restart`)
-Requires cgroup v2 delegation (enabled by default; unavailable under `--no-cgroup`):
-
-```bash
-# Freeze all processes in a machine's cgroup (simulates GC stop-the-world / VM stall)
-netsim fault pause api --duration 5s
-netsim fault resume api
-
-# Sudden power loss: gates traffic, kills the machine's cgroup, tears down its netns/TUN,
-# and bumps its epoch so pre-crash in-flight packets can never arrive after restart
-netsim fault crash api
-netsim fault restart api
-# Or auto-restart after a fixed outage window:
-netsim fault crash api --duration 5s
-```
-
-> When a machine with `private_dirs = true` crashes and restarts, it receives a **fresh empty `/tmp` and `/var/run`** for the new epoch. Any declared `[[service]]` on that machine automatically restarts according to its `restart` policy once the machine returns to `running`.
-
-### Live CPU & Memory Resource Faults
-Requires cgroup v2 `cpu` / `memory` delegation:
-
-```bash
-# Throttle CPU quota (e.g. "25%", "0.5", "200%")
-netsim fault cpu api 25% --duration 20s
-
-# Override cgroup memory.max (minimum 4 MiB)
-netsim fault memory api 64MiB --duration 20s
+netsim fault ls --sim chaos          # list active faults with numeric IDs
+netsim fault clear --sim chaos 3     # clear fault #3 only
+netsim fault clear --sim chaos       # clear every active fault
 ```
 
 ---
 
-## 4. Inspecting & Clearing Faults
+## Exact Stacking & Composition Rules
 
-```bash
-netsim fault ls              # list active faults with numeric IDs, age, and remaining duration
-netsim fault clear 3         # clear only fault #3
-netsim fault clear           # clear ALL active faults (reverts link/cgroup overrides, unfreezes, restarts)
-```
+Multiple faults can overlap on the same link or machine at the same time. Knowing how they compose avoids surprises in experiments:
 
-### How Multiple Overlapping Faults Compose
-- **Delay & jitter:** additive across overlapping faults on the same port.
-- **Throttle & MTU:** strictest (minimum) value wins while multiple faults are active.
-- **Loss:** independent probabilities compose cleanly (`1 - Π(1 - p_i)`), including combining Bernoulli + Gilbert–Elliott.
-- **CPU / memory overrides:** strictest (minimum) limit wins; clearing reverts back to the machine's TOML baseline (or `max`).
-- Clearing one fault always recomputes the exact remaining active set with zero drift.
+| Fault type | Composition rule when multiple faults are active |
+|---|---|
+| **`throttle`** | **Minimum active throttle replaces the link's base bandwidth.** Note: a throttle *higher* than the base bandwidth temporarily raises the link rate while active! |
+| **`delay`** | **Additive:** base `latency` + sum of active `delay` faults. |
+| **`jitter`** | **Additive** mean jitter; distribution/correlation taken from the most recent active jitter fault. |
+| **`loss` (Bernoulli)** | **Independent compounding:** `1 - ∏(1 - p_i)` across base + active Bernoulli faults. |
+| **`loss` (Gilbert-Elliott)** | Runs independently alongside Bernoulli loss (packet drops if either model fires). |
+| **`mtu`** | **Minimum** across base MTU and all active `mtu` faults. `blackhole` is logical OR. |
+| **`corrupt` / `duplicate` / `reorder`** | Independent compounding `1 - ∏(1 - p_i)`. |
+| **`cpu` / `memory`** | **Minimum** active limit (stricter cap wins); clearing restores the next stricter active fault or the TOML baseline. |
+
+### Walkthrough: `throttle` override vs base bandwidth
+
+Suppose link `a <-> b` starts with base `bandwidth = "100Mbps"`:
+
+1. Apply `netsim fault throttle a b 20Mbps` (ID 1) → effective rate is **`20Mbps`** (active throttles: `{20Mbps}`).
+2. Apply `netsim fault throttle a b 50Mbps` (ID 2) → effective rate stays **`20Mbps`** (`min(20, 50)`).
+3. Run `netsim fault clear 1` → effective rate becomes **`50Mbps`** (ID 2 is still active).
+4. Run `netsim fault clear 2` → no throttles remain; effective rate returns to base **`100Mbps`**.
+5. Conversely, applying `netsim fault throttle a b 200Mbps` alone on the `100Mbps` link temporarily **raises** the rate to **`200Mbps`** until cleared.
 
 ---
 
-## 5. Timed Chaos Scenarios (`netsim scenario`)
+## Declarative Chaos Scenarios (`netsim scenario`)
 
-Write reproducible multi-step fault timelines in TOML and trigger them against any running simulation:
+For repeatable CI or regression experiments, put timed actions in a scenario TOML file and run it with `netsim scenario run --sim <name> <file.toml>` (cancel pending actions anytime with `netsim scenario clear`):
 
-```bash
-netsim scenario run chaos.toml
-netsim scenario clear          # cancel all pending future scenario events
-```
-
-### Example `chaos.toml`
-```toml
-name = "failover-and-recovery"
+```toml,scenario
+# Repeatable WAN brownout + partition + recovery timeline
 
 [[event]]
-at = "2s"
-action = "down"
-between = ["dc.spine-1", "dc.leaf-1"]
+at = "1s"
+action = "delay"
+a = "office"
+b = "server"
+delay = "60ms"
 duration = "8s"
 
 [[event]]
-at = "5s"
-action = "loss"
-between = ["dc.spine-2", "dc.leaf-1"]
-dir = "both"
-p = "2%"
-duration = "5s"
+at = "1s"
+action = "jitter"
+a = "office"
+b = "server"
+jitter = "10ms"
+duration = "8s"
 
 [[event]]
-at = "12s"
+at = "3s"
+action = "throttle"
+a = "office"
+b = "server"
+bandwidth = "10Mbps"
+duration = "4s"
+
+[[event]]
+at = "6s"
 action = "partition"
-groups = [["dc.leaf-1.host-1", "dc.leaf-1.host-2"], ["dc.leaf-2.host-1", "dc.leaf-2.host-2"]]
-duration = "6s"
-
-[[event]]
-at = "20s"
-action = "crash"
-machine = "dc.leaf-1.host-1"
-
-[[event]]
-at = "24s"
-action = "restart"
-machine = "dc.leaf-1.host-1"
-
-[[event]]
-at = "30s"
-action = "clear"
+groups = [["office"], ["server"]]
+duration = "3s"
 ```
 
-### Complete Scenario `[[event]]` Action Reference
-
-Every `[[event]]` requires `at = "<dur>"` (offset from when `netsim scenario run` starts) and `action = "<name>"`. Up to `4,096` events per scenario file:
-
-| `action` | Allowed fields (in addition to `at` and `action`) |
-|---|---|
-| `"down"` | `between` (or `a` + `b`), `index`, `duration` |
-| `"flap"` | `between` (or `a` + `b`), `index`, `up`, `down`, `duration` |
-| `"loss"` | `between` (or `a` + `b`), `index`, `dir`, `p` or `loss` (OR `p_bad`, `p_good`, `loss_bad`, `loss_good`), `duration` |
-| `"corrupt"` | `between` (or `a` + `b`), `index`, `dir`, `p`, `duration` |
-| `"duplicate"` | `between` (or `a` + `b`), `index`, `dir`, `p`, `duration` |
-| `"reorder"` | `between` (or `a` + `b`), `index`, `dir`, `p`, `delay`, `duration` |
-| `"delay"` | `between` (or `a` + `b`), `index`, `dir`, `delay`, `duration` |
-| `"jitter"` | `between` (or `a` + `b`), `index`, `dir`, `jitter`, `dist`, `corr`, `duration` |
-| `"throttle"` | `between` (or `a` + `b`), `index`, `dir`, `bw` (or `bandwidth`), `duration` |
-| `"mtu"` | `between` (or `a` + `b`), `index`, `dir`, `mtu`, `duration` |
-| `"blackhole"` | `between` (or `a` + `b`), `index`, `dir`, `duration` |
-| `"partition"` | `groups` (array of machine-name arrays, `>= 2` groups), `duration` |
-| `"isolate"` | `machine`, `duration` |
-| `"pause"` | `machine`, `duration` |
-| `"crash"` | `machine`, `duration` |
-| `"cpu"` | `machine`, `cpu` (or `quota`), `duration` |
-| `"memory"` | `machine`, `memory` (or `size`), `duration` |
-| `"resume"` | `machine` |
-| `"restart"` | `machine` |
-| `"clear"` | *(none — clears all active faults)* |
-
----
-
-**Next:** [Services & Observability →](services-and-observability.md)
+Supported scenario `action` values match the CLI faults: `down`, `flap`, `delay`, `jitter`, `throttle`, `loss`, `mtu`, `blackhole`, `corrupt`, `duplicate`, `reorder`, `partition`, `isolate`, `pause`, `resume`, `crash`, `restart`, `cpu`, `memory`, `clear`.

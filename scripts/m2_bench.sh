@@ -5,6 +5,8 @@ set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
+# shellcheck source=scripts/lib_common.sh
+source "$ROOT/scripts/lib_common.sh"
 NETSIM="$ROOT/target/release/netsim"
 LOADGEN="$ROOT/target/release/loadgen"
 TMP="$(mktemp -d /tmp/netsim-m2-bench.XXXXXX)"
@@ -199,10 +201,7 @@ cleanup() {
         touch "$TMP/$s.stop" 2>/dev/null
     done
     sleep 2
-    pkill -f "loadgen (client|server)" 2>/dev/null
-    pkill -f "$TMP/rawping.py" 2>/dev/null
-    pkill -f "$TMP/udp_seq.py" 2>/dev/null
-    sleep 1
+    cleanup_tracked_pids
     rm -rf "$TMP"
     if pgrep -f "release/netsim" >/dev/null 2>&1; then
         echo "WARNING: netsim processes still running:"
@@ -284,9 +283,11 @@ run_bw_case() {
     local cli_log="$TMP/${sim}_${src}_${dst}.cli"
     timeout 30 "$NETSIM" exec --sim "$sim" "$dst" -- "$LOADGEN" server "${dst_ip}:9301" >"$srv_log" 2>&1 &
     local srv_pid=$!
+    track_bg_pid "$srv_pid"
     sleep 1
     timeout 30 "$NETSIM" exec --sim "$sim" "$src" -- "$LOADGEN" client "${dst_ip}:9301" 5 >"$cli_log" 2>&1 &
     local cli_pid=$!
+    track_bg_pid "$cli_pid"
     sleep 1.5
     timeout 15 "$NETSIM" stats --sim "$sim" --reset >/dev/null 2>&1
     sleep 2.5
@@ -294,8 +295,7 @@ run_bw_case() {
     st="$(timeout 15 "$NETSIM" stats --sim "$sim" 2>/dev/null)"
     wait "$cli_pid" 2>/dev/null || true
     wait_for_srv "$srv_log" || true
-    pkill -f "loadgen server ${dst_ip}:9301" 2>/dev/null || true
-    wait "$srv_pid" 2>/dev/null || true
+    stop_pid_tree "$srv_pid"
 
     local el swb txb dh lat50 lat99 good
     el="$(printf '%s' "$st" | stat_get elapsed_ns)"
@@ -334,32 +334,34 @@ if start_sim "bwasym" --core 3 --spin 50us --bw 50Mbps --bw-b2a 10Mbps; then
     # a->b (50Mbps)
     timeout 30 "$NETSIM" exec --sim bwasym b -- "$LOADGEN" server 10.0.0.2:9302 >"$TMP/asym_ab.srv" 2>&1 &
     sp=$!
+    track_bg_pid "$sp"
     sleep 1
     timeout 30 "$NETSIM" exec --sim bwasym a -- "$LOADGEN" client 10.0.0.2:9302 5 >/dev/null 2>&1 &
     cp=$!
+    track_bg_pid "$cp"
     sleep 1.5
     timeout 15 "$NETSIM" stats --sim bwasym --reset >/dev/null 2>&1
     sleep 2.5
     timeout 15 "$NETSIM" stats --sim bwasym >"$TMP/asym_ab.stats" 2>/dev/null
     wait "$cp" 2>/dev/null || true
     wait_for_srv "$TMP/asym_ab.srv" || true
-    pkill -f "loadgen server 10.0.0.2:9302" 2>/dev/null || true
-    wait "$sp" 2>/dev/null || true
+    stop_pid_tree "$sp"
 
     # b->a (10Mbps)
     timeout 30 "$NETSIM" exec --sim bwasym a -- "$LOADGEN" server 10.0.0.1:9303 >"$TMP/asym_ba.srv" 2>&1 &
     sp=$!
+    track_bg_pid "$sp"
     sleep 1
     timeout 30 "$NETSIM" exec --sim bwasym b -- "$LOADGEN" client 10.0.0.1:9303 5 >/dev/null 2>&1 &
     cp=$!
+    track_bg_pid "$cp"
     sleep 1.5
     timeout 15 "$NETSIM" stats --sim bwasym --reset >/dev/null 2>&1
     sleep 2.5
     timeout 15 "$NETSIM" stats --sim bwasym >"$TMP/asym_ba.stats" 2>/dev/null
     wait "$cp" 2>/dev/null || true
     wait_for_srv "$TMP/asym_ba.srv" || true
-    pkill -f "loadgen server 10.0.0.1:9303" 2>/dev/null || true
-    wait "$sp" 2>/dev/null || true
+    stop_pid_tree "$sp"
 
     for dir_info in "a->b:50:$TMP/asym_ab.stats:$TMP/asym_ab.srv" "b->a:10:$TMP/asym_ba.stats:$TMP/asym_ba.srv"; do
         IFS=: read -r pk tgt stf srvf <<<"$dir_info"
@@ -398,16 +400,17 @@ for fr in ethernet none; do
     if start_sim "$sim" --core 3 --spin 50us --bw 10Mbps --framing "$fr" --buffer 64KB; then
         timeout 25 "$NETSIM" exec --sim "$sim" b -- python3 "$TMP/udp_seq.py" recv 9401 0 6 >"$TMP/${sim}.rcv" 2>&1 &
         rp=$!
+        track_bg_pid "$rp"
         sleep 1
         timeout 25 "$NETSIM" exec --sim "$sim" a -- python3 "$TMP/udp_seq.py" send 10.0.0.2 9401 160000 36 0.000025 >/dev/null 2>&1 &
         sp=$!
+        track_bg_pid "$sp"
         sleep 1.0
         timeout 10 "$NETSIM" stats --sim "$sim" --reset >/dev/null 2>&1
         sleep 2.0
         st="$(timeout 10 "$NETSIM" stats --sim "$sim" 2>/dev/null)"
-        pkill -f "$TMP/udp_seq.py" 2>/dev/null || true
-        wait "$sp" 2>/dev/null || true
-        wait "$rp" 2>/dev/null || true
+        stop_pid_tree "$sp"
+        stop_pid_tree "$rp"
         el="$(printf '%s' "$st" | stat_get elapsed_ns)"
         txp="$(printf '%s' "$st" | stat_get 'ports.a->b.tx_pkts')"
         pps_m="$(py_eval 'print(f"{float(sys.argv[1]) / (float(sys.argv[2]) / 1e9):.1f}")' "$txp" "$el")"
@@ -439,9 +442,11 @@ if start_sim "qdelay" --core 3 --bw 20Mbps --delay 10ms --buffer 256KB; then
 
     timeout 30 "$NETSIM" exec --sim qdelay b -- "$LOADGEN" server 10.0.0.2:9304 >/dev/null 2>&1 &
     sp=$!
+    track_bg_pid "$sp"
     sleep 1
     timeout 30 "$NETSIM" exec --sim qdelay a -- "$LOADGEN" client 10.0.0.2:9304 6 >/dev/null 2>&1 &
     cp=$!
+    track_bg_pid "$cp"
     sleep 1.5
     timeout 15 "$NETSIM" stats --sim qdelay --reset >/dev/null 2>&1
     load_ping="$(timeout 20 "$NETSIM" exec --sim qdelay a -- python3 "$TMP/rawping.py" 40 0.05 10.0.0.2 2>&1 | tail -1)"
@@ -449,8 +454,7 @@ if start_sim "qdelay" --core 3 --bw 20Mbps --delay 10ms --buffer 256KB; then
     st="$(timeout 15 "$NETSIM" stats --sim qdelay 2>/dev/null)"
     dq="$(printf '%s' "$st" | stat_get 'ports.a->b.drop_queue')"
     wait "$cp" 2>/dev/null || true
-    pkill -f "loadgen server 10.0.0.2:9304" 2>/dev/null || true
-    wait "$sp" 2>/dev/null || true
+    stop_pid_tree "$sp"
 
     ok_qd="$(py_eval 'print("1" if int(sys.argv[2]) > int(sys.argv[1]) + 25000 and int(sys.argv[3]) > 0 else "0")' "$idle_p50" "$load_p50" "$dq")"
     if [ "$ok_qd" = "1" ]; then
@@ -480,9 +484,11 @@ run_ecn_case() {
     fi
     timeout 30 "$NETSIM" exec --sim "$sim" b -- "$LOADGEN" server 10.0.0.2:9305 >/dev/null 2>&1 &
     local sp=$!
+    track_bg_pid "$sp"
     sleep 1
     timeout 30 "$NETSIM" exec --sim "$sim" a -- "$LOADGEN" client 10.0.0.2:9305 6 >/dev/null 2>&1 &
     local cp=$!
+    track_bg_pid "$cp"
     sleep 1.5
     timeout 15 "$NETSIM" stats --sim "$sim" --reset >/dev/null 2>&1
     local ping st r50 dq em
@@ -492,8 +498,7 @@ run_ecn_case() {
     dq="$(printf '%s' "$st" | stat_get 'ports.a->b.drop_queue')"
     em="$(printf '%s' "$st" | stat_get 'ports.a->b.ecn_marked')"
     wait "$cp" 2>/dev/null || true
-    pkill -f "loadgen server 10.0.0.2:9305" 2>/dev/null || true
-    wait "$sp" 2>/dev/null || true
+    stop_pid_tree "$sp"
     eval "ECN_${ecn_flag}_R50=$r50; ECN_${ecn_flag}_DQ=$dq; ECN_${ecn_flag}_EM=$em"
     note "ecn=${ecn_flag}: loaded_rtt_p50=${r50}us drop_queue=$dq ecn_marked=$em"
     stop_sim "$sim"
@@ -624,11 +629,11 @@ fi
 if start_sim "pmtu_tcp" --core 3 --mtu 1500 --link-mtu 1200; then
     timeout 25 "$NETSIM" exec --sim pmtu_tcp b -- "$LOADGEN" server 10.0.0.2:9306 >"$TMP/pmtu_tcp.srv" 2>&1 &
     sp=$!
+    track_bg_pid "$sp"
     sleep 1
     timeout 25 "$NETSIM" exec --sim pmtu_tcp a -- "$LOADGEN" client 10.0.0.2:9306 2 >"$TMP/pmtu_tcp.cli" 2>&1
     wait_for_srv "$TMP/pmtu_tcp.srv" || true
-    pkill -f "loadgen server 10.0.0.2:9306" 2>/dev/null || true
-    wait "$sp" 2>/dev/null || true
+    stop_pid_tree "$sp"
     st="$(timeout 10 "$NETSIM" stats --sim pmtu_tcp 2>/dev/null)"
     dm="$(printf '%s' "$st" | stat_get 'ports.a->b.drop_mtu')"
     idlv="$(printf '%s' "$st" | stat_get 'ports.a->b.icmp_delivered')"

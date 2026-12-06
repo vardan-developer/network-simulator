@@ -1,38 +1,17 @@
-#[cfg(target_os = "linux")]
-mod control;
-mod doctor;
-#[cfg(target_os = "linux")]
-mod engine;
-mod events;
-#[cfg(any(target_os = "linux", test))]
-mod gateway;
-mod gui;
-mod metrics;
-mod netfs;
-#[cfg(any(target_os = "linux", test))]
-mod netlink;
-#[cfg(target_os = "linux")]
-mod ns;
-mod packet;
-mod pcap;
-mod port;
-mod route;
-mod scenario;
-mod service;
-mod sim;
-mod topo;
-
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
-use crate::port::{LossModel, PortConfig};
-use crate::scenario::{FaultSpec, LossSpec, validate_duration_opt, validate_fault_spec};
-use crate::topo::{
+#[cfg(target_os = "linux")]
+use netsim::{control, netfs, ns, run_dir_of, service};
+use netsim::port::{LossModel, PortConfig};
+use netsim::scenario::{FaultSpec, LossSpec, validate_duration_opt, validate_fault_spec};
+use netsim::topo::{
     Topology, parse_corr, parse_cpu_quota, parse_duration, parse_framing, parse_jitter_dist,
     parse_link_dir, parse_loss_model, parse_memory_limit, parse_prob, parse_rate, parse_size,
     valid_sim,
 };
+use netsim::{Res, doctor, gui, pcap, topo};
 
 #[derive(Parser)]
 #[command(name = "netsim", version, about = "Run unmodified Linux programs on simulated machines")]
@@ -476,8 +455,6 @@ fn main() {
     }
 }
 
-pub(crate) type Res<T> = Result<T, String>;
-
 fn run(cmd: Cmd) -> Res<()> {
     match cmd {
         Cmd::Up {
@@ -664,7 +641,11 @@ fn run(cmd: Cmd) -> Res<()> {
                 (t, delay_s, bw_s)
             };
 
-            let effective_max_inflight_bytes = max_inflight_bytes.unwrap_or(topo.limits.max_inflight_bytes);
+            let effective_max_inflight_bytes = match max_inflight_bytes {
+                Some(v) => topo::validate_max_inflight_bytes(v)
+                    .map_err(|e| format!("--max-inflight-bytes: {e}"))?,
+                None => topo.limits.max_inflight_bytes,
+            };
             topo.limits.max_inflight_bytes = effective_max_inflight_bytes;
             let effective_gui_port = if no_gui { None } else { gui_port.or(topo.gui_port) };
             #[cfg(target_os = "linux")]
@@ -1054,7 +1035,7 @@ fn run(cmd: Cmd) -> Res<()> {
             {
                 match action {
                     ScenarioCmd::Run { file } => {
-                        let _ = scenario::parse_scenario_file(&file)?;
+                        let _ = netsim::scenario::parse_scenario_file(&file)?;
                     }
                     ScenarioCmd::Clear => {}
                 }
@@ -1126,19 +1107,6 @@ fn err(msg: &str) -> ! {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn base_dir() -> std::path::PathBuf {
-    match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(d) if !d.is_empty() => std::path::Path::new(&d).join("netsim"),
-        _ => std::path::PathBuf::from(format!("/tmp/netsim-{}", unsafe { libc::geteuid() })),
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn run_dir_of(sim: &str) -> String {
-    format!("{}/{}", base_dir().display(), sim)
-}
-
-#[cfg(target_os = "linux")]
 fn check_core(core: u32) -> Result<(), String> {
     let mut mask = [0u64; 16];
     if (core as usize) >= mask.len() * 64 {
@@ -1146,7 +1114,10 @@ fn check_core(core: u32) -> Result<(), String> {
     }
     let rc = unsafe { libc::sched_getaffinity(0, (16 * 8) as _, mask.as_mut_ptr().cast()) };
     if rc != 0 {
-        return Err(format!("sched_getaffinity failed: {}", io_err(&std::io::Error::last_os_error())));
+        return Err(format!(
+            "sched_getaffinity failed: {}",
+            netsim::io_err(&std::io::Error::last_os_error())
+        ));
     }
     if mask[(core / 64) as usize] & (1u64 << (core % 64)) == 0 {
         return Err(format!("core {core} is not in the current CPU affinity mask"));
@@ -1154,42 +1125,11 @@ fn check_core(core: u32) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn io_err(e: &std::io::Error) -> String {
-    e.to_string()
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn write_all(fd: libc::c_int, s: &[u8]) -> std::io::Result<()> {
-    let mut b = s;
-    while !b.is_empty() {
-        let n = unsafe { libc::write(fd, b.as_ptr().cast(), b.len()) };
-        if n < 0 {
-            let e = std::io::Error::last_os_error();
-            if e.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return Err(e);
-        }
-        if n == 0 {
-            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
-        }
-        b = &b[n as usize..];
-    }
-    Ok(())
-}
-
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn test_fd_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::port::LossModel;
-    use crate::topo::parse_prob;
+    use netsim::port::LossModel;
+    use netsim::topo::parse_prob;
 
     #[test]
     fn durations_parse_with_checked_arithmetic() {
@@ -1202,7 +1142,12 @@ mod tests {
         assert!(parse_duration("ms").is_err());
         assert!(parse_duration("20x").is_err());
         assert!(parse_duration("-1ms").is_err());
+        let frac_err = parse_duration("1.5s").unwrap_err();
+        assert!(frac_err.contains("fractional"), "unexpected error: {frac_err}");
+        assert!(frac_err.contains("1500ms"), "unexpected error: {frac_err}");
         assert!(parse_duration("18446744073709551615s").is_err());
+        assert!(topo::validate_max_inflight_bytes(0).is_err());
+        assert_eq!(topo::validate_max_inflight_bytes(1).unwrap(), 1);
     }
 
     #[test]

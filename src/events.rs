@@ -1,3 +1,8 @@
+//! Structured monotonic JSONL event bus with bounded ring history and non-blocking file sink.
+//!
+//! Feeds both the GUI Server-Sent Events (`/api/events`) stream with `Last-Event-ID` replay and
+//! optional `--events-log <path>` durable append-only audit logging.
+
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::collections::VecDeque;

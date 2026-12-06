@@ -1,0 +1,510 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>netsim — Rootless Linux Network Simulator</title>
+  <meta name="description" content="Run unmodified Linux binaries inside isolated kernel namespaces connected by a deterministic L3 network & chaos engine — no sudo, no Docker, no VMs.">
+  <meta property="og:title" content="netsim — Rootless Linux Network Simulator">
+  <meta property="og:description" content="Real Linux namespaces, Clos ECMP routing, live fault injection, NAT gateway, declarative services, Prometheus metrics, and shared storage — completely rootless.">
+  <meta property="og:image" content="assets/social-preview.png">
+  <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
+  <style>
+    :root {
+      --bg: #141417;
+      --surface: #1d1d22;
+      --surface-elev: #282830;
+      --fg: #f6f4f2;
+      --muted: #b4b1af;
+      --border: rgb(255 255 255 / 0.10);
+      --border-strong: rgb(255 255 255 / 0.18);
+      --accent: #2563eb;
+      --accent-fg: #ffffff;
+      --emerald: #10b981;
+      --amber: #f59e0b;
+      --dot: rgb(255 255 255 / 0.06);
+      --radius-outer: 16px;
+      --radius-inner: 8px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+    }
+
+    html[data-theme="light"] {
+      --bg: #f3f3f3;
+      --surface: #fcfeff;
+      --surface-elev: #eaeae8;
+      --fg: #141417;
+      --muted: #4b4a48;
+      --border: rgb(0 0 0 / 0.10);
+      --border-strong: rgb(0 0 0 / 0.18);
+      --dot: rgb(0 0 0 / 0.06);
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--font-sans);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: inherit; text-decoration: none; }
+
+    .container {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Header */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      backdrop-filter: blur(12px);
+      background: color-mix(in srgb, var(--bg) 86%, transparent);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 60px;
+      gap: 16px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--font-mono);
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: -0.02em;
+    }
+    .brand img { width: 24px; height: 24px; display: block; }
+    .version-pill {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--surface-elev);
+      color: var(--muted);
+      border: 1px solid var(--border);
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      font-size: 14px;
+      color: var(--muted);
+    }
+    .nav-links a:hover { color: var(--fg); }
+    .theme-btn {
+      background: var(--surface);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .theme-btn:hover { border-color: var(--border-strong); }
+
+    /* Hero */
+    .hero {
+      padding: 64px 0 40px;
+      background-image: radial-gradient(var(--dot) 1px, transparent 1px);
+      background-size: 20px 20px;
+      border-bottom: 1px solid var(--border);
+    }
+    .kicker {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--muted);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 4px 12px;
+      margin-bottom: 20px;
+    }
+    .kicker-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--emerald);
+    }
+    h1 {
+      margin: 0 0 16px;
+      font-size: clamp(34px, 5vw, 54px);
+      line-height: 1.08;
+      letter-spacing: -0.03em;
+      max-width: 18ch;
+    }
+    .hero-sub {
+      margin: 0 0 28px;
+      font-size: 18px;
+      color: var(--muted);
+      max-width: 60ch;
+    }
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 36px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 11px 18px;
+      border-radius: 10px;
+      font-size: 14px;
+      font-weight: 600;
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: transform 0.12s ease, border-color 0.12s ease;
+    }
+    .btn:hover { transform: translateY(-1px); }
+    .btn-primary {
+      background: linear-gradient(90deg in oklch, #2563eb, #1d4ed8);
+      color: var(--accent-fg);
+    }
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--fg);
+      border-color: var(--border-strong);
+    }
+
+    /* Metrics strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 32px;
+    }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+    }
+    .kpi-val {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 24px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--fg);
+    }
+    .kpi-label {
+      margin-top: 4px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    /* Preview frame with concentric radius */
+    .preview-shell {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-outer);
+      padding: 10px;
+    }
+    .preview-shell img {
+      display: block;
+      width: 100%;
+      height: auto;
+      aspect-ratio: 16 / 10;
+      object-fit: cover;
+      border-radius: calc(var(--radius-outer) - 10px);
+      border: 1px solid var(--border);
+    }
+    .preview-cap {
+      margin: 10px 6px 2px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    /* Sections */
+    section {
+      padding: 52px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    h2 {
+      margin: 0 0 10px;
+      font-size: 24px;
+      letter-spacing: -0.02em;
+    }
+    .sec-lead {
+      margin: 0 0 24px;
+      color: var(--muted);
+      max-width: 64ch;
+    }
+
+    /* Code box */
+    .code-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-outer);
+      padding: 10px;
+    }
+    .code-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 4px 10px 10px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .copy-btn {
+      background: var(--surface-elev);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 10px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .copy-btn:hover { border-color: var(--border-strong); }
+    pre {
+      margin: 0;
+      padding: 16px 18px;
+      background: var(--surface-elev);
+      border-radius: calc(var(--radius-outer) - 10px);
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      line-height: 1.65;
+      color: var(--fg);
+    }
+    .c { color: var(--muted); }
+
+    /* Guide cards */
+    .guide-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .card {
+      display: flex;
+      flex-direction: column;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px;
+      transition: border-color 0.14s ease, transform 0.14s ease;
+    }
+    .card:hover {
+      border-color: var(--border-strong);
+      transform: translateY(-2px);
+    }
+    .card-tag {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #60a5fa;
+      margin-bottom: 8px;
+    }
+    .card h3 {
+      margin: 0 0 8px;
+      font-size: 16px;
+    }
+    .card p {
+      margin: 0;
+      font-size: 14px;
+      color: var(--muted);
+    }
+
+    footer {
+      padding: 28px 0 40px;
+      font-size: 13px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    footer a:hover { color: var(--fg); text-decoration: underline; }
+
+    @media (max-width: 860px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .guide-grid { grid-template-columns: 1fr; }
+      .nav-links .hide-sm { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="container nav">
+      <a class="brand" href="./">
+        <img src="assets/icon.svg" alt="">
+        <span>netsim</span>
+        <span class="version-pill">v0.2.0</span>
+      </a>
+      <nav class="nav-links" aria-label="Main navigation">
+        <a href="guide/getting-started.html">Getting Started</a>
+        <a class="hide-sm" href="guide/topology-reference.html">Reference</a>
+        <a class="hide-sm" href="guide/shared-storage.html">Shared Storage</a>
+        <a class="hide-sm" href="guide/benchmarks.html">Benchmarks</a>
+        <a href="https://github.com/vardan-developer/network-simulator" rel="noopener">GitHub</a>
+        <button class="theme-btn" id="theme-toggle" type="button" aria-label="Toggle color theme">Light</button>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <div class="hero">
+      <div class="container">
+        <div class="kicker"><span class="kicker-dot"></span>Rootless Linux Network &amp; Chaos Engine</div>
+        <h1>Real Linux binaries. Deterministic fake wires.</h1>
+        <p class="hero-sub">
+          Run unmodified <code>curl</code>, <code>nginx</code>, <code>redis</code>, <code>iptables</code>, and your own services inside isolated kernel namespaces connected by a single-threaded Rust L3 packet simulator — no <code>sudo</code>, no Docker, no VMs.
+        </p>
+        <div class="cta-row">
+          <a class="btn btn-primary" href="guide/getting-started.html">Read the Guide →</a>
+          <a class="btn btn-secondary" href="guide/">Browse All Docs</a>
+          <a class="btn btn-secondary" href="https://github.com/vardan-developer/network-simulator" rel="noopener">View on GitHub</a>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi">
+            <div class="kpi-val">30.5 µs</div>
+            <div class="kpi-label">Zero-delay TCP p50 RTT floor (GCP c3)</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-val">35.9 Gbps</div>
+            <div class="kpi-label">4 independent simulators (MTU 9000)</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-val">8,000</div>
+            <div class="kpi-label">Simulated machines on one host</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-val">0 sudo</div>
+            <div class="kpi-label">Rootless userns, NAT &amp; FUSE storage</div>
+          </div>
+        </div>
+
+        <div class="preview-shell">
+          <img src="assets/gui-preview.png" width="1280" height="800" alt="netsim embedded SVG GUI showing a 4-tier hybrid Clos fabric with NAT gateway, firewall router, live link utilization, and active link-down fault">
+          <p class="preview-cap">Embedded read-only SVG GUI (4 Hz live SSE stream): NAT gateway, multi-NIC Linux router, 2 spines, 4 leaves, collapsed host racks, live fault overlay, and supervised services.</p>
+        </div>
+      </div>
+    </div>
+
+    <section>
+      <div class="container">
+        <h2>30-Second Quickstart</h2>
+        <p class="sec-lead">Install on any Linux 5.15+ host, boot two isolated machines over a 100 Mbps / 20 ms link, and exchange real packets.</p>
+        <div class="code-card">
+          <div class="code-head">
+            <span>bash · Linux (no sudo required)</span>
+            <button class="copy-btn" id="copy-qs" type="button">Copy</button>
+          </div>
+          <pre id="qs-code"><span class="c"># 1. Install release binaries and run read-only host preflight</span>
+git clone https://github.com/vardan-developer/network-simulator.git
+cd network-simulator &amp;&amp; ./scripts/install.sh
+export PATH="$HOME/.local/bin:$PATH"
+
+<span class="c"># 2. Terminal 1: boot two machines ("a" and "b") with 100 Mbps, 20 ms delay</span>
+netsim up --bw 100Mbps --delay 20ms
+
+<span class="c"># 3. Terminal 2: verify ~40 ms RTT, inject live loss, and inspect stats</span>
+netsim exec a -- ping -c 4 b
+netsim fault loss a b 5% --duration 10s
+netsim stats</pre>
+        </div>
+      </div>
+    </section>
+
+    <section style="border-bottom: 0;">
+      <div class="container">
+        <h2>Compile-Tested Documentation</h2>
+        <p class="sec-lead">Every TOML topology, scenario block, metric name, service state, and Rust doc-test in these guides is automatically verified by CI from a single <code>docs/</code> source of truth.</p>
+        <div class="guide-grid">
+          <a class="card" href="guide/getting-started.html">
+            <div class="card-tag">01 · Start</div>
+            <h3>Getting Started</h3>
+            <p>Install, PATH setup, read-only <code>doctor</code> vs <code>doctor --fix</code>, asymmetric WAN walkthrough, and <code>--no-cgroup</code> path.</p>
+          </a>
+          <a class="card" href="guide/topology-reference.html">
+            <div class="card-tag">02 · Schema</div>
+            <h3>Topology Reference</h3>
+            <p>Profiles, multi-NIC Linux routers, single-gateway NAT with multi-path failover, <code>[[spine_leaf]]</code> Clos fabrics, and exact unit domains.</p>
+          </a>
+          <a class="card" href="guide/faults-and-chaos.html">
+            <div class="card-tag">03 · Chaos</div>
+            <h3>Faults &amp; Scenarios</h3>
+            <p>Live link cuts, flaps, throttles, burst loss, partitions, cgroup pause/crash/CPU/RAM, exact stacking rules, and timed <code>[[event]]</code> scripts.</p>
+          </a>
+          <a class="card" href="guide/services-and-observability.html">
+            <div class="card-tag">04 · Observe</div>
+            <h3>Services, Metrics &amp; GUI</h3>
+            <p>Declarative <code>[[service]]</code> probes, JSONL event streams, Prometheus 0.0.4 <code>/metrics</code>, raw-IP <code>pcap</code>, and the 4 Hz SVG GUI.</p>
+          </a>
+          <a class="card" href="guide/shared-storage.html">
+            <div class="card-tag">05 · Storage</div>
+            <h3>Shared Storage (NetFS)</h3>
+            <p>Rootless FUSE-over-TCP mounts obeying simulated latency &amp; partitions, dir-FD confinement, incarnation handles, and lock-lane isolation.</p>
+          </a>
+          <a class="card" href="guide/benchmarks.html">
+            <div class="card-tag">06 · Scale</div>
+            <h3>Benchmarks &amp; Contributing</h3>
+            <p>Historical GCP &amp; KVM measurements with exact probes, plus the Rust library API (<code>src/lib.rs</code>) and five contributor change maps.</p>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="container">
+    <span>netsim v0.2.0 · MIT License · Built in Rust with zero daemon privileges</span>
+    <span>
+      <a href="guide/">Multi-Page Docs</a> ·
+      <a href="guide/contributing.html">Contributing</a> ·
+      <a href="https://github.com/vardan-developer/network-simulator" rel="noopener">GitHub</a>
+    </span>
+  </footer>
+
+  <script>
+    (function () {
+      const root = document.documentElement;
+      const toggle = document.getElementById("theme-toggle");
+      const saved = localStorage.getItem("netsim-theme");
+      if (saved === "light" || saved === "dark") {
+        root.setAttribute("data-theme", saved);
+      }
+      function syncLabel() {
+        toggle.textContent = root.getAttribute("data-theme") === "dark" ? "Light" : "Dark";
+      }
+      syncLabel();
+      toggle.addEventListener("click", function () {
+        const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+        root.setAttribute("data-theme", next);
+        localStorage.setItem("netsim-theme", next);
+        syncLabel();
+      });
+
+      const copyBtn = document.getElementById("copy-qs");
+      copyBtn.addEventListener("click", function () {
+        const txt = document.getElementById("qs-code").textContent;
+        navigator.clipboard.writeText(txt).then(function () {
+          copyBtn.textContent = "Copied";
+          setTimeout(function () { copyBtn.textContent = "Copy"; }, 1600);
+        });
+      });
+    })();
+  </script>
+</body>
+</html>

@@ -1,3 +1,9 @@
+//! Strict Prometheus text exposition (`text/plain; version=0.0.4`) formatter.
+//!
+//! Renders per-port counters/gauges, engine scheduling latency histograms, machine lifecycle
+//! states, cgroup CPU/memory/PID gauges, declarative service status, gateway NAT flow metrics,
+//! and shared-storage (`netfs`) RPC/byte/reconnect counters.
+
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::fmt::Write;

@@ -1,3 +1,6 @@
+//! Embedded live web GUI server (`127.0.0.1`), topology graph layout, 4 Hz stats sampler,
+//! Server-Sent Events (`/api/stats`, `/api/events`), and `/metrics` endpoint.
+
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::collections::{BTreeMap, VecDeque};
@@ -951,30 +954,30 @@ pub mod server {
     }
 
     #[derive(Clone)]
-    pub struct GuiAppState {
-        pub topo_json: Arc<String>,
-        pub sse_sem: Arc<Semaphore>,
-        pub metrics_sem: Arc<Semaphore>,
-        pub active_sse: Arc<AtomicUsize>,
-        pub wake_sampler: Arc<Notify>,
-        pub frame_rx: watch::Receiver<Option<Arc<GuiFrame>>>,
-        pub shutdown_rx: watch::Receiver<bool>,
-        pub req_tx: Sender<CtrlMsg>,
-        pub ctrl_efd: i32,
-        pub service_shared: ServiceSharedState,
-        pub event_bus: Arc<EventBus>,
+    pub(crate) struct GuiAppState {
+        pub(crate) topo_json: Arc<String>,
+        pub(crate) sse_sem: Arc<Semaphore>,
+        pub(crate) metrics_sem: Arc<Semaphore>,
+        pub(crate) active_sse: Arc<AtomicUsize>,
+        pub(crate) wake_sampler: Arc<Notify>,
+        pub(crate) frame_rx: watch::Receiver<Option<Arc<GuiFrame>>>,
+        pub(crate) shutdown_rx: watch::Receiver<bool>,
+        pub(crate) req_tx: Sender<CtrlMsg>,
+        pub(crate) ctrl_efd: i32,
+        pub(crate) service_shared: ServiceSharedState,
+        pub(crate) event_bus: Arc<EventBus>,
     }
 
     #[derive(Clone)]
-    pub struct MetricsAppState {
-        pub metrics_sem: Arc<Semaphore>,
-        pub shutdown_rx: watch::Receiver<bool>,
-        pub req_tx: Sender<CtrlMsg>,
-        pub ctrl_efd: i32,
-        pub service_shared: ServiceSharedState,
+    pub(crate) struct MetricsAppState {
+        pub(crate) metrics_sem: Arc<Semaphore>,
+        pub(crate) shutdown_rx: watch::Receiver<bool>,
+        pub(crate) req_tx: Sender<CtrlMsg>,
+        pub(crate) ctrl_efd: i32,
+        pub(crate) service_shared: ServiceSharedState,
     }
 
-    pub fn build_router(state: GuiAppState) -> Router {
+    pub(crate) fn build_router(state: GuiAppState) -> Router {
         Router::new()
             .route("/", get(get_index))
             .route("/api/topology", get(get_topology))
@@ -984,7 +987,7 @@ pub mod server {
             .with_state(state)
     }
 
-    pub fn build_metrics_router(state: MetricsAppState) -> Router {
+    pub(crate) fn build_metrics_router(state: MetricsAppState) -> Router {
         Router::new()
             .route("/metrics", get(get_metrics_headless))
             .with_state(state)
@@ -1329,7 +1332,7 @@ pub mod server {
             .into_response()
     }
 
-    pub async fn run_sampler(
+    pub(crate) async fn run_sampler(
         req_tx: Sender<CtrlMsg>,
         ctrl_efd: i32,
         active_sse: Arc<AtomicUsize>,
@@ -1512,7 +1515,7 @@ pub mod server {
         }
     }
 
-    pub async fn run_http_server(
+    pub(crate) async fn run_http_server(
         listener: tokio::net::TcpListener,
         state: GuiAppState,
         max_http_conns: usize,
@@ -1533,7 +1536,7 @@ pub mod server {
             .await;
     }
 
-    pub async fn run_metrics_http_server(
+    pub(crate) async fn run_metrics_http_server(
         listener: tokio::net::TcpListener,
         state: MetricsAppState,
         max_http_conns: usize,

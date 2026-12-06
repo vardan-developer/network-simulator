@@ -1,193 +1,181 @@
-# Services & Observability
+# Services, Metrics, Events & GUI
 
-`netsim` includes first-class process supervision, live packet capture, Prometheus metrics, structured JSONL/SSE event logs, and an embedded SVG GUI in one static binary.
-
----
+`netsim` includes a rootless process supervisor (`[[service]]`), structured JSONL event logging, strict Prometheus `/metrics` exposition, live `tshark`-compatible `netsim pcap` streaming, and an embedded web GUI.
 
 ## 1. Declarative Services (`[[service]]`)
 
-Declare services directly inside your topology TOML so your entire distributed system boots with `netsim up`:
+Instead of manually running background terminals with `netsim exec`, declare long-running servers directly in your topology TOML. `netsim` launches each service inside its machine's namespaces (and cgroup if enabled), captures stdout+stderr to a per-service log file, runs readiness probes, and restarts crashed services automatically.
 
 ```toml
+name = "svc-demo"
+seed = 1
+private_dirs = true
+
+[[node]]
+name = "api"
+kind = "machine"
+ip = "10.10.0.10/24"
+
+[[node]]
+name = "client"
+kind = "machine"
+ip = "10.10.0.20/24"
+
+[[link]]
+between = ["api", "client"]
+bandwidth = "1Gbps"
+latency = "1ms"
+
 [[service]]
 name = "api"
-machine = "web-1"
+machine = "api"
 cmd = ["python3", "-m", "http.server", "--bind", "0.0.0.0", "8080"]
-env = { PORT = "8080" }
 workdir = "/tmp"
-restart = "always"         # "never" | "on-failure" | "always"
-restart_delay = "500ms"
+env = { APP_ENV = "sim" }
+restart = "always"            # "never" | "on-failure" | "always"
+restart_delay = "250ms"
 start_after = "0s"
-ready_tcp = 8080           # marks service "ready" once TCP port 8080 is listening in web-1's netns
+ready_tcp = 8080              # or ready_http = "http://127.0.0.1:8080/health" or ready_exec = [...]
 ready_timeout = "10s"
 ```
 
-### Inspecting services and reading logs
-```bash
-netsim services [--sim <name>]             # table: name, machine, state, ready, pid, restarts, exit code
-netsim services [--sim <name>] --json      # JSON output for test harnesses / CI assertions
-netsim logs [--sim <name>] api --tail 50   # print last 50 lines of combined stdout/stderr
-netsim logs [--sim <name>] api --tail 0    # print full log file (capped at 4 MiB tail safety)
-```
+### Walking a service through its lifecycle
 
-### Service states & lifecycle
-- States: `starting` → `running` → `ready` (if `ready_tcp` is configured and listening), `backing_off`, `exited`, `failed`, `stopped`.
-- **Crash/restart integration:** If `machine` is crashed via `fault crash`, its service is stopped and waits while the machine is crashed; once `fault restart` (or crash duration expiry) restores the machine, services with `restart = "always"` or `"on-failure"` automatically re-launch inside the new machine epoch.
-- **Zero-stray teardown guarantees:**
-  - **With cgroup v2 (default):** Each service runs in `<machine>/gen-<epoch>`. Shutdown sends `SIGTERM` to `-pgid` with a shared `500 ms` grace deadline, then `SIGKILL` + `cgroup.kill`.
-  - **Under `--no-cgroup`:** Each service runs inside its own **`CLONE_NEWPID` PID namespace** with a tiny PID 1 init shim and private `/proc`. Even `setsid()` double-forking daemons that ignore `SIGTERM` are atomically terminated by the kernel when PID 1 exits on stop, `Ctrl-C`, or `kill -9`.
+Every service moves through the exact serialized states reported by `netsim services --json` and `service_state` events:
 
----
+| State | Meaning |
+|---|---|
+| `starting` | Process is being launched inside the machine's namespaces (or waiting for `start_after`). |
+| `running` | Process is alive and no readiness probe was configured. |
+| `unready` | Process is alive, has a readiness probe (`ready_tcp`, `ready_http`, or `ready_exec`), and the probe has not yet succeeded (or timed out). |
+| `ready` | Process is alive and its readiness probe succeeded. |
+| `restarting` | Process exited and is waiting `restart_delay` before its next launch under `restart = "always"` or `"on-failure"`. |
+| `exited` | Process exited cleanly (exit code `0`) with `restart = "never"` or `"on-failure"`. |
+| `failed` | Process exited non-zero without restart, or its machine was crashed (`netsim fault crash`). |
 
-## 2. Live Stats (`netsim stats`)
+**Concrete walkthrough — watching a probe fail, recover, and restart:**
 
-```bash
-netsim stats [--sim <name>]                          # snapshot JSON stats
-netsim stats [--sim <name>] --reset                  # print stats and reset counters
-netsim stats [--sim <name>] --watch                  # live updating terminal table (default 500ms)
-netsim stats --watch --interval 250ms --count 20     # 20 frames at 4 Hz
-```
+1. Start the simulation (`netsim up examples/microservices_nat.toml`). `api` starts in `starting`, then moves to `unready` until `python3 -m http.server` binds TCP port `8080`.
+2. Once `ready_tcp = 8080` succeeds, `api` transitions to `ready` (`netsim_service_ready == 1`).
+3. Run `netsim services --sim ms-nat` and `netsim logs --sim ms-nat api --tail 20` to confirm state and inspect stdout/stderr.
+4. Trigger a machine crash and restart:
+   ```bash
+   netsim fault crash --sim ms-nat api
+   netsim services --sim ms-nat        # shows api `failed` while machine is crashed
+   netsim fault restart --sim ms-nat api
+   netsim services --sim ms-nat        # transitions starting -> unready -> ready with restarts incremented
+   ```
 
-Includes per-port TX/RX rates, utilization, queue backlog, drops by reason (`queue`, `loss`, `mtu`, `frag`, `down`, `overload`, `no_route`), ECN marks, corruptions/duplicates/reorders, engine timer lateness (`p50`/`p99`/`max`), TUN write latency, and active faults.
+### Service TOML Keys
 
----
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `name` | string | required | Unique service name within the simulation. |
+| `machine` | string | required | Target `kind = "machine"` node name. |
+| `cmd` | list of strings | required | Executable and arguments (non-empty; executed directly via `execvp`, no implicit shell). |
+| `env` | table of strings | `{}` | Extra environment variables merged into the process environment. |
+| `workdir` | string | inherited | Working directory inside the machine's mount namespace. |
+| `restart` | `"never"` \| `"on-failure"` \| `"always"` | `"never"` | Restart policy after process exit. |
+| `restart_delay` | duration | `"500ms"` | Delay before restarting an exited process. |
+| `start_after` | duration | `"0s"` | Initial startup delay after the machine comes up. |
+| `ready_tcp` | u16 | unset | Succeeds once a local listening TCP socket is present on the given port inside the machine. |
+| `ready_http` | URL string | unset | Succeeds once an HTTP `GET` inside the machine returns 2xx/3xx. |
+| `ready_exec` | list of strings | unset | Succeeds once the probe command exits `0` inside the machine. |
+| `ready_timeout` | duration | `"10s"` | Maximum time allowed for the readiness probe before remaining `unready`. |
 
-## 3. Live Packet Capture (`netsim pcap`)
-
-Stream raw-IP (`DLT_RAW`) libpcap packets directly from any directed link `a -> b` to stdout — zero temporary capture files needed:
-
-```bash
-# Inspect live packets with tcpdump
-netsim pcap a b --count 25 | tcpdump -nn -r -
-
-# Decode HTTP/Redis/gRPC with tshark
-netsim pcap office internet --duration 10s | tshark -r - -Y http
-
-# Live Wireshark stream
-netsim pcap spine-1 leaf-1 | wireshark -k -i -
-
-# Save to disk with snaplen cap on parallel link index 1
-netsim pcap spine-1 leaf-1 --index 1 --snaplen 128 --duration 30s > capture.pcap
-```
-
-Pcap taps observe packets **post-impairment** (after bandwidth/latency/loss/ECN/corruption on `a -> b`) via bounded channels so a slow reader never stalls the packet engine (overflow increments `netsim_pcap_dropped_total`).
+*(At most one of `ready_tcp`, `ready_http`, or `ready_exec` may be configured per service.)*
 
 ---
 
-## 4. Prometheus Metrics (`GET /metrics`)
+## 2. Structured JSONL Events (`--events-log` & `/api/events`)
 
-`netsim` exposes canonical Prometheus 0.0.4 text format (`text/plain; version=0.0.4; charset=utf-8`):
-- **With GUI enabled (default):** `http://127.0.0.1:<gui_port>/metrics` (default port `7700`).
-- **Headless metrics-only mode:** `netsim up topo.toml --no-gui --metrics-port 9100` → serves `GET /metrics` only (`/` and `/api/*` return `404`).
+Enable durable append-only JSONL logging with `--events-log /tmp/events.jsonl` (or top-level `events_log` in TOML). The exact same event stream is broadcast live over Server-Sent Events at `GET /api/events` with `Last-Event-ID` replay support.
 
-### Complete Metric Catalog
+Every line shares one envelope: `seq` (strictly monotonic `u64`), `ts_wall_ns`, `ts_mono_ns`, `sim`, `run_id`, `event`, and `data`.
 
-#### Engine & Control Plane
+**Actual `fault_applied` event emitted on `netsim fault down office server --duration 5s`:**
+
+```json
+{"seq":4,"ts_wall_ns":1765000001250000000,"ts_mono_ns":1250000000,"sim":"wan-demo","run_id":"8f2c1a04","event":"fault_applied","data":{"id":1,"kind":"down","source":"rpc","changed":true,"route_epoch":2,"duration_ns":5000000000,"link_id":0}}
+```
+
+**Actual `service_state` event emitted when `api` becomes ready:**
+
+```json
+{"seq":2,"ts_wall_ns":1765000000420000000,"ts_mono_ns":420000000,"sim":"ms-nat","run_id":"3a91c0de","event":"service_state","data":{"service":"api","machine":"api","state":"ready","pid":48120,"restarts":0,"exit_code":null,"ready":true}}
+```
+
+Other emitted event names include `sim_up`, `sim_down`, `fault_cleared`, `fault_expired`, `machine_paused`, `machine_resumed`, `machine_crashed`, `machine_restarted`, `scenario_started`, `scenario_cleared`, `pcap_started`, and `pcap_stopped`.
+
+---
+
+## 3. Prometheus Metrics (`/metrics`)
+
+Every simulation exposes strict Prometheus 0.0.4 text format at `http://127.0.0.1:<gui_port>/metrics` (or pass `--metrics-port <port>` with `--no-gui` to expose metrics without the web UI).
+
+```bash
+# Replace 7700 with the port printed in the `netsim up` banner
+curl -fsS http://127.0.0.1:7700/metrics | head -n 40
+```
+
+### Metric Families
+
 | Metric | Type | Labels | Description |
 |---|---|---|---|
-| `netsim_up` | gauge | `sim` | `1` while the simulation engine is running |
-| `netsim_elapsed_seconds` | gauge | `sim` | Elapsed seconds since startup or last stats reset |
-| `netsim_inflight_packets` | gauge | `sim` | Packets currently queued in the event heap |
-| `netsim_inflight_bytes` | gauge | `sim` | Bytes currently queued in the event heap |
-| `netsim_active_faults` | gauge | `sim` | Currently active injected faults |
-| `netsim_active_pcap_taps` | gauge | `sim` | Currently active pcap taps |
-| `netsim_pcap_dropped_total` | counter | `sim` | Packets dropped due to full pcap tap channels |
-| `netsim_events_dropped_total` | counter | `sim` | Events dropped due to full `events_log` writer queue |
-| `netsim_engine_lateness_seconds` | gauge | `sim`, `stat="p50\|p99\|max"` | Packet delivery timer lateness summary |
-
-#### Directed Ports (`port`, `src`, `dst`)
-| Metric | Type | Extra Labels | Description |
-|---|---|---|---|
-| `netsim_port_down` | gauge | — | `1` if port is down, `0` if up |
-| `netsim_port_rx_packets_total` / `netsim_port_rx_bytes_total` | counter | — | Packets / bytes arriving at the port |
-| `netsim_port_tx_packets_total` / `netsim_port_tx_bytes_total` | counter | — | Packets / bytes transmitted by the port |
-| `netsim_port_backlog_bytes` / `netsim_port_buffer_bytes` | gauge | — | Current queue backlog / buffer capacity in bytes |
-| `netsim_port_drops_total` | counter | `reason="queue\|loss\|mtu\|frag\|down\|overload\|no_route"` | Drops by reason |
-| `netsim_port_ecn_marked_total` | counter | — | ECN CE-marked packets |
-| `netsim_port_corrupted_total` | counter | — | Payload bit-corrupted packets |
-| `netsim_port_duplicated_total` | counter | — | Duplicated packets |
-| `netsim_port_reordered_total` | counter | — | Reordered packets |
-
-#### Machines (`machine`)
-| Metric | Type | Extra Labels | Description |
-|---|---|---|---|
-| `netsim_machine_up` | gauge | — | `1` when `running`, `0` otherwise |
-| `netsim_machine_state` | gauge | `state="running\|paused\|crashing\|crashed"` | One-hot lifecycle state |
-| `netsim_machine_rx_packets_total` / `netsim_machine_rx_bytes_total` | counter | — | Packets / bytes read from machine TUN |
-| `netsim_machine_tx_packets_total` / `netsim_machine_tx_bytes_total` | counter | — | Packets / bytes written to machine TUN |
-| `netsim_machine_cpu_usage_seconds_total` | counter | — | Cgroup v2 `cpu.stat` usage *(when delegated)* |
-| `netsim_machine_memory_current_bytes` | gauge | — | Cgroup v2 `memory.current` *(when delegated)* |
-
-#### Gateways (`gateway`) & Services (`service`, `machine`)
-| Metric | Type | Extra Labels | Description |
-|---|---|---|---|
-| `netsim_gateway_rx_packets_total` / `netsim_gateway_tx_packets_total` | counter | — | Packets handled by NAT gateway |
-| `netsim_gateway_active_flows` | gauge | `proto="tcp\|udp"` | Active NAT flows |
-| `netsim_gateway_drops_total` | counter | `reason="policy\|overload"` | Gateway drops by reason |
-| `netsim_service_up` | gauge | `service`, `machine` | `1` when service process is alive |
-| `netsim_service_ready` | gauge | `service`, `machine` | `1` when service passed `ready_tcp` (or has no probe and is up) |
-| `netsim_service_restarts_total` | counter | `service`, `machine` | Total restarts for the service |
-
-#### Shared Storage Mounts (`machine`, `share`, `path`)
-| Metric | Type | Extra Labels | Description |
-|---|---|---|---|
-| `netsim_mount_ops_total` | counter | — | Total FUSE operations serviced for this mount |
-| `netsim_mount_errors_total` | counter | — | Transport/timeout errors (e.g., `soft` `ETIMEDOUT`) |
-| `netsim_mount_bytes_total` | counter | `dir="read\|write"` | File payload bytes read or written over TCP |
-| `netsim_mount_reconnects_total` | counter | — | TCP reconnect attempts to the storage server |
+| `netsim_up` | gauge | `sim` | Always `1` while the simulation engine is running. |
+| `netsim_elapsed_seconds` | gauge | `sim` | Seconds elapsed since startup or last `stats --reset`. |
+| `netsim_inflight_packets`, `netsim_inflight_bytes` | gauge | `sim` | Current packets and bytes scheduled inside the packet engine. |
+| `netsim_active_faults`, `netsim_active_pcap_taps` | gauge | `sim` | Currently active faults and live PCAP taps. |
+| `netsim_pcap_dropped_total`, `netsim_events_dropped_total` | counter | `sim` | Dropped PCAP frames or file-queue event lines under overload. |
+| `netsim_engine_lateness_seconds` | gauge | `sim`, `stat` (`p50`/`p99`/`max`) | Packet delivery timer lateness (omitted until packets arrive). |
+| `netsim_port_down` | gauge | `sim`, `port`, `src`, `dst` | `1` when port is administratively down/isolated, else `0`. |
+| `netsim_port_rx_packets_total`, `netsim_port_rx_bytes_total`, `netsim_port_tx_packets_total`, `netsim_port_tx_bytes_total` | counter | `sim`, `port`, `src`, `dst` | Per-direction packet and byte counters. |
+| `netsim_port_backlog_bytes`, `netsim_port_buffer_bytes` | gauge | `sim`, `port`, `src`, `dst` | Current queue occupancy and configured buffer limit. |
+| `netsim_port_drops_total` | counter | `sim`, `port`, `src`, `dst`, `reason` | Drops broken down by `queue`, `loss`, `mtu`, `blackhole`, `down`, `partition`, `overload`, `host`. |
+| `netsim_port_ecn_marked_total`, `netsim_port_corrupted_total`, `netsim_port_duplicated_total`, `netsim_port_reordered_total` | counter | `sim`, `port`, `src`, `dst` | Impairment event counters (`duplicated` counts copy attempts). |
+| `netsim_machine_up`, `netsim_machine_state` | gauge | `sim`, `machine` (+ `state`) | Machine up flag and one-hot state (`running`/`paused`/`crashed`). |
+| `netsim_machine_rx_packets_total`, `netsim_machine_rx_bytes_total`, `netsim_machine_tx_packets_total`, `netsim_machine_tx_bytes_total` | counter | `sim`, `machine` | Per-machine aggregate NIC counters. |
+| `netsim_machine_cpu_usage_seconds_total`, `netsim_machine_memory_current_bytes` | counter / gauge | `sim`, `machine` | Cgroup v2 CPU and memory telemetry (present when cgroups are active). |
+| `netsim_gateway_rx_packets_total`, `netsim_gateway_tx_packets_total`, `netsim_gateway_active_flows`, `netsim_gateway_drops_total` | counter / gauge | `sim`, `gateway` (+ `proto`/`reason`) | NAT gateway traffic, active TCP/UDP flows, and policy/overload drops. |
+| `netsim_service_up`, `netsim_service_ready`, `netsim_service_restarts_total` | gauge / counter | `sim`, `service`, `machine` | Declarative service health and restart count. |
+| `netsim_mount_ops_total`, `netsim_mount_errors_total`, `netsim_mount_bytes_total`, `netsim_mount_reconnects_total` | counter | `sim`, `machine`, `share`, `path` (+ `dir`) | Shared network filesystem (NetFS) client counters. |
 
 ---
 
-## 5. Structured Events (JSONL File & `/api/events` SSE)
+## 4. Live Stats, PCAP Capture & Embedded Web GUI
 
-Enable durable JSONL logging with `--events-log /tmp/sim.jsonl` (or `events_log = "..."` in TOML; created `0o600`, non-blocking 4096-entry writer queue, guaranteed flush of terminal `sim_down`). Or stream live over Server-Sent Events at `GET http://127.0.0.1:7700/api/events` (supports `Last-Event-ID: <run_id>:<seq>` replay over a 256-event ring buffer).
+### CLI Stats & Watch Mode
 
-### Event Envelope
-```json
-{
-  "seq": 4,
-  "ts_wall_ns": 1796579435123456789,
-  "ts_mono_ns": 4812093412000,
-  "sim": "ms-nat",
-  "run_id": "a663972c",
-  "event": "fault_applied",
-  "data": { "id": 1, "kind": "down", "a": "spine-1", "b": "leaf-1", "duration_ns": 5000000000 }
-}
+```bash
+# Single JSON snapshot
+netsim stats --sim wan-demo
+
+# Live terminal table (runs continuously until Ctrl-C or --count N)
+netsim stats --sim wan-demo --watch --interval 500ms --count 10
 ```
 
-### All Event Types
-| Event | Emitted when |
-|---|---|
-| `sim_up` | Engine loop is live and ready to accept execs/faults |
-| `sim_down` | Simulation shuts down (durably flushed before process exit) |
-| `fault_applied` | Live or scenario fault is applied |
-| `fault_cleared` | Fault expires or is manually cleared |
-| `reconverge_applied` | Switch routing tables finish recomputing after link state changes |
-| `machine_state` | Machine transitions between `running`, `paused`, `crashing`, and `crashed` |
-| `service_state` | Declared `[[service]]` changes state (`starting`/`running`/`ready`/`exited`/`failed`/`stopped`) |
-| `scenario_started` | `netsim scenario run` schedules a timeline |
-| `scenario_step` | Individual scenario step fires |
-| `scenario_cleared` | `netsim scenario clear` cancels pending steps |
-| `pcap_started` / `pcap_stopped` | Live pcap tap begins or ends |
+### Bounded PCAP Capture (`LINKTYPE_RAW`)
 
----
+`netsim pcap` taps post-impairment packets on link `(a, b)` and streams standard libpcap (`LINKTYPE_RAW`, type `101`) to stdout. Always bound automated captures with `--count` or `--duration`:
 
-## 6. Embedded Live SVG GUI (`http://127.0.0.1:7700`)
+```bash
+# Terminal 2: start a bounded 20-packet capture
+netsim pcap --sim wan-demo office server --count 20 > /tmp/wan.pcap &
+CAP_PID=$!
 
-Starts automatically on the first free port from `7700` (unless `--no-gui` is passed). All endpoints are strictly read-only on `127.0.0.1`:
+# Generate traffic while capturing
+netsim exec --sim wan-demo office -- ping -c 10 -i 0.1 server
+wait "$CAP_PID"
 
-- `GET /` — Zero-CDN embedded SVG topology viewer
-- `GET /api/topology` — Static topology JSON (nodes, NICs, links, services, tiers)
-- `GET /api/stats` — 4 Hz SSE stream of live port rates, queue fills, drops, ECN, machine states, services, and active faults
-- `GET /api/events` — Live SSE stream of structured simulation events
-- `GET /metrics` — Prometheus 0.0.4 exposition
+# Inspect with tshark or tcpdump
+tcpdump -nn -r /tmp/wan.pcap | head -n 10
+```
 
-**Interactive features:**
-- **Pan & cursor-anchored wheel zoom** + **Fit / Reset View** controls.
-- **Automatic rack clustering:** Topologies with `> 48` nodes auto-collapse single-NIC leaf racks (`>= 4` hosts) into interactive rack cards showing aggregate throughput and health counts (`14 ok · 1p · 1c`); click any rack card or **Expand All** to toggle in place.
-- **Click any link** to open the directional Link Inspector (rate, PPS, utilization, queue depth, drops, ECN, and 60 s sparkline history).
-- **Search bar** jumps directly to any node, IP, NIC, or `[[service]]` (automatically expanding its rack if collapsed).
+### Embedded Live Web GUI
 
----
+Unless `--no-gui` is passed, `netsim up` serves a single-page topology inspector on `http://127.0.0.1:<port>` (default `7700`, auto-incrementing if busy):
 
-**Next:** [Shared Network FS →](shared-storage.md)
+- Interactive SVG topology graph with zoom/pan, search, and per-node/per-link inspection.
+- **4 Hz (250 ms cadence)** live stats stream over `GET /api/stats` displaying per-link throughput, utilization bars, queue drops, ECN marks, and machine states.
+- Live event timeline over `GET /api/events` with automatic reconnect and `Last-Event-ID` gap detection.
+- Static topology JSON at `GET /api/topology` and Prometheus metrics at `GET /metrics`.

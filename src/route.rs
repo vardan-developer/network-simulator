@@ -1,3 +1,9 @@
+//! Multi-hop L3 shortest-path routing, weighted ECMP, and gateway default-route solver.
+//!
+//! Runs deterministic Dijkstra per destination across active (non-down, non-isolated) ports,
+//! supporting multi-NIC machines, non-transit end-hosts, equal-cost parallel paths, and
+//! multi-path gateway default routes with automatic failover.
+
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::cmp::Reverse;

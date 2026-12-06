@@ -1,3 +1,26 @@
+//! Topology TOML parser, validator, IP allocator, and unit parsers.
+//!
+//! [`Topology::parse_str`] and [`Topology::from_file`] validate the entire simulation
+//! specification before any Linux namespace is created: node/switch/gateway/spine-leaf
+//! expansion, link profile inheritance, two-pass subnet allocation, resource limits, declarative
+//! services, and shared storage exports/mounts.
+//!
+//! # Example
+//!
+//! ```rust
+//! use netsim::topo::{Topology, parse_duration, parse_rate};
+//!
+//! assert_eq!(parse_duration("1500ms").unwrap(), 1_500_000_000);
+//! assert!(parse_duration("1.5s").is_err());
+//! assert_eq!(parse_rate("250Mbps").unwrap(), Some(250_000_000));
+//!
+//! let topo = Topology::parse_str(
+//!     "two.toml",
+//!     "name = \"two\"\n[[node]]\nname = \"a\"\nkind = \"machine\"\nip = \"10.0.0.1/24\"\n[[node]]\nname = \"b\"\nkind = \"machine\"\nip = \"10.0.0.2/24\"\n[[link]]\nbetween = [\"a\", \"b\"]\nlatency = \"10ms\"\n",
+//! ).unwrap();
+//! assert_eq!(topo.machines.len(), 2);
+//! ```
+
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -114,10 +137,10 @@ pub(crate) fn compute_needed_fds(
 #[allow(dead_code)]
 pub(crate) fn netfs_extra_fds(shares: usize, total_mounts: usize, mounted_machines: usize) -> usize {
     // Per mounted machine: 1 persistent mnt_fd.
-    // Per mount: 1 /dev/fuse + 1 wake eventfd + 4 pooled TCP RPC sockets.
+    // Per mount: 1 /dev/fuse + 1 wake eventfd + 9 pooled TCP RPC sockets (4 data + 1 ctrl + 4 lock) + 1 headroom = 12.
     // Per share: up to 4 supervisor/control socket FDs.
     mounted_machines
-        .saturating_add(total_mounts.saturating_mul(6))
+        .saturating_add(total_mounts.saturating_mul(12))
         .saturating_add(shares.saturating_mul(4))
 }
 
@@ -4007,7 +4030,7 @@ pub(crate) fn at_err(file: &str, src: &str, offset: usize, msg: &str) -> String 
     format!("{file}:{}: {msg}", line_at(src, offset))
 }
 
-pub(crate) fn parse_link_dir(s: &str) -> Result<LinkDir, String> {
+pub fn parse_link_dir(s: &str) -> Result<LinkDir, String> {
     match s {
         "both" => Ok(LinkDir::Both),
         "a2b" => Ok(LinkDir::A2b),
@@ -4022,7 +4045,7 @@ pub(crate) fn fmt_ip(ip: [u8; 4]) -> String {
     format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
 }
 
-pub(crate) fn valid_sim(name: &str) -> bool {
+pub fn valid_sim(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 32
         && name != "."
@@ -4063,7 +4086,17 @@ pub(crate) fn valid_nic_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
-pub(crate) fn parse_duration(s: &str) -> Result<u64, String> {
+/// Validate an explicit `max_inflight_bytes` value (used by both TOML `[limits]` and CLI `--max-inflight-bytes`).
+pub fn validate_max_inflight_bytes(v: u64) -> Result<u64, String> {
+    if !(1..=ABS_MAX_INFLIGHT_BYTES).contains(&v) {
+        return Err(format!(
+            "max_inflight_bytes must be in 1..={ABS_MAX_INFLIGHT_BYTES}, got {v}"
+        ));
+    }
+    Ok(v)
+}
+
+pub fn parse_duration(s: &str) -> Result<u64, String> {
     let (digits, mult) = if let Some(d) = s.strip_suffix("ns") {
         (d, 1)
     } else if let Some(d) = s.strip_suffix("us") {
@@ -4075,13 +4108,18 @@ pub(crate) fn parse_duration(s: &str) -> Result<u64, String> {
     } else if let Some(d) = s.strip_suffix('s') {
         (d, 1_000_000_000)
     } else {
-        return Err(format!("expected '0' or a number with ns/us/ms/s, got '{s}'"));
+        return Err(format!("expected '0' or an integer with ns/us/ms/s, got '{s}'"));
     };
-    let n: u64 = digits.parse().map_err(|_| format!("number out of range: '{s}'"))?;
+    if digits.contains('.') {
+        return Err(format!(
+            "fractional durations are not supported: '{s}'; use an integer with ns/us/ms/s (for example '1500ms' instead of '1.5s')"
+        ));
+    }
+    let n: u64 = digits.parse().map_err(|_| format!("invalid integer duration: '{s}'"))?;
     n.checked_mul(mult).ok_or_else(|| format!("duration overflow: '{s}'"))
 }
 
-pub(crate) fn parse_rate(s: &str) -> Result<Option<u64>, String> {
+pub fn parse_rate(s: &str) -> Result<Option<u64>, String> {
     if s == "0" {
         return Ok(None);
     }
@@ -4126,7 +4164,7 @@ pub(crate) fn parse_rate(s: &str) -> Result<Option<u64>, String> {
     Ok(Some(bps))
 }
 
-pub(crate) fn parse_size(s: &str) -> Result<u64, String> {
+pub fn parse_size(s: &str) -> Result<u64, String> {
     let (digits, mult) = if let Some(d) = s.strip_suffix("GiB") {
         (d, 1_073_741_824u64)
     } else if let Some(d) = s.strip_suffix("MiB") {
@@ -4152,7 +4190,7 @@ pub(crate) fn parse_size(s: &str) -> Result<u64, String> {
     Ok(bytes)
 }
 
-pub(crate) fn parse_cpu_quota(s: &str) -> Result<Option<(u64, u64)>, String> {
+pub fn parse_cpu_quota(s: &str) -> Result<Option<(u64, u64)>, String> {
     if s == "max" {
         return Ok(None);
     }
@@ -4179,7 +4217,7 @@ pub(crate) fn parse_cpu_quota(s: &str) -> Result<Option<(u64, u64)>, String> {
     Ok(Some((quota_us, period_us)))
 }
 
-pub(crate) fn parse_memory_limit(s: &str) -> Result<Option<u64>, String> {
+pub fn parse_memory_limit(s: &str) -> Result<Option<u64>, String> {
     if s == "max" {
         return Ok(None);
     }
@@ -4194,14 +4232,14 @@ pub(crate) fn parse_memory_limit(s: &str) -> Result<Option<u64>, String> {
     Ok(Some(bytes))
 }
 
-pub(crate) fn parse_pids_limit(v: i64) -> Result<u64, String> {
+pub fn parse_pids_limit(v: i64) -> Result<u64, String> {
     if !(1..=1_000_000).contains(&v) {
         return Err(format!("pids must be in 1..=1000000, got {v}"));
     }
     Ok(v as u64)
 }
 
-pub(crate) fn parse_prob(s: &str) -> Result<f64, String> {
+pub fn parse_prob(s: &str) -> Result<f64, String> {
     let (num_str, div) = if let Some(d) = s.strip_suffix('%') {
         (d, 100.0)
     } else {
@@ -4218,7 +4256,7 @@ pub(crate) fn parse_prob(s: &str) -> Result<f64, String> {
     Ok(p)
 }
 
-pub(crate) fn parse_corr(s: &str) -> Result<f64, String> {
+pub fn parse_corr(s: &str) -> Result<f64, String> {
     if s.is_empty() || s.trim() != s {
         return Err(format!("invalid correlation '{s}'"));
     }
@@ -4229,7 +4267,7 @@ pub(crate) fn parse_corr(s: &str) -> Result<f64, String> {
     Ok(r)
 }
 
-pub(crate) fn parse_jitter_dist(s: &str) -> Result<JitterDist, String> {
+pub fn parse_jitter_dist(s: &str) -> Result<JitterDist, String> {
     match s {
         "exp" => Ok(JitterDist::Exp),
         "pareto" => Ok(JitterDist::Pareto),
@@ -4238,7 +4276,7 @@ pub(crate) fn parse_jitter_dist(s: &str) -> Result<JitterDist, String> {
     }
 }
 
-pub(crate) fn parse_framing(s: &str) -> Result<Framing, String> {
+pub fn parse_framing(s: &str) -> Result<Framing, String> {
     match s {
         "ethernet" => Ok(Framing::Ethernet),
         "none" => Ok(Framing::None),
@@ -4246,7 +4284,7 @@ pub(crate) fn parse_framing(s: &str) -> Result<Framing, String> {
     }
 }
 
-pub(crate) fn parse_loss_model(
+pub fn parse_loss_model(
     loss: &str,
     ge_p_bad: Option<&str>,
     ge_p_good: Option<&str>,

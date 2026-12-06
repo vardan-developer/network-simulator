@@ -118,9 +118,13 @@ duplicate dice                            → enqueue copy through same capacity
 
 ## 5. Built-in Rootless NAT Gateway (`src/gateway.rs`)
 
-- Each `kind = "gateway"` spawns a worker in a dedicated helper netns (`netns_gw`) connected to the engine via an internal packet channel.
+- **Namespace boundary:** A short-lived setup thread enters a dedicated gateway network namespace (`netns_gw`) solely to create and configure `tun_gw` (passing its FD back). The gateway worker thread itself runs in the **host network namespace**, so outbound TCP, UDP, DNS, and ICMP sockets use the host's real network stack and routing table directly without host `iptables` or `root`:
+  ```text
+  [client netns] ─► tun0 ─► Sim/Engine ─► to_gw channel ─► Gateway Worker (host netns) ─► host TCP/UDP/DNS socket ─► Internet
+                                        ◄─ from_gw + efd ◄─ (NAT rewrite + RFC 1624 csum) ◄────────────────────────┘
+  ```
 - **Security policy:** Default `allow_host = false` blocks host local IPs (`getifaddrs`), loopback (`127.0.0.0/8`), RFC1918 (`10/8`, `172.16/12`, `192.168/16`), CGNAT (`100.64/10`), link-local / cloud IMDS (`169.254/16`), multicast, and broadcast while permitting the pinned upstream DNS resolver.
-- **Protocol handling:** Zero-crate IPv4 TCP proxy (with RFC 793 RST synthesis and flow quarantine), UDP NAT with idle expiry, DNS forwarding, and ICMP echo NAT with incremental RFC 1624 checksum rewrites.
+- **Protocol handling:** Zero-crate IPv4 TCP proxy (with RFC 793 RST synthesis and flow quarantine), UDP NAT with idle expiry, DNS forwarding, and ICMP echo NAT with incremental RFC 1624 checksum rewrites. At most one gateway node is allowed per topology; connect it via multiple links/switches for ECMP or cost-weighted path failover.
 
 ---
 
@@ -129,7 +133,8 @@ duplicate dice                            → enqueue copy through same capacity
 - **Zero extra crates, zero `sudo`, zero `fusermount3`:** Speaks Linux kernel FUSE ABI 7.x directly (`#[repr(C)]` structs verified against `<linux/fuse.h>`) over `/dev/fuse` mounted directly via `mount("netsim-fs", target, "fuse", MS_NOSUID | MS_NODEV, "fd=<fd>,rootmode=40000,user_id=0,group_id=0,allow_other")` inside each mounted machine's unprivileged mount namespace.
 - **Persistent per-machine mount namespaces (`__mnt-setup`):** Only created for machines with `[[node.mount]]` / `[[spine_leaf.mount]]` (zero overhead when unused). A short-lived single-threaded helper builds the machine's mount namespace (`/etc/hosts`, `/etc/resolv.conf`, optional private `/tmp`+`/var/run`, isolated `4 MiB` `tmpfs` on `/mnt` when any mount targets `/mnt/...`, and all FUSE mounts), passes `[mnt_fd, fuse_fd_0, ...]` back to `netsim up` over `SCM_RIGHTS` (`MSG_CMSG_CLOEXEC`), and exits. `/dev/fuse` FDs are held exclusively by `MountClientManager` inside `netsim up` and never inherited by any child process.
 - **`netsim exec` and `[[service]]` integration:** When `m.mnt` is present, `exec` joins `m.mnt` via `setns(CLONE_NEWNS)` instead of creating a throwaway mount namespace; `--no-cgroup` `CLONE_NEWPID` services join `m.mnt` -> `unshare(CLONE_NEWNS)` + `MS_REC | MS_SLAVE` -> mount private `/proc`, preserving all FUSE mounts alongside strict PID isolation.
-- **Real network path & fault behavior:** Each mount runs 1 `/dev/fuse` reader (`poll([fuse_fd, wake_efd])`) dispatching into 4 client-netns-bound `TCP_NODELAY` workers speaking length-prefixed binary RPC (`22` opcodes including `Hello { client_id }`, full POSIX ops, and `flock`/`fcntl` advisory locks) to `__netfs-server` running inside the storage machine's netns & cgroup (`<server>/gen-<epoch>`). `NetFsServerSupervisor` leaves `__netfs-server` untouched while `Paused` (so `fault pause storage` genuinely freezes I/O), stops it on `Crashed`, and respawns it on `Restarted` (so `hard` clients transparently reconnect via path-based handle recovery). Closing `/dev/fuse` first during `detach_tun` (`fault crash`) and `Engine::teardown` guarantees zero `D`-state hangs even under active partitions or `kill -9`.
+- **Dedicated lanes, framing, and fault recovery:** Each mount runs 1 `/dev/fuse` reader (`poll([fuse_fd, wake_efd])`) dispatching into **three isolated worker lanes** — 4 regular data workers (`netfs-w0..3`), 1 dedicated non-blocking control worker (`netfs-ctrl` for `FUSE_RELEASE`, `FUSE_FLUSH`, and `F_UNLCK`), and 4 dedicated blocking-lock workers (`netfs-lk0..3` for `FUSE_SETLKW`) — so saturated blocking locks can never starve unlocks or normal I/O. Every worker connects over client-netns-bound `TCP_NODELAY` sockets to `__netfs-server` inside the storage machine's netns & cgroup (`<server>/gen-<epoch>`). Both client and server use stateful framing (`FrameReader` retains partial bytes across idle timeouts without desynchronizing).
+- **Confinement, handle identity, and replay safety:** `__netfs-server` pins its export root as a kernel directory FD (`root_fd`) and executes every lookup, open, truncate, `chmod`, `utimensat`, `mkdir`, `unlink`, `renameat2`, `symlink`, `readlink`, and `link` relative to `root_fd` with `O_NOFOLLOW` / `AT_SYMLINK_NOFOLLOW`, blocking symlink escapes atomically. Each server generates a random 64-bit `incarnation_id` (`HelloAck`), scopes open file handles to `(incarnation_id, client_id, fh)` with inode verification (`ESTALE` on mismatch across restarts), deduplicates same-incarnation mutations via per-client `ReplayCache`, fails ambiguous non-idempotent mutations across restarts with `EIO`, and updates both subtrees atomically on `RENAME_EXCHANGE`. Closing `/dev/fuse` first during `detach_tun` (`fault crash`) and `Engine::teardown` guarantees zero `D`-state hangs even under active partitions or `kill -9`.
 
 ---
 
@@ -137,7 +142,7 @@ duplicate dice                            → enqueue copy through same capacity
 
 ### Prometheus `/metrics` (`src/metrics.rs`, `src/gui.rs`)
 - Served at `GET /metrics` (`text/plain; version=0.0.4; charset=utf-8`) on the GUI port, or standalone on `127.0.0.1:<port>` with `--no-gui --metrics-port <port>` (returns `404` on `/` and `/api/*`).
-- Bounded to 4 concurrent scrapes; `Engine::metrics_snapshot` copies only lightweight in-memory counters + `gen_dir` paths, while `spawn_blocking` reads cgroup `cpu.stat` / `memory.current` and formats contiguous 0.0.4 families (`netsim_up`, engine lateness `stat="p50|p99|max"`, port/machine/gateway/service counters and gauges).
+- Bounded to 4 concurrent scrapes; `Engine::metrics_snapshot` copies only lightweight in-memory counters + `gen_dir` paths, while `spawn_blocking` reads cgroup `cpu.stat` / `memory.current` and formats contiguous 0.0.4 families (`netsim_up`, engine lateness `stat="p50|p99|max"`, port/machine/gateway/service/mount counters and gauges).
 
 ### Structured Events (`src/events.rs`, `src/sim.rs`, `src/gui.rs`)
 - Single-lock `EventBus` assigns strictly monotonic `seq`, computes `ts_wall_ns = mono_ns + wall_offset_ns` in `i128`, appends to a 256-entry replay ring buffer, broadcasts to `/api/events` SSE (never stalled by a full disk queue), and `try_send`s to a 4096-entry writer channel (`events_dropped` incremented on overflow).
@@ -147,36 +152,43 @@ duplicate dice                            → enqueue copy through same capacity
 ### Scalable Embedded GUI (`src/gui.rs`, `src/gui.html`)
 - Zero-CDN single embedded HTML file (`include_str!`), read-only, strictly safe DOM (`textContent` only).
 - **Physical-link rack clustering & readable layout:** Leaf-only single-NIC non-forwarding machines attached to a switch (`count >= 4`) collapse into a single rack card when `topo.nodes.length > 48` (turning a 512-machine `spine_leaf` into **36 SVG cards**), expanding/collapsing individual racks in place while preserving camera transform and exact `TopoNodeJson.machine_index` state mapping. Vertical tier spacing scales dynamically (`156–340 px`) with tier width, dense topologies (`> 24` visible links) automatically thin link strokes/opacity for legibility, and `fitView()` reserves clearance above the floating bottom toolbar.
-- **60 fps incremental updates:** SVG elements are constructed only on topology/expansion changes; 250 ms SSE ticks mutate only strokes, widths, fills, and text in place. Includes cursor-anchored wheel zoom, 4 px threshold drag-to-pan, search-and-focus (nodes/IPs/NICs/services), Services card, human-readable fault duration formatting (`ns`/`us`/`ms`/`s`), and incremental 50-row Live Events feed.
+- **4 Hz (250 ms) incremental SVG updates:** The server samples stats every **250 ms** and pushes ticks over `/api/stats`; SVG elements are constructed only on topology/expansion changes while each tick mutates strokes, widths, fills, and text in place. Includes cursor-anchored wheel zoom, 4 px threshold drag-to-pan, search-and-focus (nodes/IPs/NICs/services), Services card, resilient SSE reconnect on `/api/events`, and an incremental 50-row Live Events feed.
 
 ---
 
-## 7. Code Layout
+## 7. Code Layout & Extension Points
+
+`src/lib.rs` exposes the portable deterministic simulation, topology, routing, port, scenario, metrics, events, pcap, service-state, and netfs modules as a Rust library (`cargo test --doc` verifies embedded usage), while `src/main.rs` is a thin CLI wrapper:
 
 ```
 src/
-├── main.rs        CLI (clap) and subcommand dispatch
+├── lib.rs         Public portable library crate root (deterministic core + doc-tests)
+├── main.rs        Thin CLI (clap) and subcommand dispatch
 ├── topo.rs        TOML parsing, spine_leaf expansion, validation, IP allocation, FD budgeting
 ├── route.rs       3-policy RouteDestKind, |T|-Dijkstra, ECMP tables, gateway default routing
 ├── port.rs        Directional port queue, framing, ECN, Bernoulli/GE loss, correlated jitter, faults
 ├── packet.rs      IPv4/TCP/UDP/ICMP header parsing, RFC 1624 checksums, SipHash-2-4 ECMP hash
-├── sim.rs         Pure deterministic simulation state machine (faults, lifecycle, scenarios, events)
+├── sim.rs         Pure deterministic simulation state machine (step, faults, lifecycle, scenarios, events)
 ├── engine.rs      Linux epoll event loop, TUN I/O, timerfd, control/attach/metrics snapshots
 ├── ns.rs          Rootless userns/subuid, parallel netns/utsns/TUN setup, cgroup v2, teardown
 ├── netlink.rs     Pure-Rust rtnetlink encoder/parser (links, addresses, routes, RTNH_F_ONLINK)
 ├── gateway.rs     Zero-crate rootless host/NAT gateway (TCP/UDP/DNS/ICMP + destination policy)
-├── netfs.rs       Zero-crate rootless FUSE-over-TCP shared filesystem (__mnt-setup, MountClientManager, __netfs-server, LockTable)
-├── service.rs     Declarative [[service]] supervisor, __service-exec + CLONE_NEWPID shim, ready_tcp, log tail
-├── control.rs     Tokio Unix control server, SCM_RIGHTS exec, shared private-mount helper, clients
+├── netfs.rs       Zero-crate rootless FUSE-over-TCP shared filesystem (dir-FD confinement, ReplayCache, LockTable, 3-lane worker pool)
+├── service.rs     Declarative [[service]] supervisor, __service-exec + CLONE_NEWPID shim, ready probes, log tail
+├── control.rs     Tokio Unix control server, SCM_RIGHTS exec (adopt-before-validate), clients
 ├── events.rs      Single-lock ordered EventBus, 0o600 JSONL writer, SSE replay/snapshot
 ├── metrics.rs     Prometheus 0.0.4 exposition formatter & label escaping
 ├── pcap.rs        Raw-IP (DLT_RAW) libpcap encoder & bounded async sink
 ├── gui.rs         Axum HTTP/SSE/metrics routers, 4 Hz sampler, topology JSON & tiering
 ├── gui.html       Embedded pan/zoom + rack-clustered SVG GUI
 ├── scenario.rs    Timed fault scenario TOML parser
-├── doctor.rs      Host preflight checks, capacity estimation, reversible --fix, ephemeral --bench
-└── bin/loadgen.rs Lightweight TCP/UDP traffic generator for benchmarks
+├── doctor.rs      Host preflight checks (read-only by default; opt-in --fix), capacity estimation, --bench
+└── bin/loadgen.rs Lightweight TCP traffic generator with validated durations and bounded writes
+tests/
+└── docs_verify.rs Compile-tested verifier for examples/*.toml, docs/*.md TOML blocks, metrics, ServiceState, links
 ```
+
+See [docs/contributing.md](docs/contributing.md) for five end-to-end contributor change maps (directional packet fault, new node kind, NetFS op, Prometheus metric, and deterministic embedding).
 
 **Dependencies (`Cargo.toml`):** `clap`, `ipnet`, `libc`, `rand_chacha`, `serde`, `serde_json`, `toml`, plus Linux-only `tokio` (`rt`, `net`, `time`, `sync`, `io-util`, `macros`), `axum` (`http1`, `tokio`, `json`), and `futures-core`.
 

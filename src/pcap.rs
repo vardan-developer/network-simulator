@@ -1,3 +1,6 @@
+//! Classic libpcap (`LINKTYPE_RAW`, link-layer type 101) global/packet header encoder and
+//! non-blocking streaming ring buffer for `netsim pcap`.
+
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::io::{self, ErrorKind, Read};

@@ -12,9 +12,9 @@
 [![Platform](https://img.shields.io/badge/Platform-Linux-141417?style=flat-square&logo=linux&logoColor=34FAC8)](#requirements--scope)
 [![Rootless](https://img.shields.io/badge/Privileges-Rootless%20(Zero%20Sudo)-16A34A?style=flat-square)](#how-it-works)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB?style=flat-square)](LICENSE)
-[![Docs](https://img.shields.io/badge/Docs-GitHub%20Pages-34FAC8?style=flat-square&logo=githubpages&logoColor=141417)](https://vardan-developer.github.io/network-simulator/)
+[![Docs](https://img.shields.io/badge/Docs-GitHub%20Pages-34FAC8?style=flat-square&logo=githubpages&logoColor=141417)](https://vardan-developer.github.io/network-simulator/guide/)
 
-[Quickstart](#30-second-quickstart) · [Why netsim](#how-netsim-compares) · [Examples](#ready-to-run-examples) · [Benchmarks](#benchmarks) · [Docs Site](https://vardan-developer.github.io/network-simulator/) · [Architecture](ARCHITECTURE.md)
+[Quickstart](#30-second-quickstart) · [Guides](https://vardan-developer.github.io/network-simulator/guide/) · [Examples](#ready-to-run-examples) · [Benchmarks](#benchmarks) · [Architecture](ARCHITECTURE.md)
 
 </div>
 
@@ -23,22 +23,66 @@
 <p align="center">
   <img src="assets/gui-preview.png" alt="netsim embedded SVG GUI rendering a 4-tier hybrid topology with NAT gateway, multi-NIC Linux firewall router, 2 spines, 4 leaves, 4 collapsed 16-host racks, live link utilization, active link-down fault, and supervised services" width="100%">
 </p>
-<p align="center"><sub>Built-in read-only SVG GUI (<code>127.0.0.1:7700</code>): 4-tier hybrid fabric (<code>nat-gw</code> + multi-NIC Linux router <code>fw-edge</code> → 2 spines → 4 leaves → 4 collapsed 16-host racks) with live link load, queue depths, active <code>spine-1 &lt;-&gt; leaf-3</code> link-down fault, services, and gateways.</sub></p>
+<p align="center"><sub>Built-in read-only SVG GUI (<code>127.0.0.1:7700</code>, 4 Hz live updates): 4-tier hybrid fabric (<code>nat-gw</code> + multi-NIC Linux router <code>fw-edge</code> → 2 spines → 4 leaves → 4 collapsed 16-host racks) with live link load, queue depths, active <code>spine-1 &lt;-&gt; leaf-3</code> link-down fault, services, and gateways.</sub></p>
 
 ---
 
-## What is `netsim`?
+## 30-Second Quickstart
 
-Most network testing forces an ugly choice: either spin up heavyweight VMs/Docker containers (slow boot, high RAM, awkward `tc netem` scripts) or mock the network in code (missing real kernel TCP congestion control, PMTU, `iptables`, and socket timeouts).
+Run two real Linux processes (`python3` + `curl`, or `ping`) inside isolated network namespaces connected by a simulated `100 Mbps`, `20 ms` one-way (~`40 ms` RTT) link — with no `sudo`, Docker, or VMs.
 
-**`netsim` gives you real Linux networking at userspace speed:**
-- **Real Linux kernel stack:** Every simulated machine is a real Linux network + UTS namespace with real TUN interfaces. Programs like `curl`, `nginx`, `redis`, `iperf3`, `iptables`, `tcpdump`, and your own services run completely unmodified.
-- **Fake wires, deterministic physics:** Only the cables, L3 switches, queues, and faults live in `netsim`'s single-threaded Rust `epoll` engine — giving you exact bandwidth limits, tail-drop buffers, ECN marking, correlated jitter, Gilbert–Elliott burst loss, ECMP routing, and live fault injection.
-- **Zero `sudo`, zero leaks:** Runs as an ordinary user via user namespaces + systemd-delegated cgroup v2 (`cgroup.kill`), with strict per-service PID namespaces (`CLONE_NEWPID`) under `--no-cgroup` so even `setsid()` double-forking daemons vanish on `Ctrl-C` or `kill -9`.
+### 1. Build & install on Linux
+
+```bash
+git clone https://github.com/vardan-developer/network-simulator.git
+cd network-simulator
+./scripts/install.sh              # installs release `netsim` + `loadgen` to ~/.local/bin and runs read-only `netsim doctor`
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+### 2. Boot two machines and exchange traffic
+
+**Terminal 1** — start the simulation in the foreground (note the GUI port printed in the banner):
+
+```bash
+netsim up --bw 100Mbps --delay 20ms
+```
+
+**Terminal 2** — verify RTT (~`40 ms`), run a real HTTP server + client, inject a 10-second loss fault, and capture bounded PCAP traffic:
+
+```bash
+# Expect ~40 ms RTT (2 × 20 ms propagation)
+netsim exec a -- ping -c 4 b
+
+# Run an unmodified HTTP server inside `a` and fetch it from `b`
+netsim exec a -- python3 -m http.server --bind 0.0.0.0 8080 &
+SRV_PID=$!
+sleep 0.3
+netsim exec b -- curl -fsS http://a:8080/ >/dev/null && echo "HTTP 200 OK"
+kill "$SRV_PID" 2>/dev/null || true
+
+# Inject live 5% loss for 10 seconds and capture 20 packets while generating traffic
+netsim fault loss a b 5% --duration 10s
+netsim pcap a b --count 20 > /tmp/demo.pcap &
+CAP_PID=$!
+netsim exec a -- ping -c 10 -i 0.1 b
+wait "$CAP_PID"
+tcpdump -nn -r /tmp/demo.pcap | head -n 6
+```
+
+**Terminal 3 (optional)** — stream live per-port counters in a separate terminal:
+
+```bash
+netsim stats --watch
+```
+
+Open the local GUI URL printed by `netsim up` (default `http://127.0.0.1:7700`, auto-incrementing if busy) — or tunnel that exact port over SSH. Press **Ctrl-C** in Terminal 1 to tear down all namespaces, links, mounts, and declared services cleanly (on hosts with cgroup v2 delegation, manual `exec` children are also terminated by `cgroup.kill`; see [Getting Started](docs/getting-started.md#5-running-without-systemd-cgroups---no-cgroup) for `--no-cgroup` caveats).
 
 ---
 
-## How `netsim` compares
+## How `netsim` Works
+
+Every simulated machine is a real Linux network + UTS namespace with real TUN interfaces, while the cables, L3 switches, token-bucket bandwidth shapers, tail-drop/ECN queues, jitter, burst loss, ECMP routing, NAT gateway, and shared network filesystem (NetFS) run inside `netsim`'s single-threaded Rust `epoll` engine.
 
 | | **`netsim`** | **Docker + `tc netem`** | **Mininet** | **Cloud / VMs** |
 |---|---|---|---|---|
@@ -48,74 +92,56 @@ Most network testing forces an ugly choice: either spin up heavyweight VMs/Docke
 | **Max tested scale (1 host)** | **8,000 hosts** (`3.16 GiB` RAM) | Hundreds | Hundreds | Dozens |
 | **Real Linux TCP/UDP/`iptables`** | **Yes** | Yes | Yes | Yes |
 | **Built-in Clos ECMP + live faults** | **Yes** (CLI + TOML) | Manual scripting | Partial | Manual |
-| **Built-in GUI, `/metrics`, Pcap** | **Yes** (single binary) | Separate stack | Separate tools | Separate stack |
+| **Built-in GUI, `/metrics`, Pcap, NetFS** | **Yes** (single binary) | Separate stack | Separate tools | Separate stack |
 
 ---
 
-## 30-Second Quickstart
+## Documentation
 
-### 1. Build & install on Linux
+Read the multi-page guide online at **[vardan-developer.github.io/network-simulator/guide/](https://vardan-developer.github.io/network-simulator/guide/)**, or browse the exact same compile-tested Markdown sources in [`docs/`](docs/):
 
-```bash
-git clone https://github.com/vardan-developer/network-simulator.git
-cd network-simulator
-./scripts/install.sh          # builds release `netsim` + `loadgen` to ~/.local/bin and runs `netsim doctor`
-```
-
-> Or build directly with `cargo build --release --bins` and check host readiness with `./target/release/netsim doctor --bench`.
-
-### 2. Boot a simulated network & run real programs
-
-```bash
-# Terminal 1: boot two machines ("a" and "b") with a 100 Mbps, 20 ms link
-netsim up --bw 100Mbps --delay 20ms
-```
-
-```bash
-# Terminal 2: run any Linux binary inside the simulated machines
-netsim exec a -- ping -c 4 b
-netsim exec a -- python3 -m http.server --bind 0.0.0.0 8080 &
-netsim exec b -- curl -fsS http://a:8080/
-
-# Inject live network chaos & observe
-netsim fault loss a b 5% --duration 10s
-netsim stats --watch
-netsim pcap a b --count 20 | tcpdump -nn -r -
-```
-
-Open **`http://127.0.0.1:7700`** (or tunnel over SSH: `ssh -L 7700:localhost:7700 <host>`) to watch live link load, queues, faults, services, and events. Press **`Ctrl-C`** in Terminal 1 to tear everything down with zero leftover processes or files.
+- **[Getting Started](docs/getting-started.md)** — install, `PATH`, read-only `doctor` vs `doctor --fix`, first WAN lab, `--no-cgroup` path, dynamic GUI port.
+- **[Topology Reference](docs/topology-reference.md)** — full TOML schema, validated unit domains, profiles, multi-NIC routers, NAT gateway, `[[spine_leaf]]`.
+- **[Faults & Chaos Scenarios](docs/faults-and-chaos.md)** — live `netsim fault` commands, exact stacking rules (`throttle`, `delay`, `loss`, `cpu`/`memory`), `[[event]]` scenarios.
+- **[Services, Metrics, Events & GUI](docs/services-and-observability.md)** — `[[service]]` states, readiness probes, JSONL events, Prometheus `/metrics`, `pcap`, 4 Hz GUI.
+- **[Shared Network Storage (NetFS)](docs/shared-storage.md)** — rootless FUSE-over-TCP mounts, uncached vs cached behavior, `soft`/`hard` timeouts, confinement & crash safety.
+- **[Benchmarks & Scaling](docs/benchmarks.md)** — verified latency, throughput, multi-simulator scaling, 8,000-machine Clos sweeps, and reproducible commands.
+- **[Contributing & Architecture](docs/contributing.md)** — Rust library API (`src/lib.rs`), five contributor change maps, and test verification commands.
 
 ---
 
 ## Ready-to-Run Examples
 
-Every example in [`examples/`](examples/) is self-contained and tested end-to-end on Linux:
+Every example in [`examples/`](examples/) is compile-tested by `cargo test --test docs_verify`:
 
 | Topology | What it shows | Try it |
 |---|---|---|
-| **[`wan_two_node.toml`](examples/wan_two_node.toml)** | Asymmetric WAN (20 Mbps up / 100 Mbps down), correlated jitter & loss | `netsim up examples/wan_two_node.toml` |
+| **[`wan_two_node.toml`](examples/wan_two_node.toml)** | Asymmetric WAN (`20 Mbps` up / `100 Mbps` down), correlated jitter & loss (`--no-cgroup` safe) | `netsim up examples/wan_two_node.toml` |
 | **[`router_firewall.toml`](examples/router_firewall.toml)** | Multi-NIC Linux router (`fw:eth0`/`eth1`, `ip_forward = true`) + real `iptables` firewall | `netsim up examples/router_firewall.toml` |
-| **[`microservices_nat.toml`](examples/microservices_nat.toml)** | Private `/tmp`+`/var/run`, cgroup CPU/RAM/PID caps, `[[service]]` + `ready_tcp`, built-in NAT gateway | `netsim up examples/microservices_nat.toml` |
-| **[`spine_leaf_dc.toml`](examples/spine_leaf_dc.toml)** | 32-host Clos spine-leaf datacenter (10 Gbps, MTU 9000, ECN, ECMP failover) + `[[service]]` | `netsim up examples/spine_leaf_dc.toml` |
+| **[`microservices_nat.toml`](examples/microservices_nat.toml)** | Private `/tmp`+`/var/run`, cgroup CPU/RAM/PID caps, `[[service]]` + `ready_tcp`, built-in NAT gateway *(needs cgroup v2)* | `netsim up examples/microservices_nat.toml` |
+| **[`spine_leaf_dc.toml`](examples/spine_leaf_dc.toml)** | 32-host Clos spine-leaf datacenter (`10 Gbps`, MTU `9000`, ECN, ECMP failover) + `[[service]]` | `netsim up examples/spine_leaf_dc.toml` |
 | **[`shared_storage.toml`](examples/shared_storage.toml)** | Rootless FUSE-over-TCP shared filesystem (`[[share]]` + `[[node.mount]]`, `hard`/`soft`, `read_only`, `flock`) | `netsim up examples/shared_storage.toml` |
 
-**Example — test a real `iptables` firewall inside `router_firewall.toml`:**
+**Example — verify a real `iptables` firewall inside `router_firewall.toml`:**
 ```bash
-netsim up examples/router_firewall.toml
+# Terminal 1: netsim up examples/router_firewall.toml
+# Terminal 2:
+netsim exec --sim router-fw client -- ping -c 2 -W 1 10.2.0.10         # baseline: 2/2 received
 netsim exec --sim router-fw fw -- iptables -A FORWARD -p icmp -j DROP
-netsim exec --sim router-fw client -- ping -c 2 -W 1 server    # blocked by real iptables!
-netsim exec --sim router-fw fw -- iptables -F FORWARD
-netsim exec --sim router-fw client -- ping -c 2 -W 1 server    # passes again!
+netsim exec --sim router-fw client -- ping -c 2 -W 1 10.2.0.10         # blocked: 100% loss
+netsim exec --sim router-fw fw -- iptables -D FORWARD -p icmp -j DROP
+netsim exec --sim router-fw client -- ping -c 2 -W 1 10.2.0.10         # restored: 2/2 received
 ```
 
 **Example — declarative `[[service]]` + built-in rootless NAT + JSONL events + Prometheus:**
 ```bash
-netsim up examples/microservices_nat.toml --events-log /tmp/ms-events.jsonl
-netsim services --sim ms-nat
+# Terminal 1: netsim up examples/microservices_nat.toml --events-log /tmp/ms-events.jsonl
+# Terminal 2:
+netsim services --sim ms-nat                                           # wait until `api` is `ready`
 netsim logs --sim ms-nat api --tail 20
-netsim exec --sim ms-nat client -- curl -fsS http://api:8080/          # internal service
-netsim exec --sim ms-nat client -- curl -fsS https://example.com/      # outbound NAT gateway
-curl -fsS http://127.0.0.1:7700/metrics | head -n 25                   # Prometheus 0.0.4
+netsim exec --sim ms-nat client -- curl -fsS --retry 5 --retry-connrefused http://api:8080/ >/dev/null
+netsim exec --sim ms-nat client -- curl -fsS https://example.com/ | head -n 5
+curl -fsS http://127.0.0.1:7700/metrics | head -n 25                   # replace 7700 with banner port
 ```
 
 ---
@@ -323,7 +349,7 @@ seed = 42
 core = 0                         # optional engine CPU pin
 spin = "20us"                    # optional busy-wait before timerfd sleep (<= 500us)
 infra = "100.64.0.0/16"          # switch infra IPs (for traceroute / ICMP)
-dns = "dns-srv"                  # optional: point /etc/resolv.conf at this machine
+# dns = "dns-srv"                # optional: point /etc/resolv.conf at a declared machine node
 reconverge = "50ms"              # route recompute delay after link up/down
 gui_port = 7700                  # optional explicit GUI port (else first free from 7700)
 events_log = "/tmp/events.jsonl" # optional JSONL event log (overridden by --events-log)

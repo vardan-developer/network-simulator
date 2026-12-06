@@ -5,12 +5,14 @@ set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
+# shellcheck source=scripts/lib_common.sh
+source "$ROOT/scripts/lib_common.sh"
 NETSIM="$ROOT/target/release/netsim"
 LOADGEN="$ROOT/target/release/loadgen"
 TMP="$(mktemp -d /tmp/netsim-m3-bench.XXXXXX)"
 FAIL=0
 SIMS=""
-BASE="${XDG_RUNTIME_DIR:-/tmp/netsim-$(id -u)}/netsim"
+BASE="$(netsim_base_dir)"
 SUMMARY="$TMP/summary.txt"
 : >"$SUMMARY"
 
@@ -70,11 +72,8 @@ cleanup() {
         touch "$TMP/$s.stop" 2>/dev/null
     done
     sleep 2
-    pkill -f "loadgen (client|server)" 2>/dev/null || true
-    pkill -f "$TMP/dns_srv.py" 2>/dev/null || true
-    pkill -f "$TMP/hang_sock.py" 2>/dev/null || true
+    cleanup_tracked_pids
     rm -rf "$BASE/stale_m3_test" "$BASE/hang_m3_test" 2>/dev/null || true
-    sleep 1
     rm -rf "$TMP"
     if pgrep -f "release/netsim" >/dev/null 2>&1; then
         echo "WARNING: netsim processes still running:"
@@ -312,31 +311,33 @@ print("1" if hops == want else f"0:{hops}")
     # Asymmetric WAN TCP throughput: office->web-1 (~20Mbps) vs web-1->office (~50Mbps)
     timeout 30 "$NETSIM" exec --sim "$SIM" web-1 -- "$LOADGEN" server 10.0.2.10:9501 >"$TMP/mh_up.srv" 2>&1 &
     sp=$!
+    track_bg_pid "$sp"
     sleep 1
     timeout 30 "$NETSIM" exec --sim "$SIM" office -- "$LOADGEN" client 10.0.2.10:9501 4 >/dev/null 2>&1 &
     cp=$!
+    track_bg_pid "$cp"
     sleep 1.2
     timeout 10 "$NETSIM" stats --sim "$SIM" --reset >/dev/null 2>&1
     sleep 2.2
     ST_UP="$(timeout 10 "$NETSIM" stats --sim "$SIM" 2>/dev/null)"
     wait "$cp" 2>/dev/null || true
     wait_for_srv "$TMP/mh_up.srv" || true
-    pkill -f "loadgen server 10.0.2.10:9501" 2>/dev/null || true
-    wait "$sp" 2>/dev/null || true
+    stop_pid_tree "$sp"
 
     timeout 30 "$NETSIM" exec --sim "$SIM" office -- "$LOADGEN" server 192.168.1.20:9502 >"$TMP/mh_dn.srv" 2>&1 &
     sp=$!
+    track_bg_pid "$sp"
     sleep 1
     timeout 30 "$NETSIM" exec --sim "$SIM" web-1 -- "$LOADGEN" client 192.168.1.20:9502 4 >/dev/null 2>&1 &
     cp=$!
+    track_bg_pid "$cp"
     sleep 1.2
     timeout 10 "$NETSIM" stats --sim "$SIM" --reset >/dev/null 2>&1
     sleep 2.2
     ST_DN="$(timeout 10 "$NETSIM" stats --sim "$SIM" 2>/dev/null)"
     wait "$cp" 2>/dev/null || true
     wait_for_srv "$TMP/mh_dn.srv" || true
-    pkill -f "loadgen server 192.168.1.20:9502" 2>/dev/null || true
-    wait "$sp" 2>/dev/null || true
+    stop_pid_tree "$sp"
 
     for dir_info in "office->internet:20:$ST_UP" "internet->office:50:$ST_DN"; do
         pk="${dir_info%%:*}"
@@ -453,11 +454,11 @@ fi
 if start_topo "pmtu_mh2" "$TMP/pmtu_mh.toml" --core 3; then
     timeout 25 "$NETSIM" exec --sim pmtu_mh2 db-1 -- "$LOADGEN" server 10.0.2.10:9503 >"$TMP/pmtu_mh2.srv" 2>&1 &
     sp=$!
+    track_bg_pid "$sp"
     sleep 1
     timeout 25 "$NETSIM" exec --sim pmtu_mh2 web-1 -- "$LOADGEN" client 10.0.2.10:9503 2 >"$TMP/pmtu_mh2.cli" 2>&1
     wait_for_srv "$TMP/pmtu_mh2.srv" || true
-    pkill -f "loadgen server 10.0.2.10:9503" 2>/dev/null || true
-    wait "$sp" 2>/dev/null || true
+    stop_pid_tree "$sp"
     ST_T="$(timeout 10 "$NETSIM" stats --sim pmtu_mh2 2>/dev/null)"
     DM_T="$(printf '%s' "$ST_T" | stat_get 'ports.r1->r2.drop_mtu')"
     SBYTES="$(sed -n 's/.*"bytes":\([0-9]*\).*/\1/p' "$TMP/pmtu_mh2.srv" | head -1)"
@@ -586,8 +587,7 @@ if start_topo "dnssim" "$TMP/dns.toml" --core 3; then
         fail "dns-1 link counters too low (tx=$DNS_TX, rx=$DNS_RX)"
     fi
 
-    pkill -f "$TMP/dns_srv.py" 2>/dev/null || true
-    wait "$dp" 2>/dev/null || true
+    stop_pid_tree "$dp"
     stop_sim "dnssim"
 else
     fail "dnssim did not start"
@@ -683,8 +683,7 @@ else
     fail "alpha sim did not start"
 fi
 
-pkill -f "$TMP/hang_sock.py" 2>/dev/null || true
-wait "$HP" 2>/dev/null || true
+stop_pid_tree "$HP"
 rm -rf "$BASE/stale_m3_test" "$BASE/hang_m3_test"
 
 # ---------------------------------------------------------------- 5. Multi-machine early SIGINT

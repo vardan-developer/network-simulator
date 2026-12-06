@@ -5,6 +5,8 @@ set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
+# shellcheck source=scripts/lib_common.sh
+source "$ROOT/scripts/lib_common.sh"
 NETSIM="$ROOT/target/release/netsim"
 LOADGEN="$ROOT/target/release/loadgen"
 TMP="$(mktemp -d /tmp/netsim-bench.XXXXXX)"
@@ -69,12 +71,8 @@ cleanup() {
     for s in $SIMS; do
         touch "$TMP/$s.stop" 2>/dev/null
     done
-    sleep 3
-    pkill -f "loadgen (client|server)" 2>/dev/null
-    pkill -f "$TMP/rawping" 2>/dev/null
-    pkill -f "$TMP/silent.py" 2>/dev/null
-    pkill -f "$TMP/halfopen.py" 2>/dev/null
-    sleep 1
+    sleep 2
+    cleanup_tracked_pids
     rm -rf "$TMP"
     if pgrep -f "release/netsim" >/dev/null 2>&1; then
         echo "WARNING: netsim processes still running:"
@@ -335,7 +333,7 @@ time.sleep(120)
 PY
 
 SIM=td
-BASE="${XDG_RUNTIME_DIR:-/tmp/netsim-$(id -u)}/netsim"
+BASE="$(netsim_base_dir)"
 if ! start_sim "$SIM" --delay 0ms --bw 0 --core 3; then
     fail "teardown sim did not start"
 else
@@ -436,12 +434,15 @@ cell() { # cell <label> <sim> <delay> <mtu> <spin> <load> <ping_n>
     local ar aw br bw
     read -r ar aw <<<"$(tun_drops "$sim" a)"
     read -r br bw <<<"$(tun_drops "$sim" b)"
+    local lg_srv_pid="" lg_cli_pid=""
     if [ "$load" = "1" ]; then
         timeout 120 "$NETSIM" exec --sim "$sim" b -- "$LOADGEN" server 10.0.0.2:9201 >"$TMP/$sim-srv.log" 2>&1 &
-        disown $! 2>/dev/null
+        lg_srv_pid=$!
+        track_bg_pid "$lg_srv_pid"
         sleep 1
         timeout 120 "$NETSIM" exec --sim "$sim" a -- "$LOADGEN" client 10.0.0.2:9201 20 >/dev/null 2>&1 &
-        disown $! 2>/dev/null
+        lg_cli_pid=$!
+        track_bg_pid "$lg_cli_pid"
         sleep 1 # warm up before the counters are reset
     fi
     timeout 30 "$NETSIM" stats --sim "$sim" --reset >/dev/null 2>&1
@@ -449,12 +450,10 @@ cell() { # cell <label> <sim> <delay> <mtu> <spin> <load> <ping_n>
     ping="$(timeout 120 "$NETSIM" exec --sim "$sim" a -- python3 "$TMP/rawping.py" "$np" 0.005 10.0.0.2 2>&1 | tail -1)"
     st="$(timeout 30 "$NETSIM" stats --sim "$sim" 2>/dev/null)"
     if [ "$load" = "1" ]; then
-        # Kill the loadgen processes themselves, not the `timeout` wrappers around them:
-        # the server only prints its totals once the client's connection sees EOF.
-        pkill -f "loadgen client 10.0.0.2:9201" 2>/dev/null
-        sleep 1
-        pkill -f "loadgen server 10.0.0.2:9201" 2>/dev/null
-        sleep 1
+        # Stop the client first so the server sees EOF and prints its totals before exit.
+        stop_pid_tree "$lg_cli_pid"
+        sleep 0.5
+        stop_pid_tree "$lg_srv_pid"
     fi
 
     local el pps lat50 lat99 latmax dh doh r50 r99 rmax loss

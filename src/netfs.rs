@@ -1,26 +1,42 @@
+//! Rootless FUSE-over-TCP shared network filesystem (`[[share]]` and `[[node.mount]]`).
+//!
+//! Every POSIX file operation from a client machine traverses that machine's real simulated
+//! network stack over TCP to the designated storage machine, inheriting all configured latency,
+//! jitter, bandwidth limits, packet loss, partitions, and server crashes/restarts.
+//!
+//! Key integrity properties enforced by this module:
+//! - **Directory-FD export confinement**: every server operation walks components from a pinned
+//!   root directory descriptor using `openat(..., O_NOFOLLOW | O_CLOEXEC)` / `fstatat(..., AT_SYMLINK_NOFOLLOW)`
+//!   so symlinks inside the export can never escape to host paths.
+//! - **Incarnation & inode handle validation**: server handles are bound to `(incarnation_id, client_id, fh)`
+//!   and validated by inode across restarts (`ESTALE` if replaced/unlinked).
+//! - **Replay deduplication**: mutating requests carry monotonic `req_id`s deduplicated within a
+//!   server incarnation via [`ReplayCache`]; ambiguous non-idempotent mutations across restarts fail with `EIO`.
+//! - **Lane separation**: dedicated data, control (`RELEASE`/`FLUSH`/`F_UNLCK`), and blocking-lock
+//!   (`FUSE_SETLKW`) worker lanes prevent blocking locks from starving unlocks or normal I/O.
+
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 #[cfg(target_os = "linux")]
 use std::collections::HashSet;
+use std::ffi::CString;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-use std::ffi::CString;
-#[cfg(target_os = "linux")]
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 #[cfg(target_os = "linux")]
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 #[cfg(target_os = "linux")]
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-#[cfg(target_os = "linux")]
-use std::os::unix::ffi::OsStrExt;
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::FileExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 #[cfg(target_os = "linux")]
@@ -65,6 +81,8 @@ pub struct MountCounterEntry {
 
 pub const FUSE_KERNEL_VERSION: u32 = 7;
 pub const FUSE_KERNEL_MINOR_VERSION: u32 = 23;
+pub const NETFS_RENAME_NOREPLACE: u32 = 1;
+pub const NETFS_RENAME_EXCHANGE: u32 = 2;
 
 pub const FUSE_LOOKUP: u32 = 1;
 pub const FUSE_FORGET: u32 = 2;
@@ -572,6 +590,7 @@ pub enum NetFsReq {
     },
     Setattr {
         path: String,
+        incarnation_id: u64,
         fh: u64,
         valid: u32,
         size: u64,
@@ -598,29 +617,37 @@ pub enum NetFsReq {
     },
     Read {
         path: String,
+        incarnation_id: u64,
         fh: u64,
+        expected_ino: u64,
         offset: u64,
         size: u32,
     },
     Write {
         path: String,
+        incarnation_id: u64,
         fh: u64,
+        expected_ino: u64,
         offset: u64,
         open_flags: u32,
         data: Vec<u8>,
     },
     Release {
+        incarnation_id: u64,
         fh: u64,
         owner: u64,
     },
     Flush {
         path: String,
+        incarnation_id: u64,
         fh: u64,
         owner: u64,
     },
     Fsync {
         path: String,
+        incarnation_id: u64,
         fh: u64,
+        expected_ino: u64,
         datasync: bool,
     },
     Mkdir {
@@ -673,6 +700,43 @@ pub enum NetFsReq {
     },
 }
 
+impl NetFsReq {
+    /// Whether the server should memoize this mutating request's response by `(client_id, req_id)`
+    /// within the active server incarnation so a dropped reply never re-executes the mutation.
+    pub fn is_cacheable_mutation(&self) -> bool {
+        match self {
+            NetFsReq::Open { flags, .. } => (*flags as i32 & libc::O_TRUNC) != 0,
+            NetFsReq::Setattr { .. }
+            | NetFsReq::Create { .. }
+            | NetFsReq::Write { .. }
+            | NetFsReq::Mkdir { .. }
+            | NetFsReq::Unlink { .. }
+            | NetFsReq::Rmdir { .. }
+            | NetFsReq::Rename { .. }
+            | NetFsReq::Symlink { .. }
+            | NetFsReq::Link { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Whether re-sending this request to a *different* server incarnation after it was already
+    /// transmitted on the wire has an ambiguous completion outcome and must fail with `EIO`.
+    pub fn is_non_idempotent_across_restart(&self) -> bool {
+        match self {
+            NetFsReq::Open { flags, .. } => (*flags as i32 & libc::O_TRUNC) != 0,
+            NetFsReq::Write { open_flags, .. } => (*open_flags as i32 & libc::O_APPEND) != 0,
+            NetFsReq::Create { flags, .. } => (*flags as i32 & libc::O_EXCL) != 0,
+            NetFsReq::Mkdir { .. }
+            | NetFsReq::Unlink { .. }
+            | NetFsReq::Rmdir { .. }
+            | NetFsReq::Rename { .. }
+            | NetFsReq::Symlink { .. }
+            | NetFsReq::Link { .. } => true,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetFsResp {
     Ok,
@@ -685,6 +749,7 @@ pub enum NetFsResp {
     Text(String),
     Statfs(WireStatfs),
     Lock(WireLock),
+    HelloAck { incarnation_id: u64 },
 }
 
 struct WireEnc {
@@ -827,6 +892,7 @@ pub fn encode_req(req: &NetFsReq) -> Vec<u8> {
         }
         NetFsReq::Setattr {
             path,
+            incarnation_id,
             fh,
             valid,
             size,
@@ -840,6 +906,7 @@ pub fn encode_req(req: &NetFsReq) -> Vec<u8> {
         } => {
             e.u8(3);
             e.str(path);
+            e.u64(*incarnation_id);
             e.u64(*fh);
             e.u32(*valid);
             e.u64(*size);
@@ -867,36 +934,44 @@ pub fn encode_req(req: &NetFsReq) -> Vec<u8> {
             e.u32(*mode);
             e.u32(*flags);
         }
-        NetFsReq::Read { path, fh, offset, size } => {
+        NetFsReq::Read { path, incarnation_id, fh, expected_ino, offset, size } => {
             e.u8(7);
             e.str(path);
+            e.u64(*incarnation_id);
             e.u64(*fh);
+            e.u64(*expected_ino);
             e.u64(*offset);
             e.u32(*size);
         }
-        NetFsReq::Write { path, fh, offset, open_flags, data } => {
+        NetFsReq::Write { path, incarnation_id, fh, expected_ino, offset, open_flags, data } => {
             e.u8(8);
             e.str(path);
+            e.u64(*incarnation_id);
             e.u64(*fh);
+            e.u64(*expected_ino);
             e.u64(*offset);
             e.u32(*open_flags);
             e.bytes(data);
         }
-        NetFsReq::Release { fh, owner } => {
+        NetFsReq::Release { incarnation_id, fh, owner } => {
             e.u8(9);
+            e.u64(*incarnation_id);
             e.u64(*fh);
             e.u64(*owner);
         }
-        NetFsReq::Flush { path, fh, owner } => {
+        NetFsReq::Flush { path, incarnation_id, fh, owner } => {
             e.u8(10);
             e.str(path);
+            e.u64(*incarnation_id);
             e.u64(*fh);
             e.u64(*owner);
         }
-        NetFsReq::Fsync { path, fh, datasync } => {
+        NetFsReq::Fsync { path, incarnation_id, fh, expected_ino, datasync } => {
             e.u8(11);
             e.str(path);
+            e.u64(*incarnation_id);
             e.u64(*fh);
+            e.u64(*expected_ino);
             e.u8(u8::from(*datasync));
         }
         NetFsReq::Mkdir { parent, name, mode } => {
@@ -970,6 +1045,7 @@ pub fn decode_req(buf: &[u8]) -> Res<NetFsReq> {
         2 => Ok(NetFsReq::Lookup { parent: d.str()?, name: d.str()? }),
         3 => Ok(NetFsReq::Setattr {
             path: d.str()?,
+            incarnation_id: d.u64()?,
             fh: d.u64()?,
             valid: d.u32()?,
             size: d.u64()?,
@@ -991,20 +1067,35 @@ pub fn decode_req(buf: &[u8]) -> Res<NetFsReq> {
         }),
         7 => Ok(NetFsReq::Read {
             path: d.str()?,
+            incarnation_id: d.u64()?,
             fh: d.u64()?,
+            expected_ino: d.u64()?,
             offset: d.u64()?,
             size: d.u32()?,
         }),
         8 => Ok(NetFsReq::Write {
             path: d.str()?,
+            incarnation_id: d.u64()?,
             fh: d.u64()?,
+            expected_ino: d.u64()?,
             offset: d.u64()?,
             open_flags: d.u32()?,
             data: d.bytes()?,
         }),
-        9 => Ok(NetFsReq::Release { fh: d.u64()?, owner: d.u64()? }),
-        10 => Ok(NetFsReq::Flush { path: d.str()?, fh: d.u64()?, owner: d.u64()? }),
-        11 => Ok(NetFsReq::Fsync { path: d.str()?, fh: d.u64()?, datasync: d.u8()? != 0 }),
+        9 => Ok(NetFsReq::Release { incarnation_id: d.u64()?, fh: d.u64()?, owner: d.u64()? }),
+        10 => Ok(NetFsReq::Flush {
+            path: d.str()?,
+            incarnation_id: d.u64()?,
+            fh: d.u64()?,
+            owner: d.u64()?,
+        }),
+        11 => Ok(NetFsReq::Fsync {
+            path: d.str()?,
+            incarnation_id: d.u64()?,
+            fh: d.u64()?,
+            expected_ino: d.u64()?,
+            datasync: d.u8()? != 0,
+        }),
         12 => Ok(NetFsReq::Mkdir { parent: d.str()?, name: d.str()?, mode: d.u32()? }),
         13 => Ok(NetFsReq::Unlink { parent: d.str()?, name: d.str()? }),
         14 => Ok(NetFsReq::Rmdir { parent: d.str()?, name: d.str()? }),
@@ -1088,8 +1179,31 @@ pub fn encode_resp(resp: &NetFsResp) -> Vec<u8> {
             e.u8(9);
             e.lock(l);
         }
+        NetFsResp::HelloAck { incarnation_id } => {
+            e.u8(10);
+            e.u64(*incarnation_id);
+        }
     }
     e.buf
+}
+
+/// Encode a request together with its monotonic logical `req_id` for server-side replay deduplication.
+pub fn encode_req_envelope(req_id: u64, req: &NetFsReq) -> Vec<u8> {
+    let body = encode_req(req);
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(&req_id.to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Decode a `(req_id, NetFsReq)` request envelope produced by [`encode_req_envelope`].
+pub fn decode_req_envelope(buf: &[u8]) -> Res<(u64, NetFsReq)> {
+    if buf.len() < 9 {
+        return Err("truncated netfs request envelope".into());
+    }
+    let req_id = u64::from_le_bytes(buf[..8].try_into().unwrap());
+    let req = decode_req(&buf[8..])?;
+    Ok((req_id, req))
 }
 
 pub fn decode_resp(buf: &[u8]) -> Res<NetFsResp> {
@@ -1128,6 +1242,7 @@ pub fn decode_resp(buf: &[u8]) -> Res<NetFsResp> {
             frsize: d.u32()?,
         })),
         9 => Ok(NetFsResp::Lock(d.lock()?)),
+        10 => Ok(NetFsResp::HelloAck { incarnation_id: d.u64()? }),
         op => Err(format!("unknown netfs resp tag {op}")),
     }
 }
@@ -1137,6 +1252,86 @@ pub fn write_frame<W: Write>(w: &mut W, payload: &[u8]) -> io::Result<()> {
     w.write_all(&len.to_le_bytes())?;
     w.write_all(payload)?;
     Ok(())
+}
+
+/// Stateful length-prefixed frame reader that preserves partial header and payload bytes
+/// across `WouldBlock`, `TimedOut`, and `Interrupted` socket reads without desynchronizing.
+#[derive(Debug, Default)]
+pub struct FrameReader {
+    hdr: [u8; 4],
+    hdr_off: usize,
+    body: Vec<u8>,
+    body_off: usize,
+}
+
+impl FrameReader {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Advance the frame state machine from `r`.
+    /// Returns `Ok(Some(frame))` when complete, `Ok(None)` when a read timed out / would block
+    /// mid-frame or at idle (preserving all bytes already received), or `Err` on EOF/protocol error.
+    pub fn try_read_frame<R: Read>(&mut self, r: &mut R) -> io::Result<Option<Vec<u8>>> {
+        while self.hdr_off < 4 {
+            match r.read(&mut self.hdr[self.hdr_off..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "netfs peer closed connection",
+                    ));
+                }
+                Ok(n) => self.hdr_off += n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if self.body.is_empty() {
+            let len = u32::from_le_bytes(self.hdr) as usize;
+            if len == 0 || len > MAX_RPC_FRAME_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid netfs frame length {len}"),
+                ));
+            }
+            self.body = vec![0u8; len];
+            self.body_off = 0;
+        }
+        while self.body_off < self.body.len() {
+            match r.read(&mut self.body[self.body_off..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "netfs peer closed mid-frame",
+                    ));
+                }
+                Ok(n) => self.body_off += n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.hdr_off = 0;
+        self.body_off = 0;
+        Ok(Some(std::mem::take(&mut self.body)))
+    }
 }
 
 pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
@@ -1152,6 +1347,61 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)?;
     Ok(buf)
+}
+
+/// Bounded per-client FIFO deduplication cache for mutating RPCs within a single server incarnation.
+#[derive(Debug, Default)]
+pub struct ReplayCache {
+    client_order: VecDeque<u64>,
+    per_client: HashMap<u64, (VecDeque<u64>, HashMap<u64, NetFsResp>)>,
+}
+
+const MAX_REPLAY_PER_CLIENT: usize = 256;
+const MAX_REPLAY_CLIENTS: usize = 512;
+
+impl ReplayCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, client_id: u64, req_id: u64) -> Option<NetFsResp> {
+        if req_id == 0 {
+            return None;
+        }
+        self.per_client
+            .get(&client_id)
+            .and_then(|(_, map)| map.get(&req_id).cloned())
+    }
+
+    pub fn insert(&mut self, client_id: u64, req_id: u64, resp: NetFsResp) {
+        if req_id == 0 {
+            return;
+        }
+        if !self.per_client.contains_key(&client_id) {
+            if self.client_order.len() >= MAX_REPLAY_CLIENTS {
+                if let Some(oldest_client) = self.client_order.pop_front() {
+                    self.per_client.remove(&oldest_client);
+                }
+            }
+            self.client_order.push_back(client_id);
+        }
+        let (order, map) = self.per_client.entry(client_id).or_default();
+        if map.contains_key(&req_id) {
+            return;
+        }
+        if order.len() >= MAX_REPLAY_PER_CLIENT {
+            if let Some(oldest) = order.pop_front() {
+                map.remove(&oldest);
+            }
+        }
+        order.push_back(req_id);
+        map.insert(req_id, resp);
+    }
+
+    pub fn clear_client(&mut self, client_id: u64) {
+        self.per_client.remove(&client_id);
+        self.client_order.retain(|&c| c != client_id);
+    }
 }
 
 // ---------------------------------------------------------------- Path Confinement & Inode Table
@@ -1172,12 +1422,10 @@ pub fn join_rel_path(parent: &str, name: &str) -> Result<String, i32> {
     }
 }
 
-/// Resolve a clean relative path safely inside canonical `root_canon`.
-/// Verifies every intermediate parent stays inside `root_canon` (blocking symlink escapes),
-/// while NOT following a final-component symlink itself (so lstat/unlink/readlink/rename work).
-pub fn resolve_confined_path(root_canon: &Path, rel: &str) -> Result<PathBuf, i32> {
+/// Split a clean export-relative path into validated components (`""` -> empty vec).
+pub fn split_rel_path(rel: &str) -> Result<Vec<&str>, i32> {
     if rel.is_empty() {
-        return Ok(root_canon.to_path_buf());
+        return Ok(Vec::new());
     }
     if rel.starts_with('/') || rel.ends_with('/') || rel.contains('\0') {
         return Err(libc::EINVAL);
@@ -1186,20 +1434,95 @@ pub fn resolve_confined_path(root_canon: &Path, rel: &str) -> Result<PathBuf, i3
     for &c in &comps {
         validate_name_component(c)?;
     }
-    let mut cur = root_canon.to_path_buf();
-    for (idx, comp) in comps.iter().enumerate() {
-        cur.push(comp);
-        let is_last = idx + 1 == comps.len();
-        if !is_last {
-            // Intermediate directory must resolve strictly within root_canon.
-            let canon = std::fs::canonicalize(&cur).map_err(io_errno)?;
-            if !canon.starts_with(root_canon) {
-                return Err(libc::EACCES);
-            }
-            cur = canon;
+    Ok(comps)
+}
+
+/// Directory file descriptor reference — either borrowed `root_fd` or an owned stepped child dir FD.
+pub enum DirRef {
+    Borrowed(RawFd),
+    Owned(OwnedFd),
+}
+
+impl DirRef {
+    pub fn as_raw_fd(&self) -> RawFd {
+        match self {
+            DirRef::Borrowed(fd) => *fd,
+            DirRef::Owned(fd) => fd.as_raw_fd(),
         }
     }
+}
+
+/// Pin an export directory root as a directory FD (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`).
+pub fn open_export_root(path: &Path) -> Result<OwnedFd, i32> {
+    let c = CString::new(path.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        Err(io_errno(io::Error::last_os_error()))
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+/// Walk zero or more validated directory components starting at `root_fd`, refusing every symlink
+/// component via `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
+pub fn open_dir_confined(root_fd: RawFd, comps: &[&str]) -> Result<DirRef, i32> {
+    let mut cur = DirRef::Borrowed(root_fd);
+    for &comp in comps {
+        validate_name_component(comp)?;
+        let c = CString::new(comp).map_err(|_| libc::EINVAL)?;
+        let next_fd = unsafe {
+            libc::openat(
+                cur.as_raw_fd(),
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_fd < 0 {
+            return Err(io_errno(io::Error::last_os_error()));
+        }
+        cur = DirRef::Owned(unsafe { OwnedFd::from_raw_fd(next_fd) });
+    }
     Ok(cur)
+}
+
+/// Resolve a non-empty export-relative path to its symlink-free parent directory FD and leaf name.
+pub fn resolve_parent_and_leaf<'a>(root_fd: RawFd, rel: &'a str) -> Result<(DirRef, &'a str), i32> {
+    let comps = split_rel_path(rel)?;
+    let Some((&leaf, parent_comps)) = comps.split_last() else {
+        return Err(libc::EINVAL);
+    };
+    let parent_dir = open_dir_confined(root_fd, parent_comps)?;
+    Ok((parent_dir, leaf))
+}
+
+/// Open a regular leaf file inside `root_fd` with `O_NOFOLLOW | O_CLOEXEC`, refusing symlinks at
+/// every intermediate component AND at the final leaf itself.
+pub fn open_confined_file(
+    root_fd: RawFd,
+    rel: &str,
+    oflags: i32,
+    mode: u32,
+) -> Result<OwnedFd, i32> {
+    let (parent_dir, leaf) = resolve_parent_and_leaf(root_fd, rel)?;
+    let c_leaf = CString::new(leaf).map_err(|_| libc::EINVAL)?;
+    let fd = unsafe {
+        libc::openat(
+            parent_dir.as_raw_fd(),
+            c_leaf.as_ptr(),
+            oflags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            (mode & 0o777) as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        Err(io_errno(io::Error::last_os_error()))
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
 }
 
 fn io_errno(e: io::Error) -> i32 {
@@ -1305,6 +1628,46 @@ impl InodeTable {
             }
         }
     }
+
+    /// Atomically exchange two paths and all cached descendants under both subtrees (`RENAME_EXCHANGE`).
+    pub fn exchange_paths(&mut self, a_path: &str, b_path: &str) {
+        if a_path == b_path {
+            return;
+        }
+        let a_prefix = format!("{a_path}/");
+        let b_prefix = format!("{b_path}/");
+        let affected: Vec<(u64, String)> = self
+            .id_to_path
+            .iter()
+            .filter_map(|(&id, (p, _))| {
+                if p == a_path {
+                    Some((id, b_path.to_string()))
+                } else if let Some(rest) = p.strip_prefix(&a_prefix) {
+                    Some((id, format!("{b_path}/{rest}")))
+                } else if p == b_path {
+                    Some((id, a_path.to_string()))
+                } else if let Some(rest) = p.strip_prefix(&b_prefix) {
+                    Some((id, format!("{a_path}/{rest}")))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        for (id, _) in &affected {
+            if let Some((old_p, _)) = self.id_to_path.get(id) {
+                if self.path_to_id.get(old_p).copied() == Some(*id) {
+                    self.path_to_id.remove(old_p);
+                }
+            }
+        }
+        for (id, new_p) in affected {
+            if let Some((slot, _)) = self.id_to_path.get_mut(&id) {
+                *slot = new_p.clone();
+                self.path_to_id.insert(new_p, id);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- Server Advisory Lock Table
@@ -1380,6 +1743,21 @@ impl LockTable {
         shutdown: &AtomicBool,
         deadline: Option<Instant>,
     ) -> Result<(), i32> {
+        self.setlk_cancellable(path, conn_id, owner, req, sleep, shutdown, deadline, || false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn setlk_cancellable(
+        &self,
+        path: &str,
+        conn_id: u64,
+        owner: u64,
+        req: WireLock,
+        sleep: bool,
+        shutdown: &AtomicBool,
+        deadline: Option<Instant>,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<(), i32> {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if req.typ == libc::F_UNLCK as u32 {
             if let Some(entries) = map.get_mut(path) {
@@ -1421,7 +1799,7 @@ impl LockTable {
             if !sleep {
                 return Err(libc::EAGAIN);
             }
-            if shutdown.load(Ordering::Acquire) {
+            if shutdown.load(Ordering::Acquire) || cancelled() {
                 return Err(libc::EINTR);
             }
             if let Some(dl) = deadline {
@@ -1747,6 +2125,7 @@ pub mod linux {
 
     struct MountClientConfig {
         client_id: u64,
+        next_req_id: AtomicU64,
         server_addr: SocketAddrV4,
         mode: MountMode,
         timeout: Duration,
@@ -1754,9 +2133,16 @@ pub mod linux {
         read_only: bool,
     }
 
+    struct WorkerConn {
+        stream: TcpStream,
+        incarnation_id: u64,
+    }
+
     struct OpenHandle {
         path: String,
+        incarnation_id: u64,
         srv_fh: u64,
+        srv_ino: u64,
         open_flags: u32,
     }
 
@@ -1814,26 +2200,33 @@ pub mod linux {
             let cfg = Arc::new(cfg);
 
             let num_workers = 4usize;
+            let num_lock_workers = 4usize;
             let (work_tx, work_rx) = sync_channel::<Vec<u8>>(64);
             let work_rx = Arc::new(Mutex::new(work_rx));
+            let (ctrl_tx, ctrl_rx) = sync_channel::<Vec<u8>>(64);
+            let ctrl_rx = Arc::new(Mutex::new(ctrl_rx));
+            let (lock_tx, lock_rx) = sync_channel::<Vec<u8>>(64);
+            let lock_rx = Arc::new(Mutex::new(lock_rx));
 
-            let mut worker_jhs = Vec::with_capacity(num_workers);
-            for wi in 0..num_workers {
+            let mut worker_jhs = Vec::with_capacity(num_workers + 1 + num_lock_workers);
+            let spawn_lane = |name: String,
+                              rx: Arc<Mutex<Receiver<Vec<u8>>>>,
+                              jhs: &mut Vec<JoinHandle<()>>|
+             -> Res<()> {
                 let net_dup = dup_cloexec(client_net_fd.as_raw_fd())?;
-                let rx = Arc::clone(&work_rx);
                 let fuse_slot_w = Arc::clone(&fuse_slot);
                 let state_w = Arc::clone(&state);
                 let cfg_w = Arc::clone(&cfg);
                 let shutdown_w = Arc::clone(&shutdown);
                 let counters_w = Arc::clone(&counters);
                 let jh = std::thread::Builder::new()
-                    .name(format!("netfs-w{wi}"))
+                    .name(name)
                     .spawn(move || {
                         if setns_or_err(net_dup.as_raw_fd(), libc::CLONE_NEWNET, "netfs-client").is_err() {
                             return;
                         }
                         drop(net_dup);
-                        let mut conn: Option<TcpStream> = None;
+                        let mut conn: Option<WorkerConn> = None;
                         loop {
                             let req_buf = {
                                 let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
@@ -1857,7 +2250,16 @@ pub mod linux {
                         }
                     })
                     .map_err(|e| format!("spawn netfs worker: {e}"))?;
-                worker_jhs.push(jh);
+                jhs.push(jh);
+                Ok(())
+            };
+
+            for wi in 0..num_workers {
+                spawn_lane(format!("netfs-w{wi}"), Arc::clone(&work_rx), &mut worker_jhs)?;
+            }
+            spawn_lane("netfs-ctrl".into(), Arc::clone(&ctrl_rx), &mut worker_jhs)?;
+            for li in 0..num_lock_workers {
+                spawn_lane(format!("netfs-lk{li}"), Arc::clone(&lock_rx), &mut worker_jhs)?;
             }
             drop(client_net_fd);
 
@@ -1868,7 +2270,16 @@ pub mod linux {
             let reader_jh = std::thread::Builder::new()
                 .name("netfs-fuse".into())
                 .spawn(move || {
-                    fuse_reader_loop(wake_raw, fuse_slot_r, state_r, cfg_r, shutdown_r, work_tx);
+                    fuse_reader_loop(
+                        wake_raw,
+                        fuse_slot_r,
+                        state_r,
+                        cfg_r,
+                        shutdown_r,
+                        work_tx,
+                        ctrl_tx,
+                        lock_tx,
+                    );
                 })
                 .map_err(|e| format!("spawn netfs reader: {e}"))?;
 
@@ -1910,6 +2321,7 @@ pub mod linux {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fuse_reader_loop(
         wake_raw: RawFd,
         fuse_slot: Arc<Mutex<Option<OwnedFd>>>,
@@ -1917,6 +2329,8 @@ pub mod linux {
         cfg: Arc<MountClientConfig>,
         shutdown: Arc<AtomicBool>,
         work_tx: SyncSender<Vec<u8>>,
+        ctrl_tx: SyncSender<Vec<u8>>,
+        lock_tx: SyncSender<Vec<u8>>,
     ) {
         let fuse_raw = match fuse_slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             Some(f) => f.as_raw_fd(),
@@ -2029,7 +2443,36 @@ pub mod linux {
                 _ => {}
             }
 
-            if work_tx.send(buf[..n].to_vec()).is_err() {
+            // Route release/flush/unlock to the dedicated non-blocking control lane, blocking locks
+            // to the dedicated lock pool, and regular filesystem ops to the data pool so blocking
+            // lock waiters can never starve unlocks or normal I/O.
+            let target_tx = match hdr.opcode {
+                FUSE_RELEASE | FUSE_FLUSH => &ctrl_tx,
+                FUSE_SETLK => {
+                    if let Some((lk, _)) = read_struct::<FuseLkIn>(body) {
+                        if lk.lk.typ == libc::F_UNLCK as u32 {
+                            &ctrl_tx
+                        } else {
+                            &work_tx
+                        }
+                    } else {
+                        &ctrl_tx
+                    }
+                }
+                FUSE_SETLKW => {
+                    if let Some((lk, _)) = read_struct::<FuseLkIn>(body) {
+                        if lk.lk.typ == libc::F_UNLCK as u32 {
+                            &ctrl_tx
+                        } else {
+                            &lock_tx
+                        }
+                    } else {
+                        &lock_tx
+                    }
+                }
+                _ => &work_tx,
+            };
+            if target_tx.send(buf[..n].to_vec()).is_err() {
                 break;
             }
         }
@@ -2062,17 +2505,19 @@ pub mod linux {
     }
 
     fn rpc_call(
-        conn: &mut Option<TcpStream>,
+        conn: &mut Option<WorkerConn>,
         req: &NetFsReq,
         unique: u64,
         state: &Arc<Mutex<ClientMountState>>,
         cfg: &MountClientConfig,
         shutdown: &AtomicBool,
         counters: &MountCounters,
-    ) -> Result<NetFsResp, i32> {
-        let payload = encode_req(req);
+    ) -> Result<(NetFsResp, u64), i32> {
+        let req_id = cfg.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let payload = encode_req_envelope(req_id, req);
         let start = Instant::now();
         let mut backoff_ms = 50u64;
+        let mut sent_incarnation: Option<u64> = None;
 
         loop {
             if shutdown.load(Ordering::Acquire) {
@@ -2102,7 +2547,7 @@ pub mod linux {
                         let _ = s.set_nodelay(true);
                         let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
                         let _ = s.set_write_timeout(Some(Duration::from_millis(200)));
-                        let hello = encode_req(&NetFsReq::Hello { client_id: cfg.client_id });
+                        let hello = encode_req_envelope(0, &NetFsReq::Hello { client_id: cfg.client_id });
                         let h_start = Instant::now();
                         let h_res = write_frame_interruptible(
                             &mut s,
@@ -2118,7 +2563,17 @@ pub mod linux {
                             read_frame_interruptible(&mut s, unique, state, cfg, start, h_start, shutdown)
                         });
                         match h_res {
-                            Ok(_) => *conn = Some(s),
+                            Ok(raw_ack) => match decode_resp(&raw_ack) {
+                                Ok(NetFsResp::HelloAck { incarnation_id }) => {
+                                    *conn = Some(WorkerConn { stream: s, incarnation_id });
+                                }
+                                _ => {
+                                    counters.reconnects_total.fetch_add(1, Ordering::Relaxed);
+                                    sleep_interruptible(backoff_ms, unique, state, shutdown);
+                                    backoff_ms = (backoff_ms * 2).min(400);
+                                    continue;
+                                }
+                            },
                             Err(RpcIoErr::Interrupted) => return Err(libc::EINTR),
                             Err(RpcIoErr::Shutdown) => return Err(libc::ENOTCONN),
                             Err(RpcIoErr::SoftTimeout) => {
@@ -2150,18 +2605,30 @@ pub mod linux {
                 }
             }
 
+            let cur_inc = conn.as_ref().unwrap().incarnation_id;
+            // If a non-idempotent mutation was already transmitted to a previous server incarnation
+            // whose reply was lost before the server restarted, its outcome is genuinely ambiguous:
+            // fail loudly with EIO instead of silently duplicating an append or failing a rename.
+            if let Some(prev_inc) = sent_incarnation {
+                if prev_inc != cur_inc && req.is_non_idempotent_across_restart() {
+                    counters.errors_total.fetch_add(1, Ordering::Relaxed);
+                    return Err(libc::EIO);
+                }
+            }
+
             let attempt_start = Instant::now();
+            sent_incarnation = Some(cur_inc);
             let res = {
-                let s = conn.as_mut().unwrap();
-                write_frame_interruptible(s, &payload, unique, state, cfg, start, attempt_start, shutdown)
+                let wc = conn.as_mut().unwrap();
+                write_frame_interruptible(&mut wc.stream, &payload, unique, state, cfg, start, attempt_start, shutdown)
                     .and_then(|()| {
-                        read_frame_interruptible(s, unique, state, cfg, start, attempt_start, shutdown)
+                        read_frame_interruptible(&mut wc.stream, unique, state, cfg, start, attempt_start, shutdown)
                     })
             };
 
             match res {
                 Ok(raw) => match decode_resp(&raw) {
-                    Ok(resp) => return Ok(resp),
+                    Ok(resp) => return Ok((resp, cur_inc)),
                     Err(_) => {
                         *conn = None;
                         counters.reconnects_total.fetch_add(1, Ordering::Relaxed);
@@ -2323,7 +2790,7 @@ pub mod linux {
 
     fn handle_fuse_request(
         raw: &[u8],
-        conn: &mut Option<TcpStream>,
+        conn: &mut Option<WorkerConn>,
         fuse_slot: &Arc<Mutex<Option<OwnedFd>>>,
         state: &Arc<Mutex<ClientMountState>>,
         cfg: &MountClientConfig,
@@ -2349,14 +2816,16 @@ pub mod linux {
                 .ok_or(libc::ESTALE)
         };
 
+        let mut call = |req: &NetFsReq| rpc_call(conn, req, hdr.unique, state, cfg, shutdown, counters);
+
         match hdr.opcode {
             FUSE_GETATTR => {
                 let path = match path_of(hdr.nodeid) {
                     Ok(p) => p,
                     Err(e) => return reply_err(e),
                 };
-                match rpc_call(conn, &NetFsReq::Getattr { path }, hdr.unique, state, cfg, shutdown, counters) {
-                    Ok(NetFsResp::Attr(a)) => {
+                match call(&NetFsReq::Getattr { path }) {
+                    Ok((NetFsResp::Attr(a), _)) => {
                         let out = FuseAttrOut {
                             attr_valid: ttl,
                             attr_valid_nsec: 0,
@@ -2365,8 +2834,7 @@ pub mod linux {
                         };
                         fuse_reply(fuse_slot, hdr.unique, 0, as_bytes(&out));
                     }
-                    Ok(NetFsResp::Err(e)) => reply_err(e),
-                    Err(e) => reply_err(e),
+                    Ok((NetFsResp::Err(e), _)) | Err(e) => reply_err(e),
                     _ => reply_err(libc::EIO),
                 }
             }
@@ -2382,16 +2850,8 @@ pub mod linux {
                     Ok(p) => p,
                     Err(e) => return reply_err(e),
                 };
-                match rpc_call(
-                    conn,
-                    &NetFsReq::Lookup { parent, name: name.to_string() },
-                    hdr.unique,
-                    state,
-                    cfg,
-                    shutdown,
-                    counters,
-                ) {
-                    Ok(NetFsResp::Attr(a)) => {
+                match call(&NetFsReq::Lookup { parent, name: name.to_string() }) {
+                    Ok((NetFsResp::Attr(a), _)) => {
                         let nid = state.lock().unwrap_or_else(|e| e.into_inner()).inodes.lookup_or_insert(child_path);
                         let out = FuseEntryOut {
                             nodeid: nid,
@@ -2404,8 +2864,7 @@ pub mod linux {
                         };
                         fuse_reply(fuse_slot, hdr.unique, 0, as_bytes(&out));
                     }
-                    Ok(NetFsResp::Err(e)) => reply_err(e),
-                    Err(e) => reply_err(e),
+                    Ok((NetFsResp::Err(e), _)) | Err(e) => reply_err(e),
                     _ => reply_err(libc::EIO),
                 }
             }
@@ -2420,19 +2879,20 @@ pub mod linux {
                     Ok(p) => p,
                     Err(e) => return reply_err(e),
                 };
-                let srv_fh = if (sa.valid & FATTR_FH) != 0 {
+                let (incarnation_id, srv_fh) = if (sa.valid & FATTR_FH) != 0 {
                     state
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .files
                         .get(&sa.fh)
-                        .map(|h| h.srv_fh)
-                        .unwrap_or(0)
+                        .map(|h| (h.incarnation_id, h.srv_fh))
+                        .unwrap_or((0, 0))
                 } else {
-                    0
+                    (0, 0)
                 };
                 let req = NetFsReq::Setattr {
                     path,
+                    incarnation_id,
                     fh: srv_fh,
                     valid: sa.valid,
                     size: sa.size,
@@ -2444,8 +2904,8 @@ pub mod linux {
                     mtime: sa.mtime as i64,
                     mtime_nsec: sa.mtimensec,
                 };
-                match rpc_call(conn, &req, hdr.unique, state, cfg, shutdown, counters) {
-                    Ok(NetFsResp::Attr(a)) => {
+                match call(&req) {
+                    Ok((NetFsResp::Attr(a), _)) => {
                         let out = FuseAttrOut {
                             attr_valid: ttl,
                             attr_valid_nsec: 0,
@@ -2454,8 +2914,7 @@ pub mod linux {
                         };
                         fuse_reply(fuse_slot, hdr.unique, 0, as_bytes(&out));
                     }
-                    Ok(NetFsResp::Err(e)) => reply_err(e),
-                    Err(e) => reply_err(e),
+                    Ok((NetFsResp::Err(e), _)) | Err(e) => reply_err(e),
                     _ => reply_err(libc::EIO),
                 }
             }
@@ -2464,16 +2923,15 @@ pub mod linux {
                     Ok(p) => p,
                     Err(e) => return reply_err(e),
                 };
-                match rpc_call(conn, &NetFsReq::Readdir { path: path.clone() }, hdr.unique, state, cfg, shutdown, counters) {
-                    Ok(NetFsResp::Dirents(list)) => {
+                match call(&NetFsReq::Readdir { path: path.clone() }) {
+                    Ok((NetFsResp::Dirents(list), _)) => {
                         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                         let fh = st.alloc_fh();
                         st.dirs.insert(fh, (path, list));
                         let out = FuseOpenOut { fh, open_flags: 0, backing_id: 0 };
                         fuse_reply(fuse_slot, hdr.unique, 0, as_bytes(&out));
                     }
-                    Ok(NetFsResp::Err(e)) => reply_err(e),
-                    Err(e) => reply_err(e),
+                    Ok((NetFsResp::Err(e), _)) | Err(e) => reply_err(e),
                     _ => reply_err(libc::EIO),
                 }
             }
@@ -2492,14 +2950,13 @@ pub mod linux {
                     let Some(path) = path else {
                         return reply_err(libc::ESTALE);
                     };
-                    match rpc_call(conn, &NetFsReq::Readdir { path: path.clone() }, hdr.unique, state, cfg, shutdown, counters) {
-                        Ok(NetFsResp::Dirents(list)) => {
+                    match call(&NetFsReq::Readdir { path: path.clone() }) {
+                        Ok((NetFsResp::Dirents(list), _)) => {
                             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                             st.dirs.insert(ri.fh, (path, list.clone()));
                             list
                         }
-                        Ok(NetFsResp::Err(e)) => return reply_err(e),
-                        Err(e) => return reply_err(e),
+                        Ok((NetFsResp::Err(e), _)) | Err(e) => return reply_err(e),
                         _ => return reply_err(libc::EIO),
                     }
                 } else {
@@ -2532,25 +2989,25 @@ pub mod linux {
                     Ok(p) => p,
                     Err(e) => return reply_err(e),
                 };
-                match rpc_call(
-                    conn,
-                    &NetFsReq::Open { path: path.clone(), flags: oi.flags },
-                    hdr.unique,
-                    state,
-                    cfg,
-                    shutdown,
-                    counters,
-                ) {
-                    Ok(NetFsResp::Opened { fh: srv_fh, .. }) => {
+                match call(&NetFsReq::Open { path: path.clone(), flags: oi.flags }) {
+                    Ok((NetFsResp::Opened { fh: srv_fh, attr }, inc)) => {
                         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                         let fh = st.alloc_fh();
-                        st.files.insert(fh, OpenHandle { path, srv_fh, open_flags: oi.flags });
+                        st.files.insert(
+                            fh,
+                            OpenHandle {
+                                path,
+                                incarnation_id: inc,
+                                srv_fh,
+                                srv_ino: attr.ino,
+                                open_flags: oi.flags,
+                            },
+                        );
                         let open_flags = if cfg.cache == MountCache::None { FOPEN_DIRECT_IO } else { 0 };
                         let out = FuseOpenOut { fh, open_flags, backing_id: 0 };
                         fuse_reply(fuse_slot, hdr.unique, 0, as_bytes(&out));
                     }
-                    Ok(NetFsResp::Err(e)) => reply_err(e),
-                    Err(e) => reply_err(e),
+                    Ok((NetFsResp::Err(e), _)) | Err(e) => reply_err(e),
                     _ => reply_err(libc::EIO),
                 }
             }
@@ -2573,25 +3030,26 @@ pub mod linux {
                     Err(e) => return reply_err(e),
                 };
                 let mode = ci.mode & !ci.umask;
-                match rpc_call(
-                    conn,
-                    &NetFsReq::Create {
-                        parent,
-                        name: name.to_string(),
-                        mode,
-                        flags: ci.flags,
-                    },
-                    hdr.unique,
-                    state,
-                    cfg,
-                    shutdown,
-                    counters,
-                ) {
-                    Ok(NetFsResp::Opened { fh: srv_fh, attr }) => {
+                match call(&NetFsReq::Create {
+                    parent,
+                    name: name.to_string(),
+                    mode,
+                    flags: ci.flags,
+                }) {
+                    Ok((NetFsResp::Opened { fh: srv_fh, attr }, inc)) => {
                         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                         let nid = st.inodes.lookup_or_insert(child_path.clone());
                         let fh = st.alloc_fh();
-                        st.files.insert(fh, OpenHandle { path: child_path, srv_fh, open_flags: ci.flags });
+                        st.files.insert(
+                            fh,
+                            OpenHandle {
+                                path: child_path,
+                                incarnation_id: inc,
+                                srv_fh,
+                                srv_ino: attr.ino,
+                                open_flags: ci.flags,
+                            },
+                        );
                         let entry = FuseEntryOut {
                             nodeid: nid,
                             generation: 1,
@@ -2610,8 +3068,7 @@ pub mod linux {
                         combined.extend_from_slice(as_bytes(&open_out));
                         fuse_reply(fuse_slot, hdr.unique, 0, &combined);
                     }
-                    Ok(NetFsResp::Err(e)) => reply_err(e),
-                    Err(e) => reply_err(e),
+                    Ok((NetFsResp::Err(e), _)) | Err(e) => reply_err(e),
                     _ => reply_err(libc::EIO),
                 }
             }
@@ -2619,31 +3076,29 @@ pub mod linux {
                 let Some((ri, _)) = read_struct::<FuseReadIn>(body) else {
                     return reply_err(libc::EINVAL);
                 };
-                let (path, srv_fh) = {
+                let (path, incarnation_id, srv_fh, expected_ino) = {
                     let st = state.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(h) = st.files.get(&ri.fh) {
-                        (h.path.clone(), h.srv_fh)
+                        (h.path.clone(), h.incarnation_id, h.srv_fh, h.srv_ino)
                     } else if let Some(p) = st.inodes.path_of(hdr.nodeid) {
-                        (p, 0)
+                        (p, 0, 0, 0)
                     } else {
                         return reply_err(libc::ESTALE);
                     }
                 };
-                match rpc_call(
-                    conn,
-                    &NetFsReq::Read { path, fh: srv_fh, offset: ri.offset, size: ri.size },
-                    hdr.unique,
-                    state,
-                    cfg,
-                    shutdown,
-                    counters,
-                ) {
-                    Ok(NetFsResp::Bytes(b)) => {
+                match call(&NetFsReq::Read {
+                    path,
+                    incarnation_id,
+                    fh: srv_fh,
+                    expected_ino,
+                    offset: ri.offset,
+                    size: ri.size,
+                }) {
+                    Ok((NetFsResp::Bytes(b), _)) => {
                         counters.bytes_read.fetch_add(b.len() as u64, Ordering::Relaxed);
                         fuse_reply(fuse_slot, hdr.unique, 0, &b);
                     }
-                    Ok(NetFsResp::Err(e)) => reply_err(e),
-                    Err(e) => reply_err(e),
+                    Ok((NetFsResp::Err(e), _)) | Err(e) => reply_err(e),
                     _ => reply_err(libc::EIO),
                 }
             }
@@ -2655,38 +3110,31 @@ pub mod linux {
                     return reply_err(libc::EINVAL);
                 };
                 let sz = (wi.size as usize).min(data.len());
-                let (path, srv_fh, open_flags) = {
+                let (path, incarnation_id, srv_fh, expected_ino, open_flags) = {
                     let st = state.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(h) = st.files.get(&wi.fh) {
-                        (h.path.clone(), h.srv_fh, h.open_flags)
+                        (h.path.clone(), h.incarnation_id, h.srv_fh, h.srv_ino, h.open_flags)
                     } else if let Some(p) = st.inodes.path_of(hdr.nodeid) {
-                        (p, 0, wi.flags)
+                        (p, 0, 0, 0, wi.flags)
                     } else {
                         return reply_err(libc::ESTALE);
                     }
                 };
-                match rpc_call(
-                    conn,
-                    &NetFsReq::Write {
-                        path,
-                        fh: srv_fh,
-                        offset: wi.offset,
-                        open_flags,
-                        data: data[..sz].to_vec(),
-                    },
-                    hdr.unique,
-                    state,
-                    cfg,
-                    shutdown,
-                    counters,
-                ) {
-                    Ok(NetFsResp::Written(n)) => {
+                match call(&NetFsReq::Write {
+                    path,
+                    incarnation_id,
+                    fh: srv_fh,
+                    expected_ino,
+                    offset: wi.offset,
+                    open_flags,
+                    data: data[..sz].to_vec(),
+                }) {
+                    Ok((NetFsResp::Written(n), _)) => {
                         counters.bytes_written.fetch_add(n as u64, Ordering::Relaxed);
                         let out = FuseWriteOut { size: n, padding: 0 };
                         fuse_reply(fuse_slot, hdr.unique, 0, as_bytes(&out));
                     }
-                    Ok(NetFsResp::Err(e)) => reply_err(e),
-                    Err(e) => reply_err(e),
+                    Ok((NetFsResp::Err(e), _)) | Err(e) => reply_err(e),
                     _ => reply_err(libc::EIO),
                 }
             }
@@ -2694,49 +3142,40 @@ pub mod linux {
                 let Some((rel, _)) = read_struct::<FuseReleaseIn>(body) else {
                     return reply_err(libc::EINVAL);
                 };
-                let srv_fh = state
+                let (incarnation_id, srv_fh) = state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .files
                     .remove(&rel.fh)
-                    .map(|h| h.srv_fh)
-                    .unwrap_or(0);
-                // Best-effort server release (never stall close indefinitely in soft mode).
-                let _ = rpc_call(
-                    conn,
-                    &NetFsReq::Release { fh: srv_fh, owner: rel.lock_owner },
-                    hdr.unique,
-                    state,
-                    cfg,
-                    shutdown,
-                    counters,
-                );
+                    .map(|h| (h.incarnation_id, h.srv_fh))
+                    .unwrap_or((0, 0));
+                let _ = call(&NetFsReq::Release {
+                    incarnation_id,
+                    fh: srv_fh,
+                    owner: rel.lock_owner,
+                });
                 fuse_reply(fuse_slot, hdr.unique, 0, &[]);
             }
             FUSE_FLUSH => {
                 let Some((fl, _)) = read_struct::<FuseFlushIn>(body) else {
                     return reply_err(libc::EINVAL);
                 };
-                let (path, srv_fh) = {
+                let (path, incarnation_id, srv_fh) = {
                     let st = state.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(h) = st.files.get(&fl.fh) {
-                        (h.path.clone(), h.srv_fh)
+                        (h.path.clone(), h.incarnation_id, h.srv_fh)
                     } else {
-                        (st.inodes.path_of(hdr.nodeid).unwrap_or_default(), 0)
+                        (st.inodes.path_of(hdr.nodeid).unwrap_or_default(), 0, 0)
                     }
                 };
-                match rpc_call(
-                    conn,
-                    &NetFsReq::Flush { path, fh: srv_fh, owner: fl.lock_owner },
-                    hdr.unique,
-                    state,
-                    cfg,
-                    shutdown,
-                    counters,
-                ) {
-                    Ok(NetFsResp::Ok) => fuse_reply(fuse_slot, hdr.unique, 0, &[]),
-                    Ok(NetFsResp::Err(e)) => reply_err(e),
-                    Err(e) => reply_err(e),
+                match call(&NetFsReq::Flush {
+                    path,
+                    incarnation_id,
+                    fh: srv_fh,
+                    owner: fl.lock_owner,
+                }) {
+                    Ok((NetFsResp::Ok, _)) => fuse_reply(fuse_slot, hdr.unique, 0, &[]),
+                    Ok((NetFsResp::Err(e), _)) | Err(e) => reply_err(e),
                     _ => reply_err(libc::EIO),
                 }
             }
@@ -2744,30 +3183,27 @@ pub mod linux {
                 let Some((fs, _)) = read_struct::<FuseFsyncIn>(body) else {
                     return reply_err(libc::EINVAL);
                 };
-                let (path, srv_fh) = {
+                let (path, incarnation_id, srv_fh, expected_ino) = {
                     let st = state.lock().unwrap_or_else(|e| e.into_inner());
                     if hdr.opcode == FUSE_FSYNC {
                         if let Some(h) = st.files.get(&fs.fh) {
-                            (h.path.clone(), h.srv_fh)
+                            (h.path.clone(), h.incarnation_id, h.srv_fh, h.srv_ino)
                         } else {
-                            (st.inodes.path_of(hdr.nodeid).unwrap_or_default(), 0)
+                            (st.inodes.path_of(hdr.nodeid).unwrap_or_default(), 0, 0, 0)
                         }
                     } else {
-                        (st.inodes.path_of(hdr.nodeid).unwrap_or_default(), 0)
+                        (st.inodes.path_of(hdr.nodeid).unwrap_or_default(), 0, 0, 0)
                     }
                 };
-                match rpc_call(
-                    conn,
-                    &NetFsReq::Fsync { path, fh: srv_fh, datasync: (fs.fsync_flags & 1) != 0 },
-                    hdr.unique,
-                    state,
-                    cfg,
-                    shutdown,
-                    counters,
-                ) {
-                    Ok(NetFsResp::Ok) => fuse_reply(fuse_slot, hdr.unique, 0, &[]),
-                    Ok(NetFsResp::Err(e)) => reply_err(e),
-                    Err(e) => reply_err(e),
+                match call(&NetFsReq::Fsync {
+                    path,
+                    incarnation_id,
+                    fh: srv_fh,
+                    expected_ino,
+                    datasync: (fs.fsync_flags & 1) != 0,
+                }) {
+                    Ok((NetFsResp::Ok, _)) => fuse_reply(fuse_slot, hdr.unique, 0, &[]),
+                    Ok((NetFsResp::Err(e), _)) | Err(e) => reply_err(e),
                     _ => reply_err(libc::EIO),
                 }
             }
@@ -2789,16 +3225,8 @@ pub mod linux {
                     Ok(p) => p,
                     Err(e) => return reply_err(e),
                 };
-                match rpc_call(
-                    conn,
-                    &NetFsReq::Mkdir { parent, name: name.to_string(), mode: mi.mode & !mi.umask },
-                    hdr.unique,
-                    state,
-                    cfg,
-                    shutdown,
-                    counters,
-                ) {
-                    Ok(NetFsResp::Attr(a)) => {
+                match call(&NetFsReq::Mkdir { parent, name: name.to_string(), mode: mi.mode & !mi.umask }) {
+                    Ok((NetFsResp::Attr(a), _)) => {
                         let nid = state.lock().unwrap_or_else(|e| e.into_inner()).inodes.lookup_or_insert(child_path);
                         let out = FuseEntryOut {
                             nodeid: nid,
@@ -2811,8 +3239,7 @@ pub mod linux {
                         };
                         fuse_reply(fuse_slot, hdr.unique, 0, as_bytes(&out));
                     }
-                    Ok(NetFsResp::Err(e)) => reply_err(e),
-                    Err(e) => reply_err(e),
+                    Ok((NetFsResp::Err(e), _)) | Err(e) => reply_err(e),
                     _ => reply_err(libc::EIO),
                 }
             }
@@ -2827,18 +3254,9 @@ pub mod linux {
                     Ok(p) => p,
                     Err(e) => return reply_err(e),
                 };
-                match rpc_call(
-                    conn,
-                    &NetFsReq::Unlink { parent, name: name.to_string() },
-                    hdr.unique,
-                    state,
-                    cfg,
-                    shutdown,
-                    counters,
-                ) {
-                    Ok(NetFsResp::Ok) => fuse_reply(fuse_slot, hdr.unique, 0, &[]),
-                    Ok(NetFsResp::Err(e)) => reply_err(e),
-                    Err(e) => reply_err(e),
+                match call(&NetFsReq::Unlink { parent, name: name.to_string() }) {
+                    Ok((NetFsResp::Ok, _)) => fuse_reply(fuse_slot, hdr.unique, 0, &[]),
+                    Ok((NetFsResp::Err(e), _)) | Err(e) => reply_err(e),
                     _ => reply_err(libc::EIO),
                 }
             }
@@ -2853,18 +3271,9 @@ pub mod linux {
                     Ok(p) => p,
                     Err(e) => return reply_err(e),
                 };
-                match rpc_call(
-                    conn,
-                    &NetFsReq::Rmdir { parent, name: name.to_string() },
-                    hdr.unique,
-                    state,
-                    cfg,
-                    shutdown,
-                    counters,
-                ) {
-                    Ok(NetFsResp::Ok) => fuse_reply(fuse_slot, hdr.unique, 0, &[]),
-                    Ok(NetFsResp::Err(e)) => reply_err(e),
-                    Err(e) => reply_err(e),
+                match call(&NetFsReq::Rmdir { parent, name: name.to_string() }) {
+                    Ok((NetFsResp::Ok, _)) => fuse_reply(fuse_slot, hdr.unique, 0, &[]),
+                    Ok((NetFsResp::Err(e), _)) | Err(e) => reply_err(e),
                     _ => reply_err(libc::EIO),
                 }
             }
@@ -2883,6 +3292,9 @@ pub mod linux {
                     };
                     (ri.newdir, ri.flags, r)
                 };
+                if flags != 0 && flags != NETFS_RENAME_NOREPLACE && flags != NETFS_RENAME_EXCHANGE {
+                    return reply_err(libc::EINVAL);
+                }
                 let Some((old_name, rest2)) = cstr_from_slice(rest) else {
                     return reply_err(libc::EINVAL);
                 };
@@ -2905,27 +3317,23 @@ pub mod linux {
                     Ok(p) => p,
                     Err(e) => return reply_err(e),
                 };
-                match rpc_call(
-                    conn,
-                    &NetFsReq::Rename {
-                        old_parent,
-                        old_name: old_name.to_string(),
-                        new_parent,
-                        new_name: new_name.to_string(),
-                        flags,
-                    },
-                    hdr.unique,
-                    state,
-                    cfg,
-                    shutdown,
-                    counters,
-                ) {
-                    Ok(NetFsResp::Ok) => {
-                        state.lock().unwrap_or_else(|e| e.into_inner()).inodes.rename_path(&old_full, &new_full);
+                match call(&NetFsReq::Rename {
+                    old_parent,
+                    old_name: old_name.to_string(),
+                    new_parent,
+                    new_name: new_name.to_string(),
+                    flags,
+                }) {
+                    Ok((NetFsResp::Ok, _)) => {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        if flags == NETFS_RENAME_EXCHANGE {
+                            st.inodes.exchange_paths(&old_full, &new_full);
+                        } else {
+                            st.inodes.rename_path(&old_full, &new_full);
+                        }
                         fuse_reply(fuse_slot, hdr.unique, 0, &[]);
                     }
-                    Ok(NetFsResp::Err(e)) => reply_err(e),
-                    Err(e) => reply_err(e),
+                    Ok((NetFsResp::Err(e), _)) | Err(e) => reply_err(e),
                     _ => reply_err(libc::EIO),
                 }
             }
@@ -2947,20 +3355,12 @@ pub mod linux {
                     Ok(p) => p,
                     Err(e) => return reply_err(e),
                 };
-                match rpc_call(
-                    conn,
-                    &NetFsReq::Symlink {
-                        parent,
-                        name: name.to_string(),
-                        target: target.to_string(),
-                    },
-                    hdr.unique,
-                    state,
-                    cfg,
-                    shutdown,
-                    counters,
-                ) {
-                    Ok(NetFsResp::Attr(a)) => {
+                match call(&NetFsReq::Symlink {
+                    parent,
+                    name: name.to_string(),
+                    target: target.to_string(),
+                }) {
+                    Ok((NetFsResp::Attr(a), _)) => {
                         let nid = state.lock().unwrap_or_else(|e| e.into_inner()).inodes.lookup_or_insert(child_path);
                         let out = FuseEntryOut {
                             nodeid: nid,
@@ -2973,8 +3373,7 @@ pub mod linux {
                         };
                         fuse_reply(fuse_slot, hdr.unique, 0, as_bytes(&out));
                     }
-                    Ok(NetFsResp::Err(e)) => reply_err(e),
-                    Err(e) => reply_err(e),
+                    Ok((NetFsResp::Err(e), _)) | Err(e) => reply_err(e),
                     _ => reply_err(libc::EIO),
                 }
             }
@@ -2983,10 +3382,9 @@ pub mod linux {
                     Ok(p) => p,
                     Err(e) => return reply_err(e),
                 };
-                match rpc_call(conn, &NetFsReq::Readlink { path }, hdr.unique, state, cfg, shutdown, counters) {
-                    Ok(NetFsResp::Text(t)) => fuse_reply(fuse_slot, hdr.unique, 0, t.as_bytes()),
-                    Ok(NetFsResp::Err(e)) => reply_err(e),
-                    Err(e) => reply_err(e),
+                match call(&NetFsReq::Readlink { path }) {
+                    Ok((NetFsResp::Text(t), _)) => fuse_reply(fuse_slot, hdr.unique, 0, t.as_bytes()),
+                    Ok((NetFsResp::Err(e), _)) | Err(e) => reply_err(e),
                     _ => reply_err(libc::EIO),
                 }
             }
@@ -3012,20 +3410,12 @@ pub mod linux {
                     Ok(p) => p,
                     Err(e) => return reply_err(e),
                 };
-                match rpc_call(
-                    conn,
-                    &NetFsReq::Link {
-                        old_path,
-                        new_parent,
-                        new_name: new_name.to_string(),
-                    },
-                    hdr.unique,
-                    state,
-                    cfg,
-                    shutdown,
-                    counters,
-                ) {
-                    Ok(NetFsResp::Attr(a)) => {
+                match call(&NetFsReq::Link {
+                    old_path,
+                    new_parent,
+                    new_name: new_name.to_string(),
+                }) {
+                    Ok((NetFsResp::Attr(a), _)) => {
                         let nid = state.lock().unwrap_or_else(|e| e.into_inner()).inodes.lookup_or_insert(child_path);
                         let out = FuseEntryOut {
                             nodeid: nid,
@@ -3038,13 +3428,12 @@ pub mod linux {
                         };
                         fuse_reply(fuse_slot, hdr.unique, 0, as_bytes(&out));
                     }
-                    Ok(NetFsResp::Err(e)) => reply_err(e),
-                    Err(e) => reply_err(e),
+                    Ok((NetFsResp::Err(e), _)) | Err(e) => reply_err(e),
                     _ => reply_err(libc::EIO),
                 }
             }
-            FUSE_STATFS => match rpc_call(conn, &NetFsReq::Statfs, hdr.unique, state, cfg, shutdown, counters) {
-                Ok(NetFsResp::Statfs(s)) => {
+            FUSE_STATFS => match call(&NetFsReq::Statfs) {
+                Ok((NetFsResp::Statfs(s), _)) => {
                     let out = FuseKstatfs {
                         blocks: s.blocks,
                         bfree: s.bfree,
@@ -3059,20 +3448,17 @@ pub mod linux {
                     };
                     fuse_reply(fuse_slot, hdr.unique, 0, as_bytes(&out));
                 }
-                Ok(NetFsResp::Err(e)) => reply_err(e),
-                Err(e) => reply_err(e),
+                Ok((NetFsResp::Err(e), _)) | Err(e) => reply_err(e),
                 _ => reply_err(libc::EIO),
             },
             FUSE_ACCESS => {
-                // Allow access when path exists (RO enforced on write ops / MS_RDONLY).
                 let path = match path_of(hdr.nodeid) {
                     Ok(p) => p,
                     Err(e) => return reply_err(e),
                 };
-                match rpc_call(conn, &NetFsReq::Getattr { path }, hdr.unique, state, cfg, shutdown, counters) {
-                    Ok(NetFsResp::Attr(_)) => fuse_reply(fuse_slot, hdr.unique, 0, &[]),
-                    Ok(NetFsResp::Err(e)) => reply_err(e),
-                    Err(e) => reply_err(e),
+                match call(&NetFsReq::Getattr { path }) {
+                    Ok((NetFsResp::Attr(_), _)) => fuse_reply(fuse_slot, hdr.unique, 0, &[]),
+                    Ok((NetFsResp::Err(e), _)) | Err(e) => reply_err(e),
                     _ => reply_err(libc::EIO),
                 }
             }
@@ -3084,25 +3470,17 @@ pub mod linux {
                     Ok(p) => p,
                     Err(e) => return reply_err(e),
                 };
-                match rpc_call(
-                    conn,
-                    &NetFsReq::Getlk {
-                        path,
-                        owner: lk.owner,
-                        lock: WireLock {
-                            start: lk.lk.start,
-                            end: lk.lk.end,
-                            typ: lk.lk.typ,
-                            pid: lk.lk.pid,
-                        },
+                match call(&NetFsReq::Getlk {
+                    path,
+                    owner: lk.owner,
+                    lock: WireLock {
+                        start: lk.lk.start,
+                        end: lk.lk.end,
+                        typ: lk.lk.typ,
+                        pid: lk.lk.pid,
                     },
-                    hdr.unique,
-                    state,
-                    cfg,
-                    shutdown,
-                    counters,
-                ) {
-                    Ok(NetFsResp::Lock(l)) => {
+                }) {
+                    Ok((NetFsResp::Lock(l), _)) => {
                         let out = FuseLkOut {
                             lk: FuseFileLock {
                                 start: l.start,
@@ -3113,8 +3491,7 @@ pub mod linux {
                         };
                         fuse_reply(fuse_slot, hdr.unique, 0, as_bytes(&out));
                     }
-                    Ok(NetFsResp::Err(e)) => reply_err(e),
-                    Err(e) => reply_err(e),
+                    Ok((NetFsResp::Err(e), _)) | Err(e) => reply_err(e),
                     _ => reply_err(libc::EIO),
                 }
             }
@@ -3126,28 +3503,19 @@ pub mod linux {
                     Ok(p) => p,
                     Err(e) => return reply_err(e),
                 };
-                match rpc_call(
-                    conn,
-                    &NetFsReq::Setlk {
-                        path,
-                        owner: lk.owner,
-                        lock: WireLock {
-                            start: lk.lk.start,
-                            end: lk.lk.end,
-                            typ: lk.lk.typ,
-                            pid: lk.lk.pid,
-                        },
-                        sleep: hdr.opcode == FUSE_SETLKW,
+                match call(&NetFsReq::Setlk {
+                    path,
+                    owner: lk.owner,
+                    lock: WireLock {
+                        start: lk.lk.start,
+                        end: lk.lk.end,
+                        typ: lk.lk.typ,
+                        pid: lk.lk.pid,
                     },
-                    hdr.unique,
-                    state,
-                    cfg,
-                    shutdown,
-                    counters,
-                ) {
-                    Ok(NetFsResp::Ok) => fuse_reply(fuse_slot, hdr.unique, 0, &[]),
-                    Ok(NetFsResp::Err(e)) => reply_err(e),
-                    Err(e) => reply_err(e),
+                    sleep: hdr.opcode == FUSE_SETLKW,
+                }) {
+                    Ok((NetFsResp::Ok, _)) => fuse_reply(fuse_slot, hdr.unique, 0, &[]),
+                    Ok((NetFsResp::Err(e), _)) | Err(e) => reply_err(e),
                     _ => reply_err(libc::EIO),
                 }
             }
@@ -3174,7 +3542,7 @@ pub mod linux {
             Arc::clone(&self.counters)
         }
 
-        pub fn start_machine_mounts(
+        pub(crate) fn start_machine_mounts(
             &mut self,
             mid: usize,
             machine_name: &str,
@@ -3208,6 +3576,7 @@ pub mod linux {
                 };
                 let cfg = MountClientConfig {
                     client_id: NEXT_MOUNT_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
+                    next_req_id: AtomicU64::new(1),
                     server_addr,
                     mode: ms.mode,
                     timeout: Duration::from_nanos(ms.timeout_ns),
@@ -3259,48 +3628,93 @@ pub mod linux {
         no_cgroup: bool,
     }
 
+    struct OpenFileEntry {
+        file: Arc<File>,
+        client_id: u64,
+    }
+
     struct ServerState {
-        root_canon: PathBuf,
+        root_fd: OwnedFd,
+        incarnation_id: u64,
         read_only: bool,
         next_fh: AtomicU64,
-        open_files: Mutex<HashMap<u64, Arc<File>>>,
+        open_files: Mutex<HashMap<u64, OpenFileEntry>>,
         locks: LockTable,
+        replay: Mutex<ReplayCache>,
         client_conns: Mutex<HashMap<u64, usize>>,
         shutdown: AtomicBool,
     }
 
     impl ServerState {
-        fn new(root_canon: PathBuf, read_only: bool) -> Self {
+        fn new(root_fd: OwnedFd, incarnation_id: u64, read_only: bool) -> Self {
             Self {
-                root_canon,
+                root_fd,
+                incarnation_id,
                 read_only,
                 next_fh: AtomicU64::new(1),
                 open_files: Mutex::new(HashMap::new()),
                 locks: LockTable::new(),
+                replay: Mutex::new(ReplayCache::new()),
                 client_conns: Mutex::new(HashMap::new()),
                 shutdown: AtomicBool::new(false),
             }
         }
     }
 
-    fn meta_to_attr(m: &std::fs::Metadata) -> WireAttr {
+    fn generate_incarnation_id() -> u64 {
+        let mut buf = [0u8; 8];
+        if let Ok(mut f) = File::open("/dev/urandom") {
+            if f.read_exact(&mut buf).is_ok() {
+                let id = u64::from_le_bytes(buf);
+                if id != 0 {
+                    return id;
+                }
+            }
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1);
+        let pid = std::process::id() as u64;
+        let id = nanos ^ pid.rotate_left(32);
+        if id == 0 { 1 } else { id }
+    }
+
+    fn stat_to_attr(st: &libc::stat) -> WireAttr {
         WireAttr {
-            ino: m.ino(),
-            size: m.size(),
-            blocks: m.blocks(),
-            atime: m.atime(),
-            atime_nsec: m.atime_nsec() as u32,
-            mtime: m.mtime(),
-            mtime_nsec: m.mtime_nsec() as u32,
-            ctime: m.ctime(),
-            ctime_nsec: m.ctime_nsec() as u32,
-            mode: m.mode(),
-            nlink: m.nlink() as u32,
+            ino: st.st_ino,
+            size: st.st_size as u64,
+            blocks: st.st_blocks as u64,
+            atime: st.st_atime,
+            atime_nsec: st.st_atime_nsec as u32,
+            mtime: st.st_mtime,
+            mtime_nsec: st.st_mtime_nsec as u32,
+            ctime: st.st_ctime,
+            ctime_nsec: st.st_ctime_nsec as u32,
+            mode: st.st_mode,
+            nlink: st.st_nlink as u32,
             uid: 0,
             gid: 0,
-            rdev: m.rdev() as u32,
-            blksize: m.blksize() as u32,
+            rdev: st.st_rdev as u32,
+            blksize: st.st_blksize as u32,
         }
+    }
+
+    fn fstat_attr(fd: RawFd) -> Result<WireAttr, i32> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return Err(io_errno(io::Error::last_os_error()));
+        }
+        Ok(stat_to_attr(&st))
+    }
+
+    fn fstatat_attr(dir_fd: RawFd, leaf: &str) -> Result<WireAttr, i32> {
+        let c_leaf = CString::new(leaf).map_err(|_| libc::EINVAL)?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(dir_fd, c_leaf.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            return Err(io_errno(io::Error::last_os_error()));
+        }
+        Ok(stat_to_attr(&st))
     }
 
     fn mode_to_dt(mode: u32) -> u32 {
@@ -3316,22 +3730,229 @@ pub mod linux {
         }
     }
 
-    fn handle_server_req(st: &ServerState, conn_id: u64, conn_fhs: &mut Vec<u64>, req: NetFsReq) -> NetFsResp {
+    fn chmod_confined(dir_fd: RawFd, leaf: &str, mode: u32) -> Result<(), i32> {
+        let c_leaf = CString::new(leaf).map_err(|_| libc::EINVAL)?;
+        let pfd_raw = unsafe {
+            libc::openat(
+                dir_fd,
+                c_leaf.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if pfd_raw < 0 {
+            return Err(io_errno(io::Error::last_os_error()));
+        }
+        let pfd = unsafe { OwnedFd::from_raw_fd(pfd_raw) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(pfd.as_raw_fd(), &mut st) } != 0 {
+            return Err(io_errno(io::Error::last_os_error()));
+        }
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+            return Err(libc::EOPNOTSUPP);
+        }
+        let proc_path =
+            CString::new(format!("/proc/self/fd/{}", pfd.as_raw_fd())).map_err(|_| libc::EINVAL)?;
+        if unsafe { libc::chmod(proc_path.as_ptr(), (mode & 0o7777) as libc::mode_t) } != 0 {
+            return Err(io_errno(io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
+    fn readdir_confined(dir_fd: RawFd) -> Result<Vec<WireDirent>, i32> {
+        let mut dst: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(dir_fd, &mut dst) } != 0 {
+            return Err(io_errno(io::Error::last_os_error()));
+        }
+        if (dst.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err(libc::ENOTDIR);
+        }
+        let dot = CString::new(".").unwrap();
+        let dup_fd = unsafe {
+            libc::openat(
+                dir_fd,
+                dot.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if dup_fd < 0 {
+            return Err(io_errno(io::Error::last_os_error()));
+        }
+        let dirp = unsafe { libc::fdopendir(dup_fd) };
+        if dirp.is_null() {
+            let e = io_errno(io::Error::last_os_error());
+            unsafe { libc::close(dup_fd) };
+            return Err(e);
+        }
+        let mut entries = vec![
+            WireDirent {
+                ino: dst.st_ino,
+                typ: libc::DT_DIR as u32,
+                name: ".".into(),
+            },
+            WireDirent {
+                ino: dst.st_ino,
+                typ: libc::DT_DIR as u32,
+                name: "..".into(),
+            },
+        ];
+        let mut read_err = None;
+        loop {
+            unsafe { *libc::__errno_location() = 0 };
+            let ent = unsafe { libc::readdir(dirp) };
+            if ent.is_null() {
+                let err = unsafe { *libc::__errno_location() };
+                if err != 0 {
+                    read_err = Some(err);
+                }
+                break;
+            }
+            let c_name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+            let name_bytes = c_name.to_bytes();
+            if name_bytes == b"." || name_bytes == b".." {
+                continue;
+            }
+            let mut est: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::fstatat(
+                    dir_fd,
+                    c_name.as_ptr(),
+                    &mut est,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                let err = io_errno(io::Error::last_os_error());
+                if err == libc::ENOENT {
+                    continue;
+                }
+                read_err = Some(err);
+                break;
+            }
+            entries.push(WireDirent {
+                ino: est.st_ino,
+                typ: mode_to_dt(est.st_mode),
+                name: String::from_utf8_lossy(name_bytes).into_owned(),
+            });
+        }
+        unsafe { libc::closedir(dirp) };
+        if let Some(err) = read_err {
+            return Err(err);
+        }
+        Ok(entries)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_open_file(
+        st: &ServerState,
+        client_id: u64,
+        path: &str,
+        incarnation_id: u64,
+        fh: u64,
+        expected_ino: u64,
+        for_write: bool,
+        open_flags: u32,
+    ) -> Result<Arc<File>, i32> {
+        if fh != 0 && incarnation_id == st.incarnation_id {
+            let guard = st.open_files.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get(&fh) {
+                if entry.client_id != client_id {
+                    return Err(libc::EBADF);
+                }
+                return Ok(Arc::clone(&entry.file));
+            }
+            if expected_ino == 0 {
+                return Err(libc::ESTALE);
+            }
+        } else if fh != 0 {
+            // Handle came from a previous server incarnation: never look up `fh` in this
+            // incarnation's handle table. Only recover by path when the pinned inode matches.
+            if expected_ino == 0 {
+                return Err(libc::ESTALE);
+            }
+        }
+        let oflags = if for_write {
+            let mut f = libc::O_WRONLY;
+            if (open_flags as i32 & libc::O_APPEND) != 0 {
+                f |= libc::O_APPEND;
+            }
+            f
+        } else {
+            libc::O_RDONLY
+        };
+        let fd = open_confined_file(st.root_fd.as_raw_fd(), path, oflags, 0)?;
+        if expected_ino != 0 {
+            let attr = fstat_attr(fd.as_raw_fd())?;
+            if attr.ino != expected_ino {
+                return Err(libc::ESTALE);
+            }
+        }
+        Ok(Arc::new(File::from(fd)))
+    }
+
+    fn is_peer_disconnected(stream_fd: RawFd) -> bool {
+        let mut pfd = libc::pollfd {
+            fd: stream_fd,
+            events: libc::POLLIN | libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            return false;
+        }
+        if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLRDHUP)) != 0 {
+            return true;
+        }
+        if (pfd.revents & libc::POLLIN) != 0 {
+            let mut b = 0u8;
+            let n = unsafe {
+                libc::recv(
+                    stream_fd,
+                    (&mut b as *mut u8) as *mut libc::c_void,
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if n == 0 {
+                return true;
+            }
+            if n < 0 {
+                let e = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if e != libc::EAGAIN && e != libc::EWOULDBLOCK && e != libc::EINTR {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn handle_server_req(
+        st: &ServerState,
+        client_id: u64,
+        stream_fd: RawFd,
+        req: NetFsReq,
+    ) -> NetFsResp {
+        let root_fd = st.root_fd.as_raw_fd();
         let run = || -> Result<NetFsResp, i32> {
             match req {
                 NetFsReq::Getattr { path } => {
-                    let full = resolve_confined_path(&st.root_canon, &path)?;
-                    let md = std::fs::symlink_metadata(&full).map_err(io_errno)?;
-                    Ok(NetFsResp::Attr(meta_to_attr(&md)))
+                    let attr = if path.is_empty() {
+                        fstat_attr(root_fd)?
+                    } else {
+                        let (dir, leaf) = resolve_parent_and_leaf(root_fd, &path)?;
+                        fstatat_attr(dir.as_raw_fd(), leaf)?
+                    };
+                    Ok(NetFsResp::Attr(attr))
                 }
                 NetFsReq::Lookup { parent, name } => {
-                    let rel = join_rel_path(&parent, &name)?;
-                    let full = resolve_confined_path(&st.root_canon, &rel)?;
-                    let md = std::fs::symlink_metadata(&full).map_err(io_errno)?;
-                    Ok(NetFsResp::Attr(meta_to_attr(&md)))
+                    validate_name_component(&name)?;
+                    let comps = split_rel_path(&parent)?;
+                    let dir = open_dir_confined(root_fd, &comps)?;
+                    let attr = fstatat_attr(dir.as_raw_fd(), &name)?;
+                    Ok(NetFsResp::Attr(attr))
                 }
                 NetFsReq::Setattr {
                     path,
+                    incarnation_id,
                     fh,
                     valid,
                     size,
@@ -3346,68 +3967,100 @@ pub mod linux {
                     if st.read_only {
                         return Err(libc::EROFS);
                     }
-                    let full = resolve_confined_path(&st.root_canon, &path)?;
                     if (valid & FATTR_SIZE) != 0 {
-                        let f_opt = if fh != 0 {
-                            st.open_files.lock().unwrap_or_else(|e| e.into_inner()).get(&fh).cloned()
-                        } else {
-                            None
-                        };
-                        if let Some(f) = f_opt {
+                        if fh != 0 {
+                            if incarnation_id != st.incarnation_id {
+                                return Err(libc::ESTALE);
+                            }
+                            let f = {
+                                let guard = st.open_files.lock().unwrap_or_else(|e| e.into_inner());
+                                match guard.get(&fh) {
+                                    Some(entry) if entry.client_id == client_id => {
+                                        Arc::clone(&entry.file)
+                                    }
+                                    _ => return Err(libc::EBADF),
+                                }
+                            };
                             f.set_len(size).map_err(io_errno)?;
                         } else {
-                            let f = OpenOptions::new().write(true).open(&full).map_err(io_errno)?;
-                            f.set_len(size).map_err(io_errno)?;
+                            if path.is_empty() {
+                                return Err(libc::EISDIR);
+                            }
+                            let fd = open_confined_file(root_fd, &path, libc::O_WRONLY, 0)?;
+                            if unsafe { libc::ftruncate(fd.as_raw_fd(), size as libc::off_t) } != 0
+                            {
+                                return Err(io_errno(io::Error::last_os_error()));
+                            }
                         }
                     }
                     if (valid & FATTR_MODE) != 0 {
-                        std::fs::set_permissions(&full, std::fs::Permissions::from_mode(mode & 0o7777))
-                            .map_err(io_errno)?;
+                        if path.is_empty() {
+                            if unsafe {
+                                libc::fchmod(root_fd, (mode & 0o7777) as libc::mode_t)
+                            } != 0
+                            {
+                                return Err(io_errno(io::Error::last_os_error()));
+                            }
+                        } else {
+                            let (dir, leaf) = resolve_parent_and_leaf(root_fd, &path)?;
+                            chmod_confined(dir.as_raw_fd(), leaf, mode)?;
+                        }
                     }
-                    if (valid & (FATTR_ATIME | FATTR_MTIME | FATTR_ATIME_NOW | FATTR_MTIME_NOW)) != 0 {
+                    if (valid & (FATTR_ATIME | FATTR_MTIME | FATTR_ATIME_NOW | FATTR_MTIME_NOW)) != 0
+                    {
                         let at = if (valid & FATTR_ATIME_NOW) != 0 {
                             libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_NOW }
                         } else if (valid & FATTR_ATIME) != 0 {
-                            libc::timespec { tv_sec: atime as libc::time_t, tv_nsec: atime_nsec as libc::c_long }
+                            libc::timespec {
+                                tv_sec: atime as libc::time_t,
+                                tv_nsec: atime_nsec as libc::c_long,
+                            }
                         } else {
                             libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT }
                         };
                         let mt = if (valid & FATTR_MTIME_NOW) != 0 {
                             libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_NOW }
                         } else if (valid & FATTR_MTIME) != 0 {
-                            libc::timespec { tv_sec: mtime as libc::time_t, tv_nsec: mtime_nsec as libc::c_long }
+                            libc::timespec {
+                                tv_sec: mtime as libc::time_t,
+                                tv_nsec: mtime_nsec as libc::c_long,
+                            }
                         } else {
                             libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT }
                         };
                         let times = [at, mt];
-                        let c = CString::new(full.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
-                        if unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) }
-                            != 0
-                        {
-                            return Err(io_errno(io::Error::last_os_error()));
+                        if path.is_empty() {
+                            if unsafe { libc::futimens(root_fd, times.as_ptr()) } != 0 {
+                                return Err(io_errno(io::Error::last_os_error()));
+                            }
+                        } else {
+                            let (dir, leaf) = resolve_parent_and_leaf(root_fd, &path)?;
+                            let c_leaf = CString::new(leaf).map_err(|_| libc::EINVAL)?;
+                            if unsafe {
+                                libc::utimensat(
+                                    dir.as_raw_fd(),
+                                    c_leaf.as_ptr(),
+                                    times.as_ptr(),
+                                    libc::AT_SYMLINK_NOFOLLOW,
+                                )
+                            } != 0
+                            {
+                                return Err(io_errno(io::Error::last_os_error()));
+                            }
                         }
                     }
-                    let md = std::fs::symlink_metadata(&full).map_err(io_errno)?;
-                    Ok(NetFsResp::Attr(meta_to_attr(&md)))
+                    let attr = if path.is_empty() {
+                        fstat_attr(root_fd)?
+                    } else {
+                        let (dir, leaf) = resolve_parent_and_leaf(root_fd, &path)?;
+                        fstatat_attr(dir.as_raw_fd(), leaf)?
+                    };
+                    Ok(NetFsResp::Attr(attr))
                 }
                 NetFsReq::Readdir { path } => {
-                    let full = resolve_confined_path(&st.root_canon, &path)?;
-                    let md = std::fs::symlink_metadata(&full).map_err(io_errno)?;
-                    let mut entries = vec![
-                        WireDirent { ino: md.ino(), typ: libc::DT_DIR as u32, name: ".".into() },
-                        WireDirent { ino: md.ino(), typ: libc::DT_DIR as u32, name: "..".into() },
-                    ];
-                    let rd = std::fs::read_dir(&full).map_err(io_errno)?;
-                    for item in rd {
-                        let ent = item.map_err(io_errno)?;
-                        let name = ent.file_name().to_string_lossy().into_owned();
-                        let emd = std::fs::symlink_metadata(ent.path()).map_err(io_errno)?;
-                        entries.push(WireDirent {
-                            ino: emd.ino(),
-                            typ: mode_to_dt(emd.mode()),
-                            name,
-                        });
-                    }
+                    let comps = split_rel_path(&path)?;
+                    let dir = open_dir_confined(root_fd, &comps)?;
+                    let entries = readdir_confined(dir.as_raw_fd())?;
                     Ok(NetFsResp::Dirents(entries))
                 }
                 NetFsReq::Open { path, flags } => {
@@ -3417,108 +4070,138 @@ pub mod linux {
                     if st.read_only && (want_write || want_trunc) {
                         return Err(libc::EROFS);
                     }
-                    let full = resolve_confined_path(&st.root_canon, &path)?;
-                    let mut opts = OpenOptions::new();
-                    opts.read(acc == libc::O_RDONLY || acc == libc::O_RDWR)
-                        .write(want_write)
-                        .truncate(want_trunc)
-                        .append((flags as i32 & libc::O_APPEND) != 0);
-                    let f = opts.open(&full).map_err(io_errno)?;
-                    let md = f.metadata().map_err(io_errno)?;
+                    let mut oflags = acc;
+                    if want_trunc {
+                        oflags |= libc::O_TRUNC;
+                    }
+                    if (flags as i32 & libc::O_APPEND) != 0 {
+                        oflags |= libc::O_APPEND;
+                    }
+                    let fd = open_confined_file(root_fd, &path, oflags, 0)?;
+                    let attr = fstat_attr(fd.as_raw_fd())?;
+                    let f = Arc::new(File::from(fd));
                     let fh = st.next_fh.fetch_add(1, Ordering::Relaxed);
-                    st.open_files.lock().unwrap_or_else(|e| e.into_inner()).insert(fh, Arc::new(f));
-                    conn_fhs.push(fh);
-                    Ok(NetFsResp::Opened { fh, attr: meta_to_attr(&md) })
+                    st.open_files
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(fh, OpenFileEntry { file: f, client_id });
+                    Ok(NetFsResp::Opened { fh, attr })
                 }
                 NetFsReq::Create { parent, name, mode, flags } => {
                     if st.read_only {
                         return Err(libc::EROFS);
                     }
                     let rel = join_rel_path(&parent, &name)?;
-                    let full = resolve_confined_path(&st.root_canon, &rel)?;
                     let acc = (flags as i32) & libc::O_ACCMODE;
-                    let mut opts = OpenOptions::new();
-                    opts.read(acc == libc::O_RDONLY || acc == libc::O_RDWR)
-                        .write(acc == libc::O_WRONLY || acc == libc::O_RDWR || acc == libc::O_RDONLY)
-                        .create(true)
-                        .create_new((flags as i32 & libc::O_EXCL) != 0)
-                        .truncate((flags as i32 & libc::O_TRUNC) != 0)
-                        .append((flags as i32 & libc::O_APPEND) != 0)
-                        .mode(mode & 0o777);
-                    let f = opts.open(&full).map_err(io_errno)?;
-                    let md = f.metadata().map_err(io_errno)?;
+                    let rw_acc = if acc == libc::O_RDONLY {
+                        libc::O_RDWR
+                    } else {
+                        acc
+                    };
+                    let mut oflags = rw_acc | libc::O_CREAT;
+                    if (flags as i32 & libc::O_EXCL) != 0 {
+                        oflags |= libc::O_EXCL;
+                    }
+                    if (flags as i32 & libc::O_TRUNC) != 0 {
+                        oflags |= libc::O_TRUNC;
+                    }
+                    if (flags as i32 & libc::O_APPEND) != 0 {
+                        oflags |= libc::O_APPEND;
+                    }
+                    let fd = open_confined_file(root_fd, &rel, oflags, mode & 0o777)?;
+                    let attr = fstat_attr(fd.as_raw_fd())?;
+                    let f = Arc::new(File::from(fd));
                     let fh = st.next_fh.fetch_add(1, Ordering::Relaxed);
-                    st.open_files.lock().unwrap_or_else(|e| e.into_inner()).insert(fh, Arc::new(f));
-                    conn_fhs.push(fh);
-                    Ok(NetFsResp::Opened { fh, attr: meta_to_attr(&md) })
+                    st.open_files
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(fh, OpenFileEntry { file: f, client_id });
+                    Ok(NetFsResp::Opened { fh, attr })
                 }
-                NetFsReq::Read { path, fh, offset, size } => {
+                NetFsReq::Read {
+                    path,
+                    incarnation_id,
+                    fh,
+                    expected_ino,
+                    offset,
+                    size,
+                } => {
                     let want = (size as usize).min(FUSE_MAX_WRITE as usize);
-                    let f = {
-                        let guard = st.open_files.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.get(&fh).cloned()
-                    };
-                    let file_arc = match f {
-                        Some(f) => f,
-                        None => {
-                            // Transparent reconnect recovery after storage server restart.
-                            let full = resolve_confined_path(&st.root_canon, &path)?;
-                            Arc::new(File::open(&full).map_err(io_errno)?)
-                        }
-                    };
+                    let file_arc = resolve_open_file(
+                        st,
+                        client_id,
+                        &path,
+                        incarnation_id,
+                        fh,
+                        expected_ino,
+                        false,
+                        0,
+                    )?;
                     let mut buf = vec![0u8; want];
                     let n = file_arc.read_at(&mut buf, offset).map_err(io_errno)?;
                     buf.truncate(n);
                     Ok(NetFsResp::Bytes(buf))
                 }
-                NetFsReq::Write { path, fh, offset, open_flags, data } => {
+                NetFsReq::Write {
+                    path,
+                    incarnation_id,
+                    fh,
+                    expected_ino,
+                    offset,
+                    open_flags,
+                    data,
+                } => {
                     if st.read_only {
                         return Err(libc::EROFS);
                     }
-                    let f = {
-                        let guard = st.open_files.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.get(&fh).cloned()
-                    };
-                    let file_arc = match f {
-                        Some(f) => f,
-                        None => {
-                            let full = resolve_confined_path(&st.root_canon, &path)?;
-                            let mut opts = OpenOptions::new();
-                            opts.write(true).append((open_flags as i32 & libc::O_APPEND) != 0);
-                            Arc::new(opts.open(&full).map_err(io_errno)?)
-                        }
-                    };
+                    let file_arc = resolve_open_file(
+                        st,
+                        client_id,
+                        &path,
+                        incarnation_id,
+                        fh,
+                        expected_ino,
+                        true,
+                        open_flags,
+                    )?;
                     let n = file_arc.write_at(&data, offset).map_err(io_errno)?;
                     Ok(NetFsResp::Written(n as u32))
                 }
-                NetFsReq::Release { fh, owner } => {
-                    if fh != 0 {
-                        st.open_files.lock().unwrap_or_else(|e| e.into_inner()).remove(&fh);
-                        conn_fhs.retain(|&x| x != fh);
-                    }
-                    if owner != 0 {
-                        st.locks.release_owner(conn_id, owner);
-                    }
-                    Ok(NetFsResp::Ok)
-                }
-                NetFsReq::Flush { path: _, fh: _, owner } => {
-                    if owner != 0 {
-                        st.locks.release_owner(conn_id, owner);
-                    }
-                    Ok(NetFsResp::Ok)
-                }
-                NetFsReq::Fsync { path, fh, datasync } => {
-                    let f = {
-                        let guard = st.open_files.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.get(&fh).cloned()
-                    };
-                    let file_arc = match f {
-                        Some(f) => f,
-                        None => {
-                            let full = resolve_confined_path(&st.root_canon, &path)?;
-                            Arc::new(File::open(&full).map_err(io_errno)?)
+                NetFsReq::Release { incarnation_id, fh, owner } => {
+                    if fh != 0 && incarnation_id == st.incarnation_id {
+                        let mut guard = st.open_files.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.get(&fh).map(|e| e.client_id) == Some(client_id) {
+                            guard.remove(&fh);
                         }
-                    };
+                    }
+                    if owner != 0 {
+                        st.locks.release_owner(client_id, owner);
+                    }
+                    Ok(NetFsResp::Ok)
+                }
+                NetFsReq::Flush { path: _, incarnation_id: _, fh: _, owner } => {
+                    if owner != 0 {
+                        st.locks.release_owner(client_id, owner);
+                    }
+                    Ok(NetFsResp::Ok)
+                }
+                NetFsReq::Fsync {
+                    path,
+                    incarnation_id,
+                    fh,
+                    expected_ino,
+                    datasync,
+                } => {
+                    let file_arc = resolve_open_file(
+                        st,
+                        client_id,
+                        &path,
+                        incarnation_id,
+                        fh,
+                        expected_ino,
+                        false,
+                        0,
+                    )?;
                     if datasync {
                         file_arc.sync_data().map_err(io_errno)?;
                     } else {
@@ -3530,52 +4213,81 @@ pub mod linux {
                     if st.read_only {
                         return Err(libc::EROFS);
                     }
-                    let rel = join_rel_path(&parent, &name)?;
-                    let full = resolve_confined_path(&st.root_canon, &rel)?;
-                    let c = CString::new(full.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
-                    if unsafe { libc::mkdir(c.as_ptr(), (mode & 0o777) as libc::mode_t) } != 0 {
+                    validate_name_component(&name)?;
+                    let comps = split_rel_path(&parent)?;
+                    let dir = open_dir_confined(root_fd, &comps)?;
+                    let c_name = CString::new(name.as_str()).map_err(|_| libc::EINVAL)?;
+                    if unsafe {
+                        libc::mkdirat(dir.as_raw_fd(), c_name.as_ptr(), (mode & 0o777) as libc::mode_t)
+                    } != 0
+                    {
                         return Err(io_errno(io::Error::last_os_error()));
                     }
-                    let md = std::fs::symlink_metadata(&full).map_err(io_errno)?;
-                    Ok(NetFsResp::Attr(meta_to_attr(&md)))
+                    let attr = fstatat_attr(dir.as_raw_fd(), &name)?;
+                    Ok(NetFsResp::Attr(attr))
                 }
                 NetFsReq::Unlink { parent, name } => {
                     if st.read_only {
                         return Err(libc::EROFS);
                     }
-                    let rel = join_rel_path(&parent, &name)?;
-                    let full = resolve_confined_path(&st.root_canon, &rel)?;
-                    std::fs::remove_file(&full).map_err(io_errno)?;
+                    validate_name_component(&name)?;
+                    let comps = split_rel_path(&parent)?;
+                    let dir = open_dir_confined(root_fd, &comps)?;
+                    let c_name = CString::new(name.as_str()).map_err(|_| libc::EINVAL)?;
+                    if unsafe { libc::unlinkat(dir.as_raw_fd(), c_name.as_ptr(), 0) } != 0 {
+                        return Err(io_errno(io::Error::last_os_error()));
+                    }
                     Ok(NetFsResp::Ok)
                 }
                 NetFsReq::Rmdir { parent, name } => {
                     if st.read_only {
                         return Err(libc::EROFS);
                     }
-                    let rel = join_rel_path(&parent, &name)?;
-                    let full = resolve_confined_path(&st.root_canon, &rel)?;
-                    std::fs::remove_dir(&full).map_err(io_errno)?;
+                    validate_name_component(&name)?;
+                    let comps = split_rel_path(&parent)?;
+                    let dir = open_dir_confined(root_fd, &comps)?;
+                    let c_name = CString::new(name.as_str()).map_err(|_| libc::EINVAL)?;
+                    if unsafe {
+                        libc::unlinkat(dir.as_raw_fd(), c_name.as_ptr(), libc::AT_REMOVEDIR)
+                    } != 0
+                    {
+                        return Err(io_errno(io::Error::last_os_error()));
+                    }
                     Ok(NetFsResp::Ok)
                 }
                 NetFsReq::Rename { old_parent, old_name, new_parent, new_name, flags } => {
                     if st.read_only {
                         return Err(libc::EROFS);
                     }
-                    let old_rel = join_rel_path(&old_parent, &old_name)?;
-                    let new_rel = join_rel_path(&new_parent, &new_name)?;
-                    let old_full = resolve_confined_path(&st.root_canon, &old_rel)?;
-                    let new_full = resolve_confined_path(&st.root_canon, &new_rel)?;
+                    if flags != 0 && flags != NETFS_RENAME_NOREPLACE && flags != NETFS_RENAME_EXCHANGE
+                    {
+                        return Err(libc::EINVAL);
+                    }
+                    validate_name_component(&old_name)?;
+                    validate_name_component(&new_name)?;
+                    let old_dir = open_dir_confined(root_fd, &split_rel_path(&old_parent)?)?;
+                    let new_dir = open_dir_confined(root_fd, &split_rel_path(&new_parent)?)?;
+                    let c_old = CString::new(old_name.as_str()).map_err(|_| libc::EINVAL)?;
+                    let c_new = CString::new(new_name.as_str()).map_err(|_| libc::EINVAL)?;
                     if flags == 0 {
-                        std::fs::rename(&old_full, &new_full).map_err(io_errno)?;
+                        if unsafe {
+                            libc::renameat(
+                                old_dir.as_raw_fd(),
+                                c_old.as_ptr(),
+                                new_dir.as_raw_fd(),
+                                c_new.as_ptr(),
+                            )
+                        } != 0
+                        {
+                            return Err(io_errno(io::Error::last_os_error()));
+                        }
                     } else {
-                        let c_old = CString::new(old_full.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
-                        let c_new = CString::new(new_full.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
                         let rc = unsafe {
                             libc::syscall(
                                 libc::SYS_renameat2,
-                                libc::AT_FDCWD,
+                                old_dir.as_raw_fd(),
                                 c_old.as_ptr(),
-                                libc::AT_FDCWD,
+                                new_dir.as_raw_fd(),
                                 c_new.as_ptr(),
                                 flags,
                             )
@@ -3590,32 +4302,74 @@ pub mod linux {
                     if st.read_only {
                         return Err(libc::EROFS);
                     }
-                    let rel = join_rel_path(&parent, &name)?;
-                    let full = resolve_confined_path(&st.root_canon, &rel)?;
-                    std::os::unix::fs::symlink(&target, &full).map_err(io_errno)?;
-                    let md = std::fs::symlink_metadata(&full).map_err(io_errno)?;
-                    Ok(NetFsResp::Attr(meta_to_attr(&md)))
+                    validate_name_component(&name)?;
+                    let comps = split_rel_path(&parent)?;
+                    let dir = open_dir_confined(root_fd, &comps)?;
+                    let c_target = CString::new(target.as_str()).map_err(|_| libc::EINVAL)?;
+                    let c_name = CString::new(name.as_str()).map_err(|_| libc::EINVAL)?;
+                    if unsafe {
+                        libc::symlinkat(c_target.as_ptr(), dir.as_raw_fd(), c_name.as_ptr())
+                    } != 0
+                    {
+                        return Err(io_errno(io::Error::last_os_error()));
+                    }
+                    let attr = fstatat_attr(dir.as_raw_fd(), &name)?;
+                    Ok(NetFsResp::Attr(attr))
                 }
                 NetFsReq::Readlink { path } => {
-                    let full = resolve_confined_path(&st.root_canon, &path)?;
-                    let target = std::fs::read_link(&full).map_err(io_errno)?;
-                    Ok(NetFsResp::Text(target.to_string_lossy().into_owned()))
+                    let (dir, leaf) = resolve_parent_and_leaf(root_fd, &path)?;
+                    let c_leaf = CString::new(leaf).map_err(|_| libc::EINVAL)?;
+                    let mut buf = vec![0u8; 4096];
+                    loop {
+                        let n = unsafe {
+                            libc::readlinkat(
+                                dir.as_raw_fd(),
+                                c_leaf.as_ptr(),
+                                buf.as_mut_ptr() as *mut libc::c_char,
+                                buf.len(),
+                            )
+                        };
+                        if n < 0 {
+                            return Err(io_errno(io::Error::last_os_error()));
+                        }
+                        let n = n as usize;
+                        if n < buf.len() || buf.len() >= 65_536 {
+                            buf.truncate(n);
+                            break;
+                        }
+                        buf.resize(buf.len() * 2, 0);
+                    }
+                    Ok(NetFsResp::Text(
+                        String::from_utf8_lossy(&buf).into_owned(),
+                    ))
                 }
                 NetFsReq::Link { old_path, new_parent, new_name } => {
                     if st.read_only {
                         return Err(libc::EROFS);
                     }
-                    let old_full = resolve_confined_path(&st.root_canon, &old_path)?;
-                    let new_rel = join_rel_path(&new_parent, &new_name)?;
-                    let new_full = resolve_confined_path(&st.root_canon, &new_rel)?;
-                    std::fs::hard_link(&old_full, &new_full).map_err(io_errno)?;
-                    let md = std::fs::symlink_metadata(&new_full).map_err(io_errno)?;
-                    Ok(NetFsResp::Attr(meta_to_attr(&md)))
+                    let (old_dir, old_leaf) = resolve_parent_and_leaf(root_fd, &old_path)?;
+                    validate_name_component(&new_name)?;
+                    let new_dir = open_dir_confined(root_fd, &split_rel_path(&new_parent)?)?;
+                    let c_old = CString::new(old_leaf).map_err(|_| libc::EINVAL)?;
+                    let c_new = CString::new(new_name.as_str()).map_err(|_| libc::EINVAL)?;
+                    if unsafe {
+                        libc::linkat(
+                            old_dir.as_raw_fd(),
+                            c_old.as_ptr(),
+                            new_dir.as_raw_fd(),
+                            c_new.as_ptr(),
+                            0,
+                        )
+                    } != 0
+                    {
+                        return Err(io_errno(io::Error::last_os_error()));
+                    }
+                    let attr = fstatat_attr(new_dir.as_raw_fd(), &new_name)?;
+                    Ok(NetFsResp::Attr(attr))
                 }
                 NetFsReq::Statfs => {
-                    let c = CString::new(st.root_canon.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
                     let mut svfs: libc::statvfs = unsafe { std::mem::zeroed() };
-                    if unsafe { libc::statvfs(c.as_ptr(), &mut svfs) } != 0 {
+                    if unsafe { libc::fstatvfs(root_fd, &mut svfs) } != 0 {
                         return Err(io_errno(io::Error::last_os_error()));
                     }
                     Ok(NetFsResp::Statfs(WireStatfs {
@@ -3630,13 +4384,26 @@ pub mod linux {
                     }))
                 }
                 NetFsReq::Getlk { path, owner, lock } => {
-                    Ok(NetFsResp::Lock(st.locks.getlk(&path, conn_id, owner, lock)))
+                    let _ = split_rel_path(&path)?;
+                    Ok(NetFsResp::Lock(st.locks.getlk(&path, client_id, owner, lock)))
                 }
                 NetFsReq::Setlk { path, owner, lock, sleep } => {
-                    st.locks.setlk(&path, conn_id, owner, lock, sleep, &st.shutdown, None)?;
+                    let _ = split_rel_path(&path)?;
+                    st.locks.setlk_cancellable(
+                        &path,
+                        client_id,
+                        owner,
+                        lock,
+                        sleep,
+                        &st.shutdown,
+                        None,
+                        || is_peer_disconnected(stream_fd),
+                    )?;
                     Ok(NetFsResp::Ok)
                 }
-                NetFsReq::Hello { .. } => Ok(NetFsResp::Ok),
+                NetFsReq::Hello { .. } => Ok(NetFsResp::HelloAck {
+                    incarnation_id: st.incarnation_id,
+                }),
             }
         };
         match run() {
@@ -3661,15 +4428,14 @@ pub mod linux {
         setns_or_err(fds[1].as_raw_fd(), libc::CLONE_NEWUTS, "uts")?;
         drop(fds);
 
-        let root_canon = match std::fs::canonicalize(&cfg.root_dir) {
-            Ok(p) if p.is_dir() => p,
-            Ok(_) => {
-                let msg = format!("ERR:share backing path '{}' is not a directory", cfg.root_dir);
-                let _ = send_msg_with_fds(sock.as_raw_fd(), msg.as_bytes(), &[]);
-                return Err(msg);
-            }
-            Err(e) => {
-                let msg = format!("ERR:share backing path '{}': {e}", cfg.root_dir);
+        let root_fd = match open_export_root(Path::new(&cfg.root_dir)) {
+            Ok(fd) => fd,
+            Err(errno) => {
+                let msg = format!(
+                    "ERR:share backing path '{}': {}",
+                    cfg.root_dir,
+                    io::Error::from_raw_os_error(errno)
+                );
                 let _ = send_msg_with_fds(sock.as_raw_fd(), msg.as_bytes(), &[]);
                 return Err(msg);
             }
@@ -3688,8 +4454,10 @@ pub mod linux {
         // Signal ready to NetFsServerSupervisor!
         send_msg_with_fds(sock.as_raw_fd(), b"OK", &[])?;
 
-        let st = Arc::new(ServerState::new(root_canon, cfg.read_only));
-        let next_conn = AtomicU64::new(1);
+        let incarnation_id = generate_incarnation_id();
+        let st = Arc::new(ServerState::new(root_fd, incarnation_id, cfg.read_only));
+        // Reserve top bit for anonymous (no-Hello) connections so they never collide with mount client_ids.
+        let next_conn = AtomicU64::new(1u64 << 63);
         let active_conns = Arc::new(AtomicU64::new(0));
         let sock_raw = sock.as_raw_fd();
         let list_raw = listener.as_raw_fd();
@@ -3717,14 +4485,21 @@ pub mod linux {
             // Control socket closed or received STOP -> exit immediately (also covers parent kill -9!).
             if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
                 let mut tmp = [0u8; 16];
-                let n = unsafe { libc::recv(sock_raw, tmp.as_mut_ptr() as *mut libc::c_void, tmp.len(), libc::MSG_DONTWAIT) };
+                let n = unsafe {
+                    libc::recv(
+                        sock_raw,
+                        tmp.as_mut_ptr() as *mut libc::c_void,
+                        tmp.len(),
+                        libc::MSG_DONTWAIT,
+                    )
+                };
                 if n <= 0 || &tmp[..n as usize] == b"STOP" {
                     break;
                 }
             }
             if (pfds[1].revents & libc::POLLIN) != 0 {
                 while let Ok((stream, _)) = listener.accept() {
-                    if active_conns.load(Ordering::Relaxed) >= 128 {
+                    if active_conns.load(Ordering::Relaxed) >= 512 {
                         drop(stream);
                         continue;
                     }
@@ -3736,10 +4511,12 @@ pub mod linux {
                     let active_c = Arc::clone(&active_conns);
                     let cid = next_conn.fetch_add(1, Ordering::Relaxed);
                     active_c.fetch_add(1, Ordering::Relaxed);
-                    let _ = std::thread::Builder::new().name(format!("netfs-s{cid}")).spawn(move || {
-                        serve_connection(stream, st_c, cid);
-                        active_c.fetch_sub(1, Ordering::Relaxed);
-                    });
+                    let _ = std::thread::Builder::new()
+                        .name(format!("netfs-s{}", cid & 0xffff))
+                        .spawn(move || {
+                            serve_connection(stream, st_c, cid);
+                            active_c.fetch_sub(1, Ordering::Relaxed);
+                        });
                 }
             }
         }
@@ -3749,21 +4526,20 @@ pub mod linux {
     }
 
     fn serve_connection(mut stream: TcpStream, st: Arc<ServerState>, conn_id: u64) {
-        let mut conn_fhs: Vec<u64> = Vec::new();
+        let stream_fd = stream.as_raw_fd();
+        let mut reader = FrameReader::new();
         let mut registered_client_id: Option<u64> = None;
         loop {
             if st.shutdown.load(Ordering::Acquire) {
                 break;
             }
-            let raw = match read_frame(&mut stream) {
-                Ok(b) => b,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::Interrupted => {
-                    continue;
-                }
+            let raw = match reader.try_read_frame(&mut stream) {
+                Ok(Some(b)) => b,
+                Ok(None) => continue,
                 Err(_) => break,
             };
-            let req = match decode_req(&raw) {
-                Ok(r) => r,
+            let (req_id, req) = match decode_req_envelope(&raw) {
+                Ok(pair) => pair,
                 Err(_) => break,
             };
             let resp = if let NetFsReq::Hello { client_id } = req {
@@ -3772,26 +4548,40 @@ pub mod linux {
                     *m.entry(client_id).or_insert(0) += 1;
                     registered_client_id = Some(client_id);
                 }
-                NetFsResp::Ok
+                NetFsResp::HelloAck {
+                    incarnation_id: st.incarnation_id,
+                }
             } else {
-                let lock_cid = registered_client_id.unwrap_or(conn_id);
-                handle_server_req(&st, lock_cid, &mut conn_fhs, req)
+                let cid = registered_client_id.unwrap_or(conn_id);
+                let cacheable = req_id != 0 && req.is_cacheable_mutation();
+                if cacheable {
+                    let cached = st
+                        .replay
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(cid, req_id);
+                    if let Some(cached) = cached {
+                        cached
+                    } else {
+                        let r = handle_server_req(&st, cid, stream_fd, req);
+                        st.replay
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(cid, req_id, r.clone());
+                        r
+                    }
+                } else {
+                    handle_server_req(&st, cid, stream_fd, req)
+                }
             };
             let encoded = encode_resp(&resp);
             if write_frame(&mut stream, &encoded).is_err() {
                 break;
             }
         }
-        // Clean up any files held by this connection, and release advisory locks once the
-        // client's last connection closes.
-        if !conn_fhs.is_empty() {
-            let mut guard = st.open_files.lock().unwrap_or_else(|e| e.into_inner());
-            for fh in conn_fhs {
-                guard.remove(&fh);
-            }
-        }
+        // Release open files and advisory locks once the client's last connection closes.
         if let Some(cid) = registered_client_id {
-            let release_locks = {
+            let release_client = {
                 let mut m = st.client_conns.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(cnt) = m.get_mut(&cid) {
                     *cnt = cnt.saturating_sub(1);
@@ -3805,10 +4595,18 @@ pub mod linux {
                     true
                 }
             };
-            if release_locks {
+            if release_client {
+                st.open_files
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|_, entry| entry.client_id != cid);
                 st.locks.release_conn(cid);
             }
         } else {
+            st.open_files
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|_, entry| entry.client_id != conn_id);
             st.locks.release_conn(conn_id);
         }
     }
@@ -3829,7 +4627,7 @@ pub mod linux {
 
     impl NetFsServerSupervisor {
         #[allow(clippy::too_many_arguments)]
-        pub fn spawn(
+        pub(crate) fn spawn(
             shares: Vec<ShareSpec>,
             backing_dirs: Vec<PathBuf>,
             run_id: String,
@@ -4137,6 +4935,7 @@ mod tests {
             NetFsReq::Lookup { parent: "a".into(), name: "b.txt".into() },
             NetFsReq::Setattr {
                 path: "a/b.txt".into(),
+                incarnation_id: 0xdead_beef_cafe_1234,
                 fh: 7,
                 valid: FATTR_SIZE | FATTR_MODE,
                 size: 512,
@@ -4151,17 +4950,32 @@ mod tests {
             NetFsReq::Readdir { path: "".into() },
             NetFsReq::Open { path: "f".into(), flags: 2 },
             NetFsReq::Create { parent: "".into(), name: "new".into(), mode: 0o644, flags: 66 },
-            NetFsReq::Read { path: "f".into(), fh: 9, offset: 128, size: 4096 },
+            NetFsReq::Read {
+                path: "f".into(),
+                incarnation_id: 55,
+                fh: 9,
+                expected_ino: 42,
+                offset: 128,
+                size: 4096,
+            },
             NetFsReq::Write {
                 path: "f".into(),
+                incarnation_id: 55,
                 fh: 9,
+                expected_ino: 42,
                 offset: 0,
                 open_flags: 1,
                 data: b"hello world".to_vec(),
             },
-            NetFsReq::Release { fh: 9, owner: 77 },
-            NetFsReq::Flush { path: "f".into(), fh: 9, owner: 77 },
-            NetFsReq::Fsync { path: "f".into(), fh: 9, datasync: true },
+            NetFsReq::Release { incarnation_id: 55, fh: 9, owner: 77 },
+            NetFsReq::Flush { path: "f".into(), incarnation_id: 55, fh: 9, owner: 77 },
+            NetFsReq::Fsync {
+                path: "f".into(),
+                incarnation_id: 55,
+                fh: 9,
+                expected_ino: 42,
+                datasync: true,
+            },
             NetFsReq::Mkdir { parent: "".into(), name: "dir".into(), mode: 0o755 },
             NetFsReq::Unlink { parent: "dir".into(), name: "x".into() },
             NetFsReq::Rmdir { parent: "".into(), name: "dir".into() },
@@ -4170,7 +4984,7 @@ mod tests {
                 old_name: "1".into(),
                 new_parent: "b".into(),
                 new_name: "2".into(),
-                flags: 1,
+                flags: NETFS_RENAME_EXCHANGE,
             },
             NetFsReq::Symlink { parent: "".into(), name: "l".into(), target: "t".into() },
             NetFsReq::Readlink { path: "l".into() },
@@ -4189,12 +5003,28 @@ mod tests {
             },
             NetFsReq::Hello { client_id: 99 },
         ];
-        for r in reqs {
+        for (idx, r) in reqs.into_iter().enumerate() {
+            let req_id = (idx as u64) + 1;
             let mut framed = Vec::new();
-            write_frame(&mut framed, &encode_req(&r)).unwrap();
+            write_frame(&mut framed, &encode_req_envelope(req_id, &r)).unwrap();
             let raw = read_frame(&mut Cursor::new(framed)).unwrap();
-            assert_eq!(decode_req(&raw).unwrap(), r);
+            assert_eq!(decode_req_envelope(&raw).unwrap(), (req_id, r));
         }
+
+        // Fixed-byte wire vector check (req_id=7, Hello{client_id=9}).
+        let vec_bytes = encode_req_envelope(7, &NetFsReq::Hello { client_id: 9 });
+        assert_eq!(
+            vec_bytes,
+            [
+                7, 0, 0, 0, 0, 0, 0, 0, // req_id = 7 (u64 LE)
+                22, // Hello opcode tag
+                9, 0, 0, 0, 0, 0, 0, 0, // client_id = 9 (u64 LE)
+            ]
+        );
+        assert_eq!(
+            encode_resp(&NetFsResp::HelloAck { incarnation_id: 0x0102_0304_0506_0708 }),
+            [10, 8, 7, 6, 5, 4, 3, 2, 1]
+        );
 
         let resps = vec![
             NetFsResp::Ok,
@@ -4219,6 +5049,7 @@ mod tests {
                 frsize: 4096,
             }),
             NetFsResp::Lock(WireLock { start: 0, end: 10, typ: libc::F_UNLCK as u32, pid: 0 }),
+            NetFsResp::HelloAck { incarnation_id: 0xfeed_face_0000_0001 },
         ];
         for r in resps {
             let mut framed = Vec::new();
@@ -4229,33 +5060,126 @@ mod tests {
     }
 
     #[test]
-    fn path_confinement_blocks_traversal_and_symlink_escapes() {
+    fn dir_fd_confinement_blocks_traversal_and_symlink_escapes() {
         let base = std::env::temp_dir().join(format!("netsim-netfs-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let root = base.join("root");
         let outside = base.join("outside");
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("sub/real.txt"), "inside").unwrap();
         std::fs::write(outside.join("secret.txt"), "nope").unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("esc")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("esc_dir")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("esc_file")).unwrap();
+        std::os::unix::fs::symlink("sub/real.txt", root.join("internal_link")).unwrap();
 
-        let root_canon = std::fs::canonicalize(&root).unwrap();
-        assert_eq!(resolve_confined_path(&root_canon, "").unwrap(), root_canon);
-        assert_eq!(resolve_confined_path(&root_canon, "sub/file.txt").unwrap(), root_canon.join("sub/file.txt"));
-        // Reject traversal, absolute paths, empty segments
-        assert_eq!(resolve_confined_path(&root_canon, "../outside").unwrap_err(), libc::EINVAL);
-        assert_eq!(resolve_confined_path(&root_canon, "/etc/passwd").unwrap_err(), libc::EINVAL);
-        assert_eq!(resolve_confined_path(&root_canon, "sub/../etc").unwrap_err(), libc::EINVAL);
-        assert_eq!(resolve_confined_path(&root_canon, "sub//a").unwrap_err(), libc::EINVAL);
-        // Final symlink itself can be stat/readlink'd, but traversing THROUGH it is blocked!
-        assert!(resolve_confined_path(&root_canon, "esc").is_ok());
-        assert_eq!(resolve_confined_path(&root_canon, "esc/secret.txt").unwrap_err(), libc::EACCES);
+        let root_fd = open_export_root(&root).unwrap();
+        let rfd = root_fd.as_raw_fd();
+
+        // Legitimate file open inside export works.
+        assert!(open_confined_file(rfd, "sub/real.txt", libc::O_RDONLY, 0).is_ok());
+
+        // Traversal, absolute paths, and empty segments are rejected before any syscall.
+        assert_eq!(open_confined_file(rfd, "../outside/secret.txt", libc::O_RDONLY, 0).unwrap_err(), libc::EINVAL);
+        assert_eq!(open_confined_file(rfd, "/etc/passwd", libc::O_RDONLY, 0).unwrap_err(), libc::EINVAL);
+        assert_eq!(open_confined_file(rfd, "sub/../sub/real.txt", libc::O_RDONLY, 0).unwrap_err(), libc::EINVAL);
+        assert_eq!(open_confined_file(rfd, "sub//real.txt", libc::O_RDONLY, 0).unwrap_err(), libc::EINVAL);
+
+        // Traversing through an intermediate symlink directory is blocked by O_NOFOLLOW.
+        let dir_err = open_confined_file(rfd, "esc_dir/secret.txt", libc::O_RDONLY, 0).unwrap_err();
+        assert!(dir_err == libc::ELOOP || dir_err == libc::ENOTDIR, "unexpected errno {dir_err}");
+
+        // Opening a final-component symlink pointing outside (or inside) is blocked by O_NOFOLLOW -> ELOOP.
+        assert_eq!(open_confined_file(rfd, "esc_file", libc::O_RDONLY, 0).unwrap_err(), libc::ELOOP);
+        assert_eq!(open_confined_file(rfd, "internal_link", libc::O_RDONLY, 0).unwrap_err(), libc::ELOOP);
+
+        // Parent+leaf resolution still succeeds on final symlink so lstat/readlink/unlink can inspect/remove it.
+        let (_, leaf) = resolve_parent_and_leaf(rfd, "esc_file").unwrap();
+        assert_eq!(leaf, "esc_file");
 
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn inode_table_refcounts_and_subtree_rename() {
+    fn frame_reader_handles_partial_reads_and_timeouts_without_desync() {
+        struct TrickleReader {
+            data: Vec<u8>,
+            pos: usize,
+            step: usize,
+        }
+        impl Read for TrickleReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.step += 1;
+                match self.step % 4 {
+                    1 => return Err(io::Error::new(io::ErrorKind::WouldBlock, "wb")),
+                    2 => return Err(io::Error::new(io::ErrorKind::TimedOut, "to")),
+                    3 => return Err(io::Error::new(io::ErrorKind::Interrupted, "intr")),
+                    _ => {}
+                }
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                buf[0] = self.data[self.pos];
+                self.pos += 1;
+                Ok(1)
+            }
+        }
+
+        let f1 = encode_req_envelope(1, &NetFsReq::Getattr { path: "alpha".into() });
+        let f2 = encode_req_envelope(2, &NetFsReq::Mkdir { parent: "".into(), name: "beta".into(), mode: 0o755 });
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &f1).unwrap();
+        write_frame(&mut wire, &f2).unwrap();
+
+        let mut trickle = TrickleReader { data: wire, pos: 0, step: 0 };
+        let mut fr = FrameReader::new();
+        let mut got = Vec::new();
+        while got.len() < 2 {
+            if let Some(frame) = fr.try_read_frame(&mut trickle).unwrap() {
+                got.push(frame);
+            }
+        }
+        assert_eq!(got[0], f1);
+        assert_eq!(got[1], f2);
+        // Subsequent read hits EOF cleanly.
+        loop {
+            match fr.try_read_frame(&mut trickle) {
+                Ok(None) => continue,
+                Err(e) => {
+                    assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
+                    break;
+                }
+                Ok(Some(_)) => panic!("unexpected third frame"),
+            }
+        }
+    }
+
+    #[test]
+    fn replay_cache_dedup_and_fifo_eviction() {
+        let mut rc = ReplayCache::new();
+        // req_id == 0 is never cached.
+        rc.insert(1, 0, NetFsResp::Ok);
+        assert_eq!(rc.get(1, 0), None);
+
+        for i in 1..=(MAX_REPLAY_PER_CLIENT as u64 + 10) {
+            rc.insert(1, i, NetFsResp::Written(i as u32));
+        }
+        // Oldest 10 evicted, newest 256 retained.
+        assert_eq!(rc.get(1, 1), None);
+        assert_eq!(rc.get(1, 10), None);
+        assert_eq!(rc.get(1, 11), Some(NetFsResp::Written(11)));
+        assert_eq!(
+            rc.get(1, MAX_REPLAY_PER_CLIENT as u64 + 10),
+            Some(NetFsResp::Written(MAX_REPLAY_PER_CLIENT as u32 + 10))
+        );
+        // Client isolation.
+        assert_eq!(rc.get(2, 11), None);
+        rc.clear_client(1);
+        assert_eq!(rc.get(1, 11), None);
+    }
+
+    #[test]
+    fn inode_table_refcounts_subtree_rename_and_exchange() {
         let mut t = InodeTable::new();
         let d = t.lookup_or_insert("dir".into());
         let f = t.lookup_or_insert("dir/a.txt".into());
@@ -4263,8 +5187,21 @@ mod tests {
         t.rename_path("dir", "moved");
         assert_eq!(t.path_of(d).as_deref(), Some("moved"));
         assert_eq!(t.path_of(f).as_deref(), Some("moved/a.txt"));
+
+        // RENAME_EXCHANGE swaps both subtrees cleanly.
+        let other = t.lookup_or_insert("other".into());
+        let other_f = t.lookup_or_insert("other/b.txt".into());
+        t.exchange_paths("moved", "other");
+        assert_eq!(t.path_of(d).as_deref(), Some("other"));
+        assert_eq!(t.path_of(f).as_deref(), Some("other/a.txt"));
+        assert_eq!(t.path_of(other).as_deref(), Some("moved"));
+        assert_eq!(t.path_of(other_f).as_deref(), Some("moved/b.txt"));
+        assert_eq!(t.lookup_or_insert("other/a.txt".into()), f);
+        assert_eq!(t.lookup_or_insert("moved/b.txt".into()), other_f);
         t.forget(f, 1);
-        assert_eq!(t.path_of(f).as_deref(), Some("moved/a.txt"));
+
+        t.forget(f, 1);
+        assert_eq!(t.path_of(f).as_deref(), Some("other/a.txt"));
         t.forget(f, 1);
         assert!(t.path_of(f).is_none());
         t.forget(FUSE_ROOT_ID, 999);
@@ -4272,9 +5209,9 @@ mod tests {
     }
 
     #[test]
-    fn lock_table_shared_exclusive_and_disconnect_cleanup() {
-        let tbl = LockTable::new();
-        let shut = AtomicBool::new(false);
+    fn lock_table_shared_exclusive_disconnect_and_cancel() {
+        let tbl = Arc::new(LockTable::new());
+        let shut = Arc::new(AtomicBool::new(false));
         let rd = WireLock { start: 0, end: 100, typ: libc::F_RDLCK as u32, pid: 1 };
         let wr = WireLock { start: 50, end: 150, typ: libc::F_WRLCK as u32, pid: 2 };
         let un = WireLock { start: 0, end: 100, typ: libc::F_UNLCK as u32, pid: 1 };
@@ -4292,6 +5229,20 @@ mod tests {
         tbl.release_conn(2);
         tbl.setlk("f", 3, 30, wr, false, &shut, None).unwrap();
         assert_eq!(tbl.setlk("f", 1, 10, rd, false, &shut, None).unwrap_err(), libc::EAGAIN);
+
+        // Blocking waiter cancels promptly when peer disconnect callback flips true.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let tbl_c = Arc::clone(&tbl);
+        let shut_c = Arc::clone(&shut);
+        let cancel_c = Arc::clone(&cancelled);
+        let jh = std::thread::spawn(move || {
+            tbl_c.setlk_cancellable("f", 4, 40, wr, true, &shut_c, None, || {
+                cancel_c.load(Ordering::Acquire)
+            })
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        cancelled.store(true, Ordering::Release);
+        assert_eq!(jh.join().unwrap().unwrap_err(), libc::EINTR);
     }
 
     #[test]

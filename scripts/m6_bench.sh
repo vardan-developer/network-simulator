@@ -5,12 +5,14 @@ set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
+# shellcheck source=scripts/lib_common.sh
+source "$ROOT/scripts/lib_common.sh"
 NETSIM="$ROOT/target/release/netsim"
 LOADGEN="$ROOT/target/release/loadgen"
 TMP="$(mktemp -d /tmp/netsim-m6-bench.XXXXXX)"
 FAIL=0
 SIMS=""
-BASE="${XDG_RUNTIME_DIR:-/tmp/netsim-$(id -u)}/netsim"
+BASE="$(netsim_base_dir)"
 SUMMARY="$TMP/summary.txt"
 : >"$SUMMARY"
 
@@ -70,9 +72,7 @@ cleanup() {
         touch "$TMP/$s.stop" 2>/dev/null
     done
     sleep 1
-    pkill -f "[l]oadgen" 2>/dev/null || true
-    pkill -f "$TMP/" 2>/dev/null || true
-    sleep 1
+    cleanup_tracked_pids
     rm -rf "$TMP"
     if pgrep -x netsim >/dev/null 2>&1; then
         echo "WARNING: netsim processes still running:"

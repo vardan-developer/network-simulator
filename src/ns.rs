@@ -13,7 +13,7 @@ use crate::netfs::linux::{MountClientManager, NetFsServerSupervisor, setup_machi
 use crate::sim::CgroupControllers;
 use crate::topo::{Limits, MachineSpec, SubuidMode, Topology, compute_needed_fds, fmt_ip, netfs_extra_fds};
 
-pub(crate) struct Config {
+pub struct Config {
     pub topo: Topology,
     pub delay_s: String,
     pub bw_s: String,
@@ -1470,7 +1470,7 @@ fn cgroup_scope() -> std::io::Result<PathBuf> {
     Ok(Path::new("/sys/fs/cgroup").join(rel.trim_start_matches('/')))
 }
 
-pub(crate) fn up(cfg: Config) -> crate::Res<()> {
+pub fn up(cfg: Config) -> crate::Res<()> {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
     let orig_cwd = std::env::current_dir().ok();
     let http_disabled = cfg.no_gui && cfg.metrics_port.is_none();

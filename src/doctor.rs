@@ -1,3 +1,6 @@
+//! Host capability preflight diagnostics (`netsim doctor`), capacity estimation, reversible
+//! `--fix` host tuning suggestions, and optional micro-benchmark (`--bench`).
+
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use crate::topo::{
@@ -300,7 +303,7 @@ pub fn finalize_report(
     )
 }
 
-pub(crate) fn run(bench: bool, json_out: bool, fix: bool, yes: bool) -> crate::Res<i32> {
+pub fn run(bench: bool, json_out: bool, fix: bool, yes: bool) -> crate::Res<i32> {
     if yes && !fix {
         return Err("--yes requires --fix".into());
     }
@@ -354,17 +357,20 @@ fn print_human(report: &DoctorReport) {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn ns_probe_main() -> crate::Res<()> {
+#[doc(hidden)]
+pub fn ns_probe_main() -> crate::Res<()> {
     linux::ns_probe_main()
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn cgroup_probe_main() -> crate::Res<()> {
+#[doc(hidden)]
+pub fn cgroup_probe_main() -> crate::Res<()> {
     linux::cgroup_probe_main()
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn bench_worker_main(mode: &str, addr: Option<&str>, arg: Option<u64>) -> crate::Res<()> {
+#[doc(hidden)]
+pub fn bench_worker_main(mode: &str, addr: Option<&str>, arg: Option<u64>) -> crate::Res<()> {
     linux::bench_worker_main(mode, addr, arg)
 }
 
@@ -374,17 +380,20 @@ pub(crate) fn affinity_cpu_count() -> usize {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn ns_probe_main() -> crate::Res<()> {
+#[doc(hidden)]
+pub fn ns_probe_main() -> crate::Res<()> {
     Err("only supported on Linux".into())
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn cgroup_probe_main() -> crate::Res<()> {
+#[doc(hidden)]
+pub fn cgroup_probe_main() -> crate::Res<()> {
     Err("only supported on Linux".into())
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn bench_worker_main(_mode: &str, _addr: Option<&str>, _arg: Option<u64>) -> crate::Res<()> {
+#[doc(hidden)]
+pub fn bench_worker_main(_mode: &str, _addr: Option<&str>, _arg: Option<u64>) -> crate::Res<()> {
     Err("only supported on Linux".into())
 }
 
@@ -1180,8 +1189,8 @@ mod linux {
         let (mut checks, mut cap, fixes) = collect_checks_and_fixes(&exe);
         let mut printed_initial_human = false;
 
-        if unsafe { libc::geteuid() } != 0 && !fixes.is_empty() {
-            let should_apply = if fix && yes {
+        if unsafe { libc::geteuid() } != 0 && !fixes.is_empty() && fix {
+            let should_apply = if yes {
                 true
             } else if !json_out && is_tty {
                 let (pre_report, _) =
@@ -1242,6 +1251,12 @@ mod linux {
             print_linux_bench_human(&report);
         } else {
             print_linux_human(&report);
+            if !fix && unsafe { libc::geteuid() } != 0 && !fixes.is_empty() {
+                println!(
+                    "\nTip: run 'netsim doctor --fix' to interactively apply {} reversible host tweak(s) with sudo.",
+                    fixes.len()
+                );
+            }
         }
         Ok(exit_code)
     }

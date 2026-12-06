@@ -1,8 +1,17 @@
 # Asymmetric WAN link between an office client and a cloud server.
+# Works with or without cgroup v2 delegation (`--no-cgroup` safe).
+# Link ceilings: 20 Mbps upload (office -> server), 100 Mbps download (server -> office),
+# 25 ms one-way latency (~50 ms RTT + jitter) and 0.1% baseline loss.
 #
-# Run:
+# Terminal 1:
 #   netsim up examples/wan_two_node.toml
+#
+# Terminal 2 — verify reachability + RTT, then measure both directions:
 #   netsim exec --sim wan-demo office -- ping -c 5 server
+#   netsim exec --sim wan-demo server -- loadgen server 10.0.1.20:9000 &
+#   netsim exec --sim wan-demo office -- loadgen client 10.0.1.20:9000 3   # ~20 Mbps upload ceiling
+#   netsim exec --sim wan-demo office -- loadgen server 10.0.1.10:9001 &
+#   netsim exec --sim wan-demo server -- loadgen client 10.0.1.10:9001 3   # ~100 Mbps download ceiling
 #   netsim fault loss --sim wan-demo office server 2% --duration 10s
 
 name = "wan-demo"

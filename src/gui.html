@@ -2146,36 +2146,57 @@
 
   function connectEventsSse() {
     let everOpened = false;
-    const es = new EventSource("/api/events");
-    es.onopen = function () {
-      everOpened = true;
-      eventsPausedReason = null;
-    };
-    es.onmessage = function (ev) {
-      try {
-        const parsed = JSON.parse(ev.data);
-        if (parsed && parsed.event === "events_gap") {
-          appendLiveEventIncremental({ event: "events_gap", data: parsed });
-        } else {
-          appendLiveEventIncremental(parsed);
+    let closedRetries = 0;
+    let retryTimer = null;
+
+    function openStream() {
+      const es = new EventSource("/api/events");
+      es.onopen = function () {
+        everOpened = true;
+        closedRetries = 0;
+        eventsPausedReason = null;
+      };
+      es.onmessage = function (ev) {
+        try {
+          const parsed = JSON.parse(ev.data);
+          if (parsed && parsed.event === "events_gap") {
+            appendLiveEventIncremental({ event: "events_gap", data: parsed });
+          } else {
+            appendLiveEventIncremental(parsed);
+          }
+        } catch (_) {}
+      };
+      es.addEventListener("lag", function (ev) {
+        try {
+          const parsed = JSON.parse(ev.data);
+          appendLiveEventIncremental({ event: "lag", data: parsed });
+        } catch (_) {}
+      });
+      es.onerror = function () {
+        // Keep EventSource open during transient network drops (readyState === CONNECTING)
+        // so the browser reconnects automatically with Last-Event-ID.
+        if (es.readyState === EventSource.CLOSED) {
+          closedRetries += 1;
+          eventsPausedReason = closedRetries >= 3
+            ? "Events paused (SSE limit or server unavailable — retrying)"
+            : "Events reconnecting…";
+          if (overviewRefs && overviewRefs.eventsEmptyNote) {
+            overviewRefs.eventsEmptyNote.textContent = eventsPausedReason;
+          }
+          if (!retryTimer) {
+            const delayMs = Math.min(15000, 2000 * closedRetries);
+            retryTimer = setTimeout(function () {
+              retryTimer = null;
+              openStream();
+            }, delayMs);
+          }
+        } else if (!everOpened && overviewRefs && overviewRefs.eventsEmptyNote) {
+          overviewRefs.eventsEmptyNote.textContent = "Connecting to event stream…";
         }
-      } catch (_) {}
-    };
-    es.addEventListener("lag", function (ev) {
-      try {
-        const parsed = JSON.parse(ev.data);
-        appendLiveEventIncremental({ event: "lag", data: parsed });
-      } catch (_) {}
-    });
-    es.onerror = function () {
-      if (!everOpened) {
-        eventsPausedReason = "Events paused (SSE limit)";
-        es.close();
-        if (overviewRefs && overviewRefs.eventsEmptyNote) {
-          overviewRefs.eventsEmptyNote.textContent = eventsPausedReason;
-        }
-      }
-    };
+      };
+    }
+
+    openStream();
   }
 
   function connectStatsSse() {

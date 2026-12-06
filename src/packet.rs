@@ -1,3 +1,6 @@
+//! Zero-allocation IPv4 packet parser, RFC 1624 incremental checksums, ECN/TTL mutations,
+//! ICMP error synthesis, and SipHash-2-4 5-tuple ECMP flow hashing.
+
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::collections::HashSet;

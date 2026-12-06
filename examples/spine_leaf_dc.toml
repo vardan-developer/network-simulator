@@ -1,13 +1,20 @@
-# Scalable L3 Clos spine-leaf datacenter fabric with ECMP + declared services.
+# Scalable L3 Clos spine-leaf datacenter fabric with ECMP + declared service.
+# Expands to 2 spines + 4 leaves + 32 hosts (8 per leaf) with 10 Gbps links,
+# 9000-byte jumbo frames, ECN marking threshold, and 50 ms reconvergence.
+# Host prerequisites: `python3`, `curl`.
 #
-# Expands to: 2 spines + 4 leaves + 32 hosts (8 per leaf) with 10 Gbps links,
-# 9000-byte jumbo frames, ECN marking threshold, and automatic ECMP failover.
-#
-# Run:
+# Terminal 1:
 #   netsim up examples/spine_leaf_dc.toml
+#
+# Terminal 2 — wait for `web-rack1` ready, probe before/during/after spine cut:
 #   netsim services --sim dc-clos
-#   netsim exec --sim dc-clos dc.leaf-2.host-1 -- curl -fsS http://dc.leaf-1.host-1:8080/
+#   netsim exec --sim dc-clos dc.leaf-2.host-1 -- curl -fsS --retry 5 --retry-connrefused http://dc.leaf-1.host-1:8080/ >/dev/null
 #   netsim fault down --sim dc-clos dc.spine-1 dc.leaf-1 --duration 5s
+#   # Note: an existing 5-tuple flow may already hash onto `dc.spine-2`; issuing multiple
+#   # fresh requests during and after the 50 ms reconverge window proves failover onto spine-2.
+#   for i in 1 2 3 4 5; do
+#     netsim exec --sim dc-clos dc.leaf-2.host-1 -- curl -fsS http://dc.leaf-1.host-1:8080/ >/dev/null && echo "req $i ok"
+#   done
 
 name = "dc-clos"
 seed = 42

@@ -1,0 +1,29 @@
+[book]
+title = "netsim Documentation"
+description = "Rootless Linux network simulator with real kernel namespaces, L3 Clos routing, live fault injection, NAT gateway, declarative services, and shared storage."
+authors = ["Vardan"]
+language = "en"
+src = "docs"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+default-theme = "coal"
+preferred-dark-theme = "coal"
+git-repository-url = "https://github.com/vardan-developer/network-simulator"
+edit-url-template = "https://github.com/vardan-developer/network-simulator/edit/main/{path}"
+additional-css = ["site/mdbook-theme.css"]
+no-section-label = true
+
+[output.html.search]
+enable = true
+limit-results = 25
+teaser-word-count = 30
+use-boolean-and = true
+boost-title = 2
+boost-hierarchy = 1
+boost-paragraph = 1
+expand = true
+heading-split-level = 3

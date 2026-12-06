@@ -1,182 +1,207 @@
 # Getting Started
 
-`netsim` runs unmodified Linux programs inside isolated kernel namespaces connected by a single-threaded Rust userspace L3 network engine — with zero `sudo`, zero Docker, and zero VMs.
+This guide walks from a fresh Linux machine to two real Linux processes exchanging traffic over a simulated WAN link, inspecting the results, and stopping cleanly.
+
+## Prerequisites
+
+- **Linux kernel 5.15+** with unprivileged user namespaces enabled and `/dev/net/tun` readable/writable by your user.
+- **Rust toolchain (`cargo`)** if building from source (`rustup.rs`).
+- **Optional host tools used by examples:** `ping`, `curl`, `python3` (for the Python HTTP example services), `iptables` (for the firewall example), and `/dev/fuse` (for shared network storage).
+- **Optional cgroup v2 delegation** (standard on systemd desktop/server Linux): required only for per-machine `cpu`/`memory`/`pids` limits and `pause`/`crash` faults. On hosts without systemd delegation, use `--no-cgroup` (covered below).
 
 ---
 
-## 1. Host Requirements
+## 1. Install and check your `PATH`
 
-- **OS:** Linux (`x86_64` or `aarch64`), kernel 5.x+ recommended. *(Portable unit tests also build and pass on macOS, but the runtime requires Linux namespaces and `/dev/net/tun`.)*
-- **Kernel capabilities needed (rootless):**
-  - Unprivileged user namespaces (`CLONE_NEWUSER`)
-  - `/dev/net/tun` readable/writable by your user
-  - **Recommended:** systemd user cgroup v2 delegation (for `cgroup.kill`, `fault pause`/`crash`/`cpu`/`memory`, and `pids` caps). Without systemd (e.g. inside Docker/CI), pass `--no-cgroup`.
-- **Toolchain:** Rust (`cargo` / `rustc`, 2021 edition).
-
----
-
-## 2. Build & Install
-
-### One-command install (recommended)
 ```bash
 git clone https://github.com/vardan-developer/network-simulator.git
 cd network-simulator
 ./scripts/install.sh
 ```
-`scripts/install.sh` builds release binaries (`netsim` and `loadgen`), installs them to `~/.local/bin`, checks `$PATH`, and runs `netsim doctor`.
 
-### Manual build
+`install.sh` builds release binaries (`netsim` and `loadgen`) and installs them to `~/.local/bin` (override with `PREFIX=/custom/dir`). If `~/.local/bin` is not yet on your shell `PATH`, add it before running bare `netsim` commands:
+
 ```bash
-cargo build --release --bins
-./target/release/netsim doctor --bench
+export PATH="$HOME/.local/bin:$PATH"
+netsim --version
 ```
 
 ---
 
-## 3. Preflight Check & Host Tuning (`netsim doctor`)
-
-Run `netsim doctor` on any new Linux machine or cloud VM:
+## 2. Check host readiness with `netsim doctor`
 
 ```bash
-netsim doctor              # checks kernel, userns, /dev/net/tun, cgroup v2, FDs, sysctls, tools, capacity
-netsim doctor --bench      # adds an ephemeral 2-machine RTT floor + TCP throughput benchmark
-netsim doctor --json       # machine-readable JSON output for scripts/CI
+netsim doctor
 ```
 
-If `doctor` reports small host socket buffers (`rmem_max`/`wmem_max`) or unloaded TCP congestion control modules (`tcp_bbr`, `tcp_dctcp`), it can apply reversible fixes via `sudo`:
+Plain `netsim doctor` is **read-only** — it checks user namespaces, `/dev/net/tun`, `/dev/fuse`, cgroup v2 delegation, file-descriptor limits, and TCP buffer sysctls without modifying your system or prompting for `sudo`.
+
+If `doctor` reports optional reversible host tweaks (such as raising `rmem_max`/`wmem_max` or loading `tcp_bbr`), you can either leave your host untouched or apply them explicitly:
 
 ```bash
+# Interactive review + confirmation before each sudo sysctl/modprobe
+netsim doctor --fix
+
+# Non-interactive apply + built-in 2-machine latency/throughput check
 netsim doctor --fix --yes --bench
 ```
 
-> `netsim doctor --fix` is completely optional — `netsim up` itself never requires `sudo`.
+`netsim` itself always runs completely rootless.
 
 ---
 
-## 4. Your First Simulation (2-Machine Shorthand)
+## 3. Your first lab: two machines over an asymmetric WAN
 
-You do not need a TOML file for quick experiments. Calling `netsim up` without a file boots two machines named **`a`** (`10.0.0.1/24`) and **`b`** (`10.0.0.2/24`):
+Start with `examples/wan_two_node.toml`. It defines two machines (`office` and `server`) connected by an asymmetric link: **20 Mbps upload** (`office -> server`), **100 Mbps download** (`server -> office`), **25 ms one-way delay** (~50 ms RTT + 4 ms jitter), and **0.1% packet loss**.
 
-```bash
-# Terminal 1: 100 Mbps, 20 ms one-way delay (40 ms RTT), 512 KB buffer
-netsim up --bw 100Mbps --delay 20ms --buffer 512KB
-```
+**Terminal 1** — start the simulation in the foreground:
 
 ```bash
-# Terminal 2: execute any Linux binary inside `a` or `b`
-netsim exec a -- ping -c 4 b
-netsim exec a -- python3 -m http.server --bind 0.0.0.0 8080 &
-netsim exec b -- curl -fsS http://a:8080/
+netsim up examples/wan_two_node.toml
 ```
 
-Press **`Ctrl-C`** in Terminal 1 to tear down the entire simulation cleanly with zero leftover processes, namespaces, or temp directories.
+Watch the startup banner. It prints the simulation name (`wan-demo`), the machine IPs, and the actual local GUI URL (starting at `http://127.0.0.1:7700`, or the next free port if `7700` is occupied).
 
-### Useful `netsim up` flags in 2-machine mode
-| Flag | Description | Example |
+**Terminal 2** — verify reachability and RTT:
+
+```bash
+netsim exec --sim wan-demo office -- ping -c 5 server
+```
+
+Expect 5 replies averaging around **50–58 ms RTT** (`2 × 25 ms` propagation plus jitter). Notice `server` resolves automatically via each machine's private `/etc/hosts`.
+
+Now verify the asymmetric bandwidth ceilings using the bundled `loadgen` binary (stop each background server with `kill` when finished, or run it in a third terminal):
+
+```bash
+# Upload direction: office -> server (~20 Mbps ceiling)
+netsim exec --sim wan-demo server -- loadgen server 10.0.1.20:9000 &
+SRV_PID=$!
+sleep 0.3
+netsim exec --sim wan-demo office -- loadgen client 10.0.1.20:9000 3
+kill "$SRV_PID" 2>/dev/null || true
+
+# Download direction: server -> office (~100 Mbps ceiling)
+netsim exec --sim wan-demo office -- loadgen server 10.0.1.10:9001 &
+SRV_PID=$!
+sleep 0.3
+netsim exec --sim wan-demo server -- loadgen client 10.0.1.10:9001 3
+kill "$SRV_PID" 2>/dev/null || true
+```
+
+Inspect counters for both link directions:
+
+```bash
+netsim stats --sim wan-demo
+```
+
+Press **Ctrl-C** in Terminal 1 when you are done.
+
+---
+
+## 4. Shorthand CLI vs TOML file
+
+For quick two-machine experiments you can skip writing a TOML file. Note the flag names differ slightly between shorthand CLI and TOML links:
+
+| Setting | Shorthand CLI (`netsim up ...`) | Link TOML (`[[link]]`) |
 |---|---|---|
-| `--bw <rate>`, `--bw-b2a <rate>` | Link bandwidth (`0` = unlimited) | `--bw 100Mbps --bw-b2a 20Mbps` |
-| `--delay <dur>`, `--delay-b2a <dur>` | One-way propagation delay | `--delay 25ms` |
-| `--jitter <dur>`, `--jitter-b2a <dur>` | Mean one-way jitter | `--jitter 4ms` |
-| `--jitter-dist <exp\|pareto\|uniform>` | Jitter distribution | `--jitter-dist pareto` |
-| `--jitter-corr <rho>` | Lag-1 autocorrelation (`-1..1`) | `--jitter-corr 0.4` |
-| `--loss <prob\|pct>` | Bernoulli packet loss | `--loss 1.5%` or `--loss 0.015` |
-| `--ge-p-bad`, `--ge-p-good`, `--ge-loss-bad`, `--ge-loss-good` | Gilbert–Elliott burst loss | `--ge-p-bad 0.02 --ge-p-good 0.2 --ge-loss-bad 0.5` |
-| `--buffer <size>` | Port tail-drop buffer | `--buffer 256KB` |
-| `--ecn-k <size>` | ECN CE marking threshold | `--ecn-k 32KB` |
-| `--framing <ethernet\|none>` | Framing overhead (`ethernet` = +38 B, min 84 B) | `--framing ethernet` |
-| `--mtu <bytes>`, `--link-mtu <bytes>` | Machine TUN MTU vs wire link MTU (for PMTU tests) | `--mtu 1500 --link-mtu 1200` |
-| `--blackhole` | Drop oversized DF packets silently (no ICMP frag-needed) | `--blackhole` |
+| Propagation delay | `--delay 25ms` / `--delay-b2a 25ms` | `latency = "25ms"` |
+| Bandwidth cap | `--bw 20Mbps` / `--bw-b2a 100Mbps` | `bandwidth = "100Mbps"` + `a_to_b = { bandwidth = "20Mbps" }` |
+| RNG seed | `--seed 42` *(shorthand-only)* | top-level `seed = 42` |
+| Simulation name | `--sim mylab` | top-level `name = "mylab"` (defaults to `"default"` if omitted) |
 
-### General `netsim up` flags (both shorthand and TOML)
-| Flag | Description |
-|---|---|
-| `--sim <name>` | Override simulation name (required to disambiguate when running multiple sims) |
-| `--seed <u64>` | Deterministic PRNG seed for loss, jitter, corruption, reordering, and random IPs |
-| `--core <n>` | Pin the single-threaded packet engine to CPU `<n>` |
-| `--spin <dur>` | Busy-wait up to `<dur>` (`<= 500us`) before sleeping on `timerfd` for sub-ms precision |
-| `--max-inflight-bytes <bytes>` | Override in-flight heap byte cap |
-| `--no-cgroup` | Skip systemd user cgroup v2 delegation (see [Section 7](#7-running-without-systemd---no-cgroup)) |
-| `--gui-port <port>` | Explicit TCP port on `127.0.0.1` (default: first free port from `7700`) |
-| `--no-gui` | Disable the HTTP/SSE GUI server |
-| `--metrics-port <port>` | Serve headless Prometheus `GET /metrics` only (requires `--no-gui`) |
-| `--events-log <path>` | Append structured JSONL events to a regular file (`0o600`) |
+The same asymmetric two-machine lab in both forms:
+
+```bash
+# Shorthand (machines are named `a` and `b`, IPs 10.0.0.1 and 10.0.0.2)
+netsim up --sim wan-cli --delay 25ms --bw 20Mbps --bw-b2a 100Mbps --seed 42
+```
+
+```toml
+name = "wan-toml"
+seed = 42
+
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.0.1/24"
+
+[[node]]
+name = "b"
+kind = "machine"
+ip = "10.0.0.2/24"
+
+[[link]]
+between = ["a", "b"]
+latency = "25ms"
+bandwidth = "100Mbps"
+a_to_b = { bandwidth = "20Mbps" }
+```
+
+Important CLI rules:
+- Passing `--seed` together with a TOML file is rejected; set `seed` inside the TOML file instead.
+- Passing `--sim <name>` with a TOML file overrides the file's top-level `name`.
+- Always pass `--sim <name>` when multiple simulations are running (check active names with `netsim ls`).
 
 ---
 
-## 5. Running Multiple Concurrent Simulations
+## 5. Running without systemd cgroups (`--no-cgroup`)
 
-Each simulation owns its own run directory, control socket, namespaces, and cgroup subtree — even if two simulations use identical IP ranges (`10.0.0.0/24`):
+In Docker containers, WSL, or minimal Linux VMs without user cgroup v2 delegation, pass `--no-cgroup` with a topology that does **not** set `cpu`, `memory`, or `pids` limits — for example `examples/wan_two_node.toml`:
 
 ```bash
-netsim up --sim lab1 --bw 1Gbps --delay 1ms &
-netsim up --sim lab2 --bw 10Mbps --delay 50ms &
-
-netsim ls
-netsim exec --sim lab1 a -- ping -c 2 b
-netsim exec --sim lab2 a -- ping -c 2 b
+netsim up --no-cgroup examples/wan_two_node.toml
 ```
 
-Pass `--sim <name>` to `exec`, `fault`, `scenario`, `stats`, `pcap`, `services`, and `logs` whenever more than one simulation is running.
+> **Note:** `examples/microservices_nat.toml` explicitly declares `cpu`, `memory`, and `pids` resource limits on `api` and `client`, so `netsim up --no-cgroup examples/microservices_nat.toml` is intentionally rejected at startup. Run `microservices_nat.toml` on a host with cgroup v2 delegation, or remove its resource-limit keys for a degraded run.
+
+### Teardown differences under `--no-cgroup`
+
+- **With cgroup v2 delegation (default):** pressing Ctrl-C freezes and terminates every machine cgroup via `cgroup.kill`, so both declared `[[service]]` processes and manual `netsim exec` processes exit with the simulation.
+- **With `--no-cgroup`:** `netsim` still tears down all namespaces, links, mounts, and declared `[[service]]` children on Ctrl-C, **but detached background processes you manually started via `netsim exec ... &` can outlive Ctrl-C**. Stop any manually backgrounded `exec` jobs in your shell (`kill "$PID"`) or verify with `ps -u "$USER"` after stopping a `--no-cgroup` run.
 
 ---
 
-## 6. Running Real Linux Daemons & Rootless Tips
+## 6. Running declarative services & checking readiness
 
-### Name resolution (`/etc/hosts` & DNS)
-Every machine automatically gets a bind-mounted `/etc/hosts` mapping every machine name (and `machine.nic` for multi-NIC nodes) to its IPv4 address(es), plus `host.netsim` when a gateway is present. You can run `curl http://api:8080/` or `ping dc.leaf-2.host-1` directly by name.
+If your host has cgroup v2 delegation and `python3`, try `examples/microservices_nat.toml`. Because `netsim up` prints its ready banner as soon as the network engine starts — slightly before declared services finish booting — check `netsim services` or use a bounded retry before curling an endpoint:
 
-### Working directory (`--workdir`)
-`netsim exec` preserves your current working directory by default. To start inside a machine's private `/tmp` or another directory (evaluated *after* private mounts are applied):
+**Terminal 1:**
+
 ```bash
-netsim exec --workdir /tmp a -- pwd
+netsim up examples/microservices_nat.toml --events-log /tmp/ms-events.jsonl
 ```
 
-### Daemons that call `setuid()` / `chown()` (`nginx`, `postgres`, `redis`)
-In default single-UID rootless mode (`subuid = "off"`), only UID `0` (mapped to your host user) exists inside the user namespace. Two clean ways to run privilege-dropping daemons:
+**Terminal 2:**
 
-1. **Keep the daemon on UID 0 inside the namespace (zero host setup):**
-   - For `nginx`: add `user root; master_process off;` and point temp/pid paths to `/tmp` (with `private_dirs = true`).
-   - For `redis-server`: runs cleanly out of the box (`redis-server --bind 0.0.0.0 --port 6379 --daemonize no`).
-2. **Enable multi-UID mapping (`subuid = "auto"` or `"require"`):**
-   - On hosts with the `uidmap` package (`newuidmap`/`newgidmap`) and entries in `/etc/subuid` + `/etc/subgid`, setting `subuid = "auto"` (or `"require"`) in your topology TOML maps a full range of subordinate UIDs (`0..65535+`), allowing unmodified `nginx`, `postgres`, `nobody` (`65534`), etc. to `setuid()`/`chown()` normally — still 100% rootless.
-
-### Testing `iptables` / `nftables` inside a router
-Any machine with `ip_forward = true` has `CAP_NET_ADMIN` inside its own network namespace, so real `iptables` / `nft` commands work rootlessly:
 ```bash
-netsim up examples/router_firewall.toml
-netsim exec --sim router-fw fw -- iptables -A FORWARD -p icmp -j DROP
-netsim exec --sim router-fw client -- ping -c 2 -W 1 server   # 100% packet loss
-netsim exec --sim router-fw fw -- iptables -F FORWARD
-netsim exec --sim router-fw client -- ping -c 2 -W 1 server   # succeeds
+# Confirm `api` transitions to `ready`
+netsim services --sim ms-nat
+
+# Bounded retry against the simulated internal HTTP service
+netsim exec --sim ms-nat client -- curl -fsS --retry 5 --retry-connrefused http://api:8080/ >/dev/null && echo "internal api OK"
+
+# Test outbound Internet through the rootless NAT gateway
+netsim exec --sim ms-nat client -- curl -fsS https://example.com/ | head -n 5
 ```
 
 ---
 
-## 7. Running Without systemd (`--no-cgroup`)
+## 7. Opening the live GUI over SSH
 
-Inside Docker containers, GitHub/GitLab runners, or minimal VMs without systemd user cgroup v2 delegation, pass `--no-cgroup`:
+`netsim up` binds its embedded web GUI to `127.0.0.1:<port>` — choosing `7700` by default or the next available port if `7700` is in use (or `--gui-port <port>` to pin a specific port).
+
+Read the exact port printed in the startup banner (or run `netsim ls` to see every running simulation's `gui` address), then forward that port from your laptop:
 
 ```bash
-netsim up --no-cgroup examples/microservices_nat.toml
+# Replace 7700 with the exact port shown by `netsim up` or `netsim ls`
+ssh -L 7700:127.0.0.1:7700 user@your-linux-host
 ```
 
-What works vs. what is disabled under `--no-cgroup`:
-- **Works:** All L3 networking, multi-NIC routers, NAT gateways, private `/tmp` & `/var/run`, link/topology faults, `pcap`, `stats`, `/metrics`, JSONL events, GUI, and declarative `[[service]]`.
-- **Strict `[[service]]` containment:** Under `--no-cgroup`, `netsim` launches each declared `[[service]]` inside its own `CLONE_NEWPID` namespace with a tiny PID 1 reaper and private `/proc`. Even `setsid()` double-forking daemons that ignore `SIGTERM` are atomically terminated by the kernel on stop, `Ctrl-C`, or `kill -9`.
-- **Disabled (requires cgroup v2):** `fault pause`/`resume`, `fault crash`/`restart`, `fault cpu`/`memory`, and per-machine `cpu`/`memory`/`pids` TOML limits. Detached background daemons started manually via `netsim exec` (not `[[service]]`) are not cgroup-tracked.
+Then open `http://127.0.0.1:7700` in your local browser.
 
 ---
 
-## 8. Viewing the GUI Over SSH
+## Next Steps
 
-The embedded GUI binds strictly to `127.0.0.1:<port>` (default `7700`). When running `netsim` on a remote Linux server or cloud VM, tunnel the port over SSH:
-
-```bash
-ssh -L 7700:127.0.0.1:7700 user@remote-linux-host
-```
-
-Then open **`http://127.0.0.1:7700`** in your local browser.
-
----
-
-**Next:** [Topology Reference →](topology-reference.md)
+- Define custom switches, multi-NIC routers, NAT gateways, and spine-leaf fabrics in the **[Topology Reference](topology-reference.md)**.
+- Practice live link cuts, throttles, partitions, and scripted scenarios in **[Faults & Chaos Scenarios](faults-and-chaos.md)**.

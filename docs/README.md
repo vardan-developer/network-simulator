@@ -1,20 +1,34 @@
-# `netsim` Documentation
+# netsim Documentation (v0.2.0)
 
-Welcome to the `netsim` documentation. Every guide below matches the current v2 codebase (`netsim 0.2.0`) and all CLI flags, TOML keys, metrics, and event names are verified against the source.
+`netsim` runs **unmodified Linux programs** (`curl`, `nginx`, `redis`, `iperf3`, PostgreSQL, your own binaries) inside isolated Linux network namespaces connected by a deterministic L3 packet simulator — with **no root, no sudo, no Docker, and no VMs**.
 
-## Guides
+Pick the task you want to try first:
 
-| Guide | What you'll learn |
+- **[Run two machines in 60 seconds](getting-started.md)** — install `netsim`, verify your Linux host with `netsim doctor`, boot a two-node WAN, and verify real RTT and throughput.
+- **[Cut a link and inject live faults](faults-and-chaos.md)** — partition nodes, add jitter or loss, throttle bandwidth, crash/pause machines, and replay scripted chaos timelines.
+- **[Read live stats, logs, PCAP, and Prometheus metrics](services-and-observability.md)** — supervise declarative services, inspect `/metrics`, capture `tshark`-compatible PCAP streams, and open the embedded web GUI.
+- **[Mount a shared network filesystem across nodes](shared-storage.md)** — expose a directory from a storage machine and watch POSIX file I/O experience real simulated latency, throttling, partitions, and server restarts.
+
+---
+
+## All Guides
+
+| Guide | What you will learn |
 |---|---|
-| **[Getting Started](getting-started.md)** | Install & build on Linux, run `netsim doctor --fix --bench`, boot 2-machine and TOML topologies, run real daemons (`nginx`, `redis`, `iperf3`, `iptables`), multi-UID `subuid`, `--no-cgroup` containers, and SSH-tunneling the GUI. |
-| **[Topology Reference](topology-reference.md)** | Complete TOML schema for `[limits]`, `[profile.*]`, `[[spine_leaf]]`, `[[node]]`, multi-NIC routers (`[[node.nic]]`, `[[node.route]]`, `ip_forward`), built-in NAT gateways (`kind = "gateway"`), `[[link]]`, `[[service]]`, and `[[share]]` mounts. |
-| **[Faults & Chaos Scenarios](faults-and-chaos.md)** | Every live `netsim fault` command (link physics, burst loss, jitter, ECN, PMTU, partitions, `pause`/`crash`/`restart`, cgroup `cpu`/`memory` overrides), fault composition rules, and timed `netsim scenario` TOML files. |
-| **[Services & Observability](services-and-observability.md)** | Declarative `[[service]]` supervision & strict `--no-cgroup` PID namespace containment, `netsim stats --watch`, live `netsim pcap` (`tcpdump`/`tshark`/`wireshark`), complete Prometheus `/metrics` catalog, JSONL/SSE event schema, and embedded SVG GUI. |
-| **[Shared Network FS](shared-storage.md)** | Built-in rootless FUSE-over-TCP shared storage (`[[share]]`, `[[node.mount]]`, `[[spine_leaf.mount]]`) where file I/O traverses real simulated links (latency, bandwidth, loss, partitions, `pause`/`crash`/`restart`), plus cross-machine `flock` locking and `/metrics`. |
-| **[Benchmarks & Scaling](benchmarks.md)** | Exact GCP `c3-standard-8`, `n2-custom-12-65536`, and 4-vCPU VM hardware specs, sub-ms delay fidelity, `35.9 Gbps` multi-core scaling, `8,000`-machine scale sweep, real-app measurements, and reproduction commands. |
+| [Getting Started](getting-started.md) | Installation, `PATH` setup, `netsim doctor`, first two-machine lab, systemd-free `--no-cgroup` path, dynamic GUI port forwarding, and teardown rules. |
+| [Topology Reference](topology-reference.md) | Complete TOML schema for `[profile.*]`, `[[node]]`, `[[spine_leaf]]`, `[[link]]`, `[limits]`, multi-NIC routers, NAT gateways, units, and exact validation domains. |
+| [Faults & Chaos Scenarios](faults-and-chaos.md) | Live `netsim fault` commands, exact fault composition and stacking rules, machine `pause`/`crash`/`cpu`/`memory`, and declarative `[[event]]` scenarios. |
+| [Services, Metrics, Events & GUI](services-and-observability.md) | `[[service]]` lifecycle states, readiness probes, `netsim logs`, Prometheus `/metrics`, JSONL `--events-log`, `netsim pcap`, and the 4 Hz live web GUI. |
+| [Shared Network Storage (NetFS)](shared-storage.md) | Rootless FUSE-over-TCP (`[[share]]`, `[[node.mount]]`), uncached vs cached behavior, `soft`/`hard` timeouts, and confinement/integrity guarantees. |
+| [Benchmarks & Scaling](benchmarks.md) | Measured latency floor, throughput, multi-simulator scaling, 8,000-machine Clos sweeps, real-app measurements, and reproducible test commands. |
+| [Contributing & Architecture](contributing.md) | Module layout, embedding the deterministic `netsim` library crate, and five end-to-end change maps for contributors. |
 
-## Related Files
+---
 
-- **[`README.md`](../README.md)** — Project overview, 30-second quickstart, and highlights.
-- **[`ARCHITECTURE.md`](../ARCHITECTURE.md)** — Engine internals, syscall ordering, routing/queue math, and module layout.
-- **[`examples/`](../examples/)** — Five self-contained, live-tested TOML topologies ready to run with `netsim up`.
+## How these docs stay accurate
+
+This directory (`docs/`) is the single source of truth for both GitHub Markdown and the [published multi-page site](https://vardan-developer.github.io/network-simulator/guide/). On every push, CI runs:
+
+1. `cargo test --doc` — compiles and executes the Rust library examples.
+2. `cargo test --test docs_verify` — parses every `examples/*.toml` file and fenced TOML snippet in `docs/*.md`, checks documented Prometheus metric names against `src/metrics.rs`, checks `ServiceState` names against `src/service.rs`, and verifies all relative doc links.
+3. `mdbook build` — verifies the multi-page site builds cleanly from `docs/SUMMARY.md`.

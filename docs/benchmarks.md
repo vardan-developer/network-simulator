@@ -1,31 +1,35 @@
-# Benchmarks & Scaling Guide
+# Benchmarks & Scaling
 
-This page records the full verified benchmark suite run on Google Cloud Spot VMs and a 4-vCPU Linux VM, along with exact machine specs and copy-pasteable commands so anyone can reproduce and verify the numbers independently.
+This page records historical verified measurements across three Linux test hosts, paired with exact probes, repetitions, revisions, and reproducible commands.
+
+> **Historical data vs live host estimates:** Tables in Sections 1–5 are historical benchmark runs captured on the exact commits and hardware listed below. Your own Linux host will differ by CPU speed, virtualization layer, and kernel version — run `netsim doctor --bench` to measure your machine directly.
 
 ---
 
-## 1. Test Machines & Build Provenance
+## 1. Test Machines & Provenance
 
-All hosts ran release builds (`cargo build --release --bins`), cgroup v2 enabled, with `netsim doctor --fix --yes --bench` applied (raising `net.core.rmem_max` / `wmem_max` to `16 MiB` and loading `tcp_bbr` + `tcp_dctcp`). Every run ended with **`0` stray processes**.
+All hosts ran release builds (`cargo build --release --bins`), cgroup v2 enabled, with `netsim doctor --fix --yes --bench` applied (`rmem_max`/`wmem_max = 16 MiB`, `tcp_bbr`, `tcp_dctcp`).
 
-| Label | Provider / Instance | CPU | vCPU / RAM | OS, Kernel & Clock | Commit Tested |
+| Label | Provider / Instance | CPU | vCPU / RAM | OS, Kernel & Clock | Commit |
 |---|---|---|---|---|---|
-| **GCP C3** | Google Cloud `c3-standard-8` (Spot, `asia-south1-b`) | Intel Xeon Platinum 8481C @ 2.70 GHz (Sapphire Rapids) | 8 vCPU (4 phys cores) / 32 GiB | Debian 12 (`bookworm`), `6.1.0-57-cloud-amd64`, `tsc` | `deacdf4` (release) |
-| **GCP N2** | Google Cloud `n2-custom-12-65536` (Spot, `asia-south1-a`) | Intel Xeon @ 2.80 GHz | 12 vCPU (6 phys cores) / 64 GiB | Debian 12 (`bookworm`), `6.1.0-57-cloud-amd64`, `tsc` | `deacdf4` (release) |
-| **4-vCPU VM** | KVM Linux VM | 4 vCPU | 4 vCPU / 8 GiB | Kali / Debian rolling, `7.1.5+kali-cloud-amd64`, `kvm-clock` | `f7d2d7a` (v2, post-M7) |
+| **GCP C3** | Google Cloud `c3-standard-8` (`asia-south1-b`) | Intel Xeon Platinum 8481C @ 2.70 GHz | 8 vCPU (4 phys cores) / 32 GiB | Debian 12, `6.1.0-57-cloud-amd64`, `tsc` | `deacdf4` |
+| **GCP N2** | Google Cloud `n2-custom-12-65536` (`asia-south1-a`) | Intel Xeon @ 2.80 GHz | 12 vCPU (6 phys cores) / 64 GiB | Debian 12, `6.1.0-57-cloud-amd64`, `tsc` | `deacdf4` |
+| **4-vCPU VM** | KVM Linux VM | 4 vCPU | 4 vCPU / 8 GiB | Kali / Debian rolling, `7.1.5+kali-cloud-amd64`, `kvm-clock` | `f7d2d7a` |
 
-> **Build provenance note:** GCP `c3-standard-8` and `n2-custom-12-65536` benchmarked the packet engine, delay fidelity, peak TCP throughput, real Linux apps, and 8,000-machine scale on `deacdf4` (prior to Milestone 7's pure-Rust `rtnetlink` + parallel boot rewrite). Milestone 7 (`eb24a43`) subsequently accelerated boot **6.3×** and teardown **15.9×** (verified on the 4-vCPU VM at `f7d2d7a`), while keeping the single-threaded packet forwarding path unchanged.
+*(Milestone 7 at `eb24a43` replaced sequential `ip` subprocess boot with parallel pure-Rust `rtnetlink`, accelerating boot **6.3×** and teardown **15.9×** on the 4-vCPU VM while keeping the single-threaded forwarding loop unchanged.)*
 
 ---
 
-## 2. Latency Floor & Sub-Millisecond Delay Fidelity (GCP `c3-standard-8`)
+## 2. Latency Floor & Sub-Millisecond Delay Fidelity
 
-Two machines, `--core 0 --spin 500us --bw 0`, measured via 200-sample TCP RTT probe and internal engine delivery lateness histograms:
+- **Host & Commit:** GCP `c3-standard-8`, `deacdf4`
+- **Setup:** 2 machines, `--core 0 --spin 500us --bw 0`, MTU `1500`
+- **Probe & Reps:** 200-sample TCP round-trip probe (`__doctor-bench-worker rtt`) + internal engine delivery lateness histogram
 
-- **Zero-delay floor (`--delay 0ms`):**
-  - `--spin 0`: `29.6 µs` min · `30.4 µs` p50 · `99.8 µs` p99 (`ping` avg `35 µs`)
-  - `--spin 100us`: `30.1 µs` min · `31.0 µs` p50 · `37.7 µs` p99 (`ping` avg `35 µs`)
-  - `--spin 500us`: **`29.7 µs` min · `30.5 µs` p50 · `36.8 µs` p99** (`ping` avg `35 µs`, `tun_write` p50 `3.0 µs`, engine lateness `1.0 / 2.0 µs`)
+Zero-delay baseline (`--delay 0ms`):
+- `--spin 0`: `29.6 µs` min · `30.4 µs` p50 · `99.8 µs` p99 (`ping` avg `35 µs`)
+- `--spin 100us`: `30.1 µs` min · `31.0 µs` p50 · `37.7 µs` p99 (`ping` avg `35 µs`)
+- `--spin 500us`: **`29.7 µs` min · `30.5 µs` p50 · `36.8 µs` p99** (`tun_write` p50 `3.0 µs`, engine lateness `1.0 / 2.0 µs`)
 
 | Target RTT (1-Way Link Delay) | Measured TCP p50 | Measured TCP p99 | Overhead vs Target | Engine Delivery Lateness (p50 / p99) |
 |---|---:|---:|---:|---:|
@@ -39,11 +43,13 @@ Two machines, `--core 0 --spin 500us --bw 0`, measured via 200-sample TCP RTT pr
 
 ---
 
-## 3. Peak TCP Throughput & Multi-Core Scaling
+## 3. Peak TCP Throughput & Multi-Simulator Scaling
 
-Measured with the bundled `loadgen` binary (3 s TCP streams, `--delay 0ms --bw 0 --spin 100us`, zero GSO/GRO, **`0` overload drops**):
+- **Host & Commit:** GCP `c3-standard-8` and `n2-custom-12-65536`, `deacdf4`
+- **Probe & Traffic:** Bundled `loadgen`, 3-second TCP streams, `--delay 0ms --bw 0 --spin 100us`, zero GSO/GRO, `0` overload drops
 
-### Single-Simulator Peak (`c3-standard-8`)
+### Single Simulator (`c3-standard-8`)
+
 | MTU | Flows | Throughput | `tun_write` p50 | Overload Drops |
 |---:|---:|---:|---:|---:|
 | `1500` | `1` | **`2.91 Gbps`** (`doctor --bench`: `2.98 Gbps`) | `2.0 µs` | `0` |
@@ -51,8 +57,9 @@ Measured with the bundled `loadgen` binary (3 s TCP streams, `--delay 0ms --bw 0
 | `9000` | `1` | **`11.38–12.11 Gbps`** | `3.0 µs` | `0` |
 | `9000` | `4` | `9.51 Gbps` | `3.0 µs` | `0` |
 
-### Parallel Independent Simulators (Pinned Distinct Cores, MTU `9000`, 1 Flow/Sim)
-| Parallel Sims (`K`) | GCP `c3-standard-8` (4 phys / 8 vCPU) | GCP `n2-custom-12-65536` (6 phys / 12 vCPU) |
+### Multiple Independent Simulators (Pinned Distinct Cores, MTU `9000`, 1 Flow/Sim)
+
+| Independent Simulators (`K`) | GCP `c3-standard-8` (4 phys / 8 vCPU) | GCP `n2-custom-12-65536` (6 phys / 12 vCPU) |
 |---:|---:|---:|
 | `K = 1` | `12.11 Gbps` | `6.72 Gbps` |
 | `K = 2` | `19.91 Gbps` (`9.33–10.58 Gbps`/sim) | `14.88 Gbps` (`7.23–7.65 Gbps`/sim) |
@@ -62,11 +69,13 @@ Measured with the bundled `loadgen` binary (3 s TCP streams, `--delay 0ms --bw 0
 
 ---
 
-## 4. Large-Scale Fabric Sweep (`500 → 8,000` Live Machines)
+## 4. Large-Scale Clos Fabric Sweeps (`10 → 8,000` Simulated Machines)
 
-### GCP `n2-custom-12-65536` (64 GiB RAM, 2-spine Clos, `--core 0 --spin 100us`, `[limits]` raised for `5,000+`)
+### GCP `n2-custom-12-65536` (`deacdf4`, 64 GiB RAM, 2-spine Clos, `--core 0 --spin 100us`)
 
-| Machines (`M`) | Switches (`S`) | Route Entries | Engine RSS | Total Sys RAM (`MiB/M`) | Open FDs (`NOFILE` auto-raised) | Cross-Spine TCP RTT p50 / p99 | Fault RPC | Live Cross-Fabric `iperf3` |
+- **Probe:** Cross-spine TCP RTT (20 samples) + live `fault down`/`clear` RPC round-trip + `iperf3` at `5,000` and `8,000` machines.
+
+| Machines (`M`) | Switches (`S`) | Route Entries | Engine RSS | Total Sys RAM (`MiB/M`) | Open FDs (`NOFILE`) | Cross-Spine TCP RTT p50 / p99 | Fault RPC | Cross-Fabric `iperf3` |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `500` | `12` | `6,144` | `8.0 MiB` | `198 MiB` (`0.40`) | `1,513` (`1,888`) | `42.8 / 69.8 µs` | `3.2 ms` | — |
 | `1,000` | `22` | `22,484` | `11.5 MiB` | `357 MiB` (`0.36`) | `3,013` (`3,388`) | `41.9 / 71.9 µs` | `3.3 ms` | — |
@@ -75,41 +84,9 @@ Measured with the bundled `loadgen` binary (3 s TCP streams, `--delay 0ms --bw 0
 | `5,000` | `27` | `135,729` | `35.6 MiB` | `1,975 MiB` (`0.40`) | `15,013` (`15,388`) | `41.2 / 45.8 µs` | `3.4 ms` | **`1,560 Mbps`** |
 | **`8,000`** | **`42`** | **`337,764`** | **`68.4 MiB`** | **`3,233 MiB` (`0.40`)** | **`24,013` (`24,388`)** | **`42.1 / 79.8 µs`** | **`3.7 ms`** | **`1,546 Mbps`** |
 
-### GCP `c3-standard-8` (`10 → 1,000` Machines, `--core 0 --spin 500us`)
-| Machines (`M`) | Switches (`S`) | Engine RSS | Total Sys RAM (`MiB/M`) | Open FDs (`NOFILE`) | Cross-Spine TCP RTT p50 / p99 | Fault RPC |
-|---:|---:|---:|---:|---:|---:|---:|
-| `10` | `4` | `5.6 MiB` | `1.9 MiB` (`0.19`) | `43` (`1,024`) | `36.5 / 100.6 µs` | `2.3 ms` |
-| `100` | `6` | `5.8 MiB` | `22.2 MiB` (`0.22`) | `313` (`1,024`) | `36.5 / 48.9 µs` | `2.1 ms` |
-| `250` | `12` | `6.7 MiB` | `59.7 MiB` (`0.24`) | `763` (`1,138`) | `36.3 / 80.9 µs` | `2.2 ms` |
-| `500` | `12` | `8.0 MiB` | `165.0 MiB` (`0.33`) | `1,513` (`1,888`) | `36.2 / 43.8 µs` | `2.4 ms` |
-| **`1,000`** | **`22`** | **`11.5 MiB`** | **`365.1 MiB` (`0.37`)** | **`3,013` (`3,388`)** | **`36.3 / 42.2 µs`** | **`2.2 ms`** |
+### Parallel `rtnetlink` Boot & Teardown (4-vCPU KVM VM, `f7d2d7a`)
 
----
-
-## 5. Real Unmodified Linux Applications (GCP `c3-standard-8`)
-
-Hybrid topology: 2-spine / 2-leaf DC (`1 Gbps`, `100 µs`/hop = `0.4 ms` RTT, `256 KB` buffer, `ecn_k = 32 KB`) linked to an `internet` switch and `office` client over a `100 Mbps`, `25 ms` one-way (`50 ms` RTT), `512 KB` buffer WAN link.
-
-- **`iperf3` congestion control & active ECN:**
-  - DC `1 Gbps` (`0.4 ms` RTT), CUBIC: **`940.5 Mbps`** (`33` retransmits, `33` queue drops)
-  - DC `1 Gbps` (`0.4 ms` RTT), BBR: **`939.5 Mbps`**
-  - DC `1 Gbps` (`0.4 ms` RTT), **DCTCP + `tcp_ecn=1` (`-P 4`)**: **`843.2 Mbps`**, **`0` retransmits**, **`0` queue drops**, **`28,866` ECN CE marks**
-  - WAN `100 Mbps` (`50 ms` RTT): CUBIC **`85.6 Mbps`** · BBR **`85.2 Mbps`**
-- **`nginx` + `curl` + `netsim pcap | tshark`:**
-  - WAN HTTP `200 OK`: `ttfb = 101.9 ms` (exact `2 × 50 ms` TCP SYN + HTTP GET), 1 MB payload `2.50 MB/s`
-  - `tshark` decoded `GET /index.html` and `GET /payload.bin` live from `netsim pcap`
-  - Survived live `fault down dc.leaf-2 dc.spine-1` via ECMP failover
-  - Timed out (`curl` exit `28`) under `fault pause` and recovered immediately on `fault resume`
-- **`redis-server` + `redis-benchmark` (`-c 10`):**
-  - DC (`0.4 ms` RTT): **`11,152.4 req/s`** (`avg = 0.88 ms`, `p50 = 0.88 ms`, `p99 = 0.91 ms`)
-  - WAN (`50 ms` RTT): **`190.7 req/s`** (`avg = 50.74 ms`, `p50 = 50.75 ms`, `p99 = 50.82 ms`)
-  - DC + `2%` packet loss: **`896.9 req/s`** (`p50 = 0.88 ms`, **`p99 = 208.90 ms`** — exact Linux 200 ms TCP RTO spike)
-
----
-
-## 6. v2 Fast Parallel `rtnetlink` Boot & Teardown (4-vCPU KVM VM, `f7d2d7a`)
-
-Measured using `scripts/stress_bench.sh` after Milestone 7 replaced sequential `ip` subprocesses with pure-Rust parallel `rtnetlink`:
+- **Probe:** `scripts/stress_bench.sh` (`--sizes "10,50,100,250,500"`), 4-hop ICMP ping + `fault down`/`clear` RPC.
 
 | Topology Size | Boot Time | Teardown Time | Engine RSS | RSS / Machine | 4-Hop Ping RTT | Fault RPC |
 |---|---:|---:|---:|---:|---:|---:|
@@ -121,35 +98,60 @@ Measured using `scripts/stress_bench.sh` after Milestone 7 replaced sequential `
 
 ---
 
-## 7. How to Reproduce on Your Machine
+## 5. Real Unmodified Applications (`c3-standard-8`, `deacdf4`)
 
-### Quick sanity + 2-machine benchmark
+Hybrid topology: 2-spine / 2-leaf DC (`1 Gbps`, `100 µs`/hop = `0.4 ms` RTT, `256 KB` buffer, `ecn_k = 32 KB`) + WAN (`100 Mbps`, `25 ms` one-way / `50 ms` RTT, `512 KB` buffer).
+
+- **`iperf3`:** DC CUBIC `940.5 Mbps` (`33` queue drops), DC BBR `939.5 Mbps`, DC **DCTCP + `tcp_ecn=1` (`-P 4`) `843.2 Mbps` with `0` retransmits, `0` queue drops, and `28,866` ECN CE marks**; WAN CUBIC `85.6 Mbps` / BBR `85.2 Mbps`.
+- **`nginx` + `curl` + `netsim pcap | tshark`:** WAN HTTP `200 OK` TTFB `101.9 ms` (`2 × 50 ms` SYN + GET), survived live `fault down` via ECMP failover, timed out under `fault pause` and recovered on `fault resume`.
+- **`redis-server` + `redis-benchmark -c 10`:** DC `11,152 req/s` (`p50 = 0.88 ms`), WAN `190.7 req/s` (`p50 = 50.75 ms`), DC + `2%` loss `896.9 req/s` (`p99 = 208.90 ms`, exact Linux 200 ms TCP RTO spike).
+
+---
+
+## 6. Reproduce on Your Host
+
+### Built-in host micro-benchmark (recommended first check)
+
 ```bash
-./scripts/install.sh
-netsim doctor --fix --yes --bench
+netsim doctor --bench
 ```
 
-### Sub-millisecond RTT floor & delay fidelity
+### Quick 2-second ICMP RTT smoke check
+
+*(This 20-packet `ping` is a fast sanity check for your host's RTT floor — it does not reproduce the 200-sample TCP table above.)*
+
 ```bash
 netsim up --sim lat --no-gui --core 0 --spin 500us --bw 0 --delay 0ms &
+UP_PID=$!
+sleep 0.5
 netsim exec --sim lat a -- ping -c 20 -i 0.05 b
-# Repeat with --delay 50us, 250us, 500us, 1ms, 5ms, 25ms
+kill -INT "$UP_PID" && wait "$UP_PID"
 ```
 
 ### Single-core peak TCP throughput (`MTU 9000`)
+
 ```bash
 netsim up --sim tp --no-gui --core 0 --spin 100us --bw 0 --delay 0ms --mtu 9000 --link-mtu 9000 &
+UP_PID=$!
+sleep 0.5
 netsim exec --sim tp b -- loadgen server 10.0.0.2:5201 &
+SRV_PID=$!
+sleep 0.3
 netsim exec --sim tp a -- loadgen client 10.0.0.2:5201 3 1
+kill "$SRV_PID" 2>/dev/null || true
+kill -INT "$UP_PID" && wait "$UP_PID"
 ```
 
-### Automated Clos scale sweep
+### Full automated scale & throughput sweep
+
+All milestone scripts (`scripts/m1_bench.sh`..`m6_bench.sh`) and `scripts/stress_bench.sh` share `scripts/lib_common.sh` for exact runtime-path resolution and owned-PID cleanup (never terminating unrelated user processes), and `stress_bench.sh` exits non-zero if any measurement fails:
+
 ```bash
 ./scripts/stress_bench.sh --sizes "10,50,100,250,500" --duration 2
 ```
 
-### Scaling to 5,000–8,000 machines on a 64 GiB Linux host
-Raise `[limits]` in your topology TOML (`netsim` automatically raises soft `RLIMIT_NOFILE` up to the host hard limit — check `ulimit -Hn`, typically `1048576` on modern Debian/Ubuntu):
+### Example 8,000-machine Clos topology (64 GiB Linux host)
+
 ```toml
 name = "scale-8k"
 seed = 1

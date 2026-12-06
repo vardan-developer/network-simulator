@@ -1,21 +1,24 @@
-# Shared network filesystem over simulated links (Milestone 11)
+# Shared network filesystem over simulated links (rootless FUSE-over-TCP).
+# Host prerequisites: `/dev/fuse` readable/writable by your user.
 #
-# Run:
+# Terminal 1:
 #   netsim up examples/shared_storage.toml
 #
-# Try:
+# Terminal 2 — cross-machine POSIX writes/reads + read-only mount check:
 #   netsim exec --sim shared-fs worker-1 -- sh -c 'echo hello > /mnt/shared/test.txt'
 #   netsim exec --sim shared-fs worker-2 -- cat /mnt/shared/test.txt
 #   netsim exec --sim shared-fs reader -- cat /mnt/shared/test.txt
-#   netsim exec --sim shared-fs reader -- touch /mnt/shared/nope       # EROFS (read_only)
+#   netsim exec --sim shared-fs reader -- touch /mnt/shared/nope       # fails with EROFS (read_only)
 #
-# Test real network physics & faults on file I/O:
-#   netsim fault --sim shared-fs delay storage sw 40ms                # every stat/read sees +80ms RTT
+# Observe simulated network physics on uncached file I/O (+80 ms link RTT):
+#   netsim fault --sim shared-fs delay storage sw 40ms
+#   netsim exec --sim shared-fs worker-1 -- sh -c 'time cat /mnt/shared/test.txt'
+#
+# Compare `soft` timeout (~2s ETIMEDOUT) vs `hard` recovery on partition:
 #   netsim fault --sim shared-fs partition storage worker-1,worker-2,soft-client
-#   netsim exec --sim shared-fs soft-client -- cat /mnt/shared/test.txt  # fails with ETIMEDOUT (~2s)
+#   netsim exec --sim shared-fs soft-client -- cat /mnt/shared/test.txt  # fails with ETIMEDOUT
 #   netsim fault --sim shared-fs clear
-#   netsim fault --sim shared-fs pause storage                        # stalls client reads until resume
-#   netsim fault --sim shared-fs resume storage
+#   netsim exec --sim shared-fs worker-1 -- cat /mnt/shared/test.txt     # succeeds cleanly
 
 name = "shared-fs"
 

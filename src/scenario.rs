@@ -1,3 +1,28 @@
+//! Declarative TOML fault scenario parser and validator.
+//!
+//! Scenarios describe time-ordered fault injection sequences (`[[event]]` blocks with `at`,
+//! `action`, and optional `duration`) executed deterministically against a running simulation
+//! via `netsim scenario run`.
+//!
+//! # Example
+//!
+//! ```rust
+//! use netsim::scenario::parse_scenario_str;
+//!
+//! let src = r#"
+//! [[event]]
+//! at = "1s"
+//! action = "delay"
+//! a = "a"
+//! b = "b"
+//! delay = "50ms"
+//! duration = "5s"
+//! "#;
+//! let events = parse_scenario_str("demo.toml", src).unwrap();
+//! assert_eq!(events.len(), 1);
+//! assert_eq!(events[0].at_ns, 1_000_000_000);
+//! ```
+
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::collections::HashSet;
