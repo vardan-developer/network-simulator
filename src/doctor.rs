@@ -407,6 +407,9 @@ mod linux {
     impl FixAction {
         fn display_cmd(&self) -> String {
             match self {
+                FixAction::Modprobe(mods) if mods.len() > 1 => {
+                    format!("sudo modprobe -a {}", mods.join(" "))
+                }
                 FixAction::Modprobe(mods) => format!("sudo modprobe {}", mods.join(" ")),
                 FixAction::Sysctl { key, value } => format!("sudo sysctl -w {key}={value}"),
             }
@@ -418,6 +421,9 @@ mod linux {
             match self {
                 FixAction::Modprobe(mods) => {
                     cmd.arg("modprobe");
+                    if mods.len() > 1 {
+                        cmd.arg("-a");
+                    }
                     for m in mods {
                         cmd.arg(m);
                     }
@@ -1038,7 +1044,11 @@ mod linux {
         } else {
             let mut fix_parts = Vec::new();
             if !missing_mods.is_empty() {
-                fix_parts.push(format!("sudo modprobe {}", missing_mods.join(" ")));
+                if missing_mods.len() > 1 {
+                    fix_parts.push(format!("sudo modprobe -a {}", missing_mods.join(" ")));
+                } else {
+                    fix_parts.push(format!("sudo modprobe {}", missing_mods[0]));
+                }
                 fixes.push(FixAction::Modprobe(missing_mods));
             }
             if !cc_list.contains(&"cubic") {
