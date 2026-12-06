@@ -12,8 +12,9 @@
 [![Platform](https://img.shields.io/badge/Platform-Linux-141417?style=flat-square&logo=linux&logoColor=34FAC8)](#requirements--scope)
 [![Rootless](https://img.shields.io/badge/Privileges-Rootless%20(Zero%20Sudo)-16A34A?style=flat-square)](#how-it-works)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB?style=flat-square)](LICENSE)
+[![Docs](https://img.shields.io/badge/Docs-GitHub%20Pages-34FAC8?style=flat-square&logo=githubpages&logoColor=141417)](https://vardan-developer.github.io/network-simulator/)
 
-[Quickstart](#30-second-quickstart) · [Why netsim](#how-netsim-compares) · [Examples](#ready-to-run-examples) · [Benchmarks](#benchmarks) · [Docs](docs/README.md) · [Architecture](ARCHITECTURE.md)
+[Quickstart](#30-second-quickstart) · [Why netsim](#how-netsim-compares) · [Examples](#ready-to-run-examples) · [Benchmarks](#benchmarks) · [Docs Site](https://vardan-developer.github.io/network-simulator/) · [Architecture](ARCHITECTURE.md)
 
 </div>
 
@@ -265,7 +266,7 @@ See **[ARCHITECTURE.md](ARCHITECTURE.md)** for full internals, syscall ordering,
 
 ## Reference
 
-Full guides live in **[`docs/`](docs/README.md)**:
+Full documentation is hosted at **[vardan-developer.github.io/network-simulator](https://vardan-developer.github.io/network-simulator/)** (and readable directly in **[`docs/`](docs/README.md)**):
 - **[Getting Started](docs/getting-started.md)** — Install, `doctor --fix --bench`, real daemons, `subuid`, `--no-cgroup`, SSH GUI tunnel
 - **[Topology Reference](docs/topology-reference.md)** — Complete TOML schema, defaults, `[limits]`, multi-NIC routers, NAT gateways, `[[service]]`
 - **[Faults & Chaos Scenarios](docs/faults-and-chaos.md)** — Every `netsim fault` subcommand, composition rules, and `netsim scenario` TOML
