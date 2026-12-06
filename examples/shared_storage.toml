@@ -1,0 +1,97 @@
+# Shared network filesystem over simulated links (Milestone 11)
+#
+# Run:
+#   netsim up examples/shared_storage.toml
+#
+# Try:
+#   netsim exec --sim shared-fs worker-1 -- sh -c 'echo hello > /mnt/shared/test.txt'
+#   netsim exec --sim shared-fs worker-2 -- cat /mnt/shared/test.txt
+#   netsim exec --sim shared-fs reader -- cat /mnt/shared/test.txt
+#   netsim exec --sim shared-fs reader -- touch /mnt/shared/nope       # EROFS (read_only)
+#
+# Test real network physics & faults on file I/O:
+#   netsim fault --sim shared-fs delay storage sw 40ms                # every stat/read sees +80ms RTT
+#   netsim fault --sim shared-fs partition storage worker-1,worker-2,soft-client
+#   netsim exec --sim shared-fs soft-client -- cat /mnt/shared/test.txt  # fails with ETIMEDOUT (~2s)
+#   netsim fault --sim shared-fs clear
+#   netsim fault --sim shared-fs pause storage                        # stalls client reads until resume
+#   netsim fault --sim shared-fs resume storage
+
+name = "shared-fs"
+
+[profile.lan]
+bandwidth = "1Gbps"
+latency = "1ms"
+
+[profile.wan]
+bandwidth = "25Mbps"
+latency = "20ms"
+
+[[node]]
+name = "sw"
+kind = "switch"
+
+[[node]]
+name = "storage"
+kind = "machine"
+ip = "10.20.0.10/24"
+
+[[node]]
+name = "worker-1"
+kind = "machine"
+ip = "10.20.0.11/24"
+  [[node.mount]]
+  share = "cluster-data"
+  path = "/mnt/shared"
+
+[[node]]
+name = "worker-2"
+kind = "machine"
+ip = "10.20.0.12/24"
+  [[node.mount]]
+  share = "cluster-data"
+  path = "/mnt/shared"
+
+[[node]]
+name = "reader"
+kind = "machine"
+ip = "10.20.0.13/24"
+  [[node.mount]]
+  share = "cluster-data"
+  path = "/mnt/shared"
+  read_only = true
+
+[[node]]
+name = "soft-client"
+kind = "machine"
+ip = "10.20.0.14/24"
+  [[node.mount]]
+  share = "cluster-data"
+  path = "/mnt/shared"
+  mode = "soft"
+  timeout = "2s"
+
+[[link]]
+between = ["storage", "sw"]
+profile = "lan"
+
+[[link]]
+between = ["worker-1", "sw"]
+profile = "lan"
+
+[[link]]
+between = ["worker-2", "sw"]
+profile = "wan"
+
+[[link]]
+between = ["reader", "sw"]
+profile = "lan"
+
+[[link]]
+between = ["soft-client", "sw"]
+profile = "lan"
+
+[[share]]
+name = "cluster-data"
+server = "storage"
+port = 20490

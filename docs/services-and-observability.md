@@ -128,6 +128,14 @@ Pcap taps observe packets **post-impairment** (after bandwidth/latency/loss/ECN/
 | `netsim_service_ready` | gauge | `service`, `machine` | `1` when service passed `ready_tcp` (or has no probe and is up) |
 | `netsim_service_restarts_total` | counter | `service`, `machine` | Total restarts for the service |
 
+#### Shared Storage Mounts (`machine`, `share`, `path`)
+| Metric | Type | Extra Labels | Description |
+|---|---|---|---|
+| `netsim_mount_ops_total` | counter | — | Total FUSE operations serviced for this mount |
+| `netsim_mount_errors_total` | counter | — | Transport/timeout errors (e.g., `soft` `ETIMEDOUT`) |
+| `netsim_mount_bytes_total` | counter | `dir="read\|write"` | File payload bytes read or written over TCP |
+| `netsim_mount_reconnects_total` | counter | — | TCP reconnect attempts to the storage server |
+
 ---
 
 ## 5. Structured Events (JSONL File & `/api/events` SSE)
@@ -182,4 +190,4 @@ Starts automatically on the first free port from `7700` (unless `--no-gui` is pa
 
 ---
 
-**Next:** [Benchmarks & Scaling →](benchmarks.md)
+**Next:** [Shared Network FS →](shared-storage.md)

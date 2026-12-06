@@ -2,7 +2,7 @@
 
 Run unmodified Linux programs on simulated machines joined by a simulated L3 network (links, switches, multi-NIC Linux routers, NAT gateways, faults, declarative services). Programs use the real Linux kernel TCP/UDP/ICMP stack; only the wires, queues, and network infrastructure are simulated.
 
-**Scope:** Linux runtime, IPv4 L3, rootless (zero `sudo` required), minimal zero-bloat Rust dependency footprint (10 crates total). Portable modules (`topo`, `route`, `port`, `packet`, `netlink`, `gateway`, `metrics`, `events`, `service`, `gui`) also compile and unit-test on macOS.
+**Scope:** Linux runtime, IPv4 L3, rootless (zero `sudo` required), minimal zero-bloat Rust dependency footprint (10 crates total). Portable modules (`topo`, `route`, `port`, `packet`, `netlink`, `gateway`, `metrics`, `events`, `service`, `netfs`, `gui`) also compile and unit-test on macOS.
 
 ---
 
@@ -16,6 +16,7 @@ Run unmodified Linux programs on simulated machines joined by a simulated L3 net
 | **gateway** | A built-in rootless NAT/host gateway (`kind = "gateway"`) running in a dedicated helper netns (`netns_gw`) that bridges simulated IPv4 TCP/UDP/DNS/ICMP flows onto the host network with an SSRF/RFC1918/IMDS/host-IP policy filter. |
 | **link / port** | Full duplex link made of two independent directed **ports** (`a -> b`, `b -> a`). Each port owns its own queue, bandwidth, latency, jitter, loss, MTU, buffer, ECN threshold, framing, RNG, and counters. |
 | **service** | A declarative long-running process (`[[service]]`) supervised inside a simulated machine's namespaces, private mounts, and cgroup, with TCP readiness probing, restart policies, and log capture. |
+| **share / mount** | Built-in rootless FUSE-over-TCP shared network filesystem (`[[share]]` + `[[node.mount]]` / `[[spine_leaf.mount]]`). A storage server process (`__netfs-server`) listens over TCP inside the server machine's netns/cgroup, while mounted client machines hold a persistent mount namespace (`m.mnt`) backed by netns-bound FUSE client workers so real POSIX I/O and `flock` locks traverse simulated links and faults. |
 | **fault** | A live or scheduled impairment applied to links, routes, or machines (link down/flap/loss/delay/jitter/throttle/MTU/blackhole/corrupt/duplicate/reorder, partition, isolate, pause/resume, crash/restart, CPU/memory quota overrides). |
 
 ---
@@ -28,15 +29,16 @@ netsim up [topo.toml]                          foreground; Ctrl-C = clean teardo
    ├─ main thread (engine loop)                epoll over TUNs, timerfd, ctrl_efd, signalfd; no async, no locks
    ├─ control thread (tokio current_thread)    Unix control.sock, HTTP GUI + /metrics + /api/events SSE, 4 Hz sampler
    ├─ service-sup thread (std::thread)         spawns internal single-threaded `netsim __service-exec` helpers (<= 16 concurrent; PID 1 ns shim under `--no-cgroup`)
+   ├─ netfs threads (optional)                 `MountClientManager` (FUSE reader + 4 netns-bound TCP workers/mount) + `NetFsServerSupervisor` (`__netfs-server` per `[[share]]`)
    ├─ gateway thread(s) (optional)             rootless NAT TCP/UDP/DNS/ICMP bridge per `kind = "gateway"`
    └─ event-writer thread (optional)           drains bounded 4096-entry channel to `0o600` JSONL file
 
 netsim exec [--workdir W] <machine> -- <cmd…>  external single-threaded launcher
 └─ connects over control.sock → moves into .staging → Engine validates & moves into gen-<epoch>
-   → receives [user, net, uts] FDs via SCM_RIGHTS → setns → CLONE_NEWNS + private mounts → chdir → execvp
+   → receives [user, net, uts(, mnt)] FDs via SCM_RIGHTS → setns → (join mnt OR CLONE_NEWNS + private mounts) → chdir → execvp
 ```
 
-Run directory (`$XDG_RUNTIME_DIR/netsim/<sim>/` or `/tmp/netsim-<uid>/<sim>/`) holds an exclusive `flock` `lock`, `control.sock`, `hosts`, `resolv.conf`, `machines/<m>/ep-<epoch>/{tmp,run}`, and `services/<svc>.log` (`0o700` dir, `0o600` logs).
+Run directory (`$XDG_RUNTIME_DIR/netsim/<sim>/` or `/tmp/netsim-<uid>/<sim>/`) holds an exclusive `flock` `lock`, `control.sock`, `hosts`, `resolv.conf`, `machines/<m>/ep-<epoch>/{tmp,run}`, `shares/<name>/` (ephemeral shares), and `services/<svc>.log` (`0o700` dir, `0o600` logs).
 
 ### Startup Sequence (`src/ns.rs`)
 1. **Pure parse & validate (`src/topo.rs`, `src/route.rs`):** Parse TOML, expand `[[spine_leaf]]`, validate multi-NIC / routes / cgroup / gateway / service specs, allocate IPs, compute routing tables, and auto-raise `RLIMIT_NOFILE` up to `rlim_max` to cover `compute_needed_fds(...)`.
@@ -53,8 +55,8 @@ Run directory (`$XDG_RUNTIME_DIR/netsim/<sim>/` or `/tmp/netsim-<uid>/<sim>/`) h
 5. **Start threads & engine:** Spawn `control` thread (wait for reactor readiness), optional `gateway` threads, optional `service-sup` thread (waits for `engine_ready`), then run `Engine::run` on the main thread, emit `sim_up`, print the ready banner, and release `service-sup`.
 
 ### Ordered Teardown Sequence
-1. `Engine::teardown` stops accepting execs, signals `sup_wake` shutdown, flushes/closes pcap taps (`pcap_stopped`), publishes final machine watch/events, clears in-flight heap, shuts down any `gateway` workers, closes `timerfd`/`epfd`, and closes all TUN/netns FDs in parallel.
-2. `service_sup.shutdown_and_join()` cancels timers/probes and terminates all active services against one shared `500 ms` monotonic grace deadline:
+1. `Engine::teardown` stops accepting execs, signals `sup_wake` shutdown, **immediately aborts and joins all `MountClientManager` workers (closing every `/dev/fuse` FD FIRST so any blocked VFS callers wake with `ENOTCONN` in milliseconds with zero `D`-state hangs)**, flushes/closes pcap taps (`pcap_stopped`), publishes final machine watch/events, clears in-flight heap, shuts down any `gateway` workers, closes `timerfd`/`epfd`, and closes all TUN/netns/mntns FDs in parallel.
+2. `netfs_sup.shutdown_and_join()` sends `STOP` to every `__netfs-server` child (bounded reap wait so frozen cgroups during `Ctrl-C` never stall teardown), and `service_sup.shutdown_and_join()` cancels timers/probes and terminates all active services against one shared `500 ms` monotonic grace deadline:
    - **Cgroup v2 (direct) services:** sends `SIGTERM` to `-pgid` (preserving `-pgid` even if the leader already exited), then `SIGKILL` at the deadline and blocking-reaps children (with `gen-<epoch>/cgroup.kill` as final backstop).
    - **`--no-cgroup` (`CLONE_NEWPID`) services:** sends `STOP` over each PID 1 init's exclusive control socket (running `kill(-1, SIGTERM)` inside the service PID namespace), escalates at the shared `500 ms` deadline so PID 1 exits and the kernel atomically `SIGKILL`s every remaining descendant, and waits for init teardown before returning.
 3. `shutdown_tx` signals `control` thread (closes Unix/HTTP/SSE listeners and drains clients), joins it, and closes `ctrl_efd`.
@@ -122,6 +124,15 @@ duplicate dice                            → enqueue copy through same capacity
 
 ---
 
+## 5b. Built-in Rootless Shared Network File System (`src/netfs.rs`)
+
+- **Zero extra crates, zero `sudo`, zero `fusermount3`:** Speaks Linux kernel FUSE ABI 7.x directly (`#[repr(C)]` structs verified against `<linux/fuse.h>`) over `/dev/fuse` mounted directly via `mount("netsim-fs", target, "fuse", MS_NOSUID | MS_NODEV, "fd=<fd>,rootmode=40000,user_id=0,group_id=0,allow_other")` inside each mounted machine's unprivileged mount namespace.
+- **Persistent per-machine mount namespaces (`__mnt-setup`):** Only created for machines with `[[node.mount]]` / `[[spine_leaf.mount]]` (zero overhead when unused). A short-lived single-threaded helper builds the machine's mount namespace (`/etc/hosts`, `/etc/resolv.conf`, optional private `/tmp`+`/var/run`, isolated `4 MiB` `tmpfs` on `/mnt` when any mount targets `/mnt/...`, and all FUSE mounts), passes `[mnt_fd, fuse_fd_0, ...]` back to `netsim up` over `SCM_RIGHTS` (`MSG_CMSG_CLOEXEC`), and exits. `/dev/fuse` FDs are held exclusively by `MountClientManager` inside `netsim up` and never inherited by any child process.
+- **`netsim exec` and `[[service]]` integration:** When `m.mnt` is present, `exec` joins `m.mnt` via `setns(CLONE_NEWNS)` instead of creating a throwaway mount namespace; `--no-cgroup` `CLONE_NEWPID` services join `m.mnt` -> `unshare(CLONE_NEWNS)` + `MS_REC | MS_SLAVE` -> mount private `/proc`, preserving all FUSE mounts alongside strict PID isolation.
+- **Real network path & fault behavior:** Each mount runs 1 `/dev/fuse` reader (`poll([fuse_fd, wake_efd])`) dispatching into 4 client-netns-bound `TCP_NODELAY` workers speaking length-prefixed binary RPC (`22` opcodes including `Hello { client_id }`, full POSIX ops, and `flock`/`fcntl` advisory locks) to `__netfs-server` running inside the storage machine's netns & cgroup (`<server>/gen-<epoch>`). `NetFsServerSupervisor` leaves `__netfs-server` untouched while `Paused` (so `fault pause storage` genuinely freezes I/O), stops it on `Crashed`, and respawns it on `Restarted` (so `hard` clients transparently reconnect via path-based handle recovery). Closing `/dev/fuse` first during `detach_tun` (`fault crash`) and `Engine::teardown` guarantees zero `D`-state hangs even under active partitions or `kill -9`.
+
+---
+
 ## 6. Observability: `/metrics`, JSONL Events & Scalable GUI
 
 ### Prometheus `/metrics` (`src/metrics.rs`, `src/gui.rs`)
@@ -154,6 +165,7 @@ src/
 ├── ns.rs          Rootless userns/subuid, parallel netns/utsns/TUN setup, cgroup v2, teardown
 ├── netlink.rs     Pure-Rust rtnetlink encoder/parser (links, addresses, routes, RTNH_F_ONLINK)
 ├── gateway.rs     Zero-crate rootless host/NAT gateway (TCP/UDP/DNS/ICMP + destination policy)
+├── netfs.rs       Zero-crate rootless FUSE-over-TCP shared filesystem (__mnt-setup, MountClientManager, __netfs-server, LockTable)
 ├── service.rs     Declarative [[service]] supervisor, __service-exec + CLONE_NEWPID shim, ready_tcp, log tail
 ├── control.rs     Tokio Unix control server, SCM_RIGHTS exec, shared private-mount helper, clients
 ├── events.rs      Single-lock ordered EventBus, 0o600 JSONL writer, SSE replay/snapshot
@@ -186,4 +198,5 @@ src/
 | 9 | Per-epoch private `/tmp`+`/var/run`, optional `subuid`, cgroup v2 limits/faults, NAT gateway | Done (`37b1e3b`) |
 | 10 | Declarative `[[service]]` runner, Prometheus `/metrics`, JSONL + SSE events, scalable GUI | Done (`f7d2d7a`) |
 | 10.5 | Strict `--no-cgroup` per-service `CLONE_NEWPID` PID 1 containment & service teardown fixes | Done (`a663972`) |
-| Release | Branding, GUI layout polish, live-verified examples, docs & verified GCP (`c3`/`n2`) benchmarks | Done (`1a91a7e`) |
+| Release | Branding, GUI layout polish, live-verified examples, docs & verified GCP (`c3`/`n2`) benchmarks | Done (`cc7a279`) |
+| 11 | Built-in rootless FUSE-over-TCP shared network filesystem (`[[share]]`, `[[node.mount]]`, `[[spine_leaf.mount]]`), cross-machine `flock`, `/metrics` | Done |

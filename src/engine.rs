@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 
 use serde_json::json;
@@ -13,8 +13,11 @@ use crate::gateway::linux::{GatewayHandle, ToGatewayMsg};
 use crate::gui::{HistSummaryJson, PcapSummaryJson, RawPortSample, ServiceFrameJson, server::GuiSnapshot};
 use crate::io_err;
 use crate::metrics::{
-    MetricsGatewaySample, MetricsLateness, MetricsMachineSample, MetricsPortSample, MetricsSnapshot,
+    MetricsGatewaySample, MetricsLateness, MetricsMachineSample, MetricsMountSample,
+    MetricsPortSample, MetricsSnapshot,
 };
+use crate::netfs::MountCounterEntry;
+use crate::netfs::linux::{MountClientManager, setup_machine_mounts};
 use crate::ns::{
     Machine, cgroup_create_gen, cgroup_kill_and_wait, cgroup_move_pid, cgroup_read_cpu_usage_usec,
     cgroup_read_frozen, cgroup_read_memory_current, cgroup_read_pids_current, cgroup_retire_gen,
@@ -52,6 +55,9 @@ pub(crate) struct Args {
     pub machine_watch_tx: tokio::sync::watch::Sender<Vec<MachineWatchInfo>>,
     pub sup_wake: Arc<SupervisorWake>,
     pub engine_ready_tx: SyncSender<Res<()>>,
+    pub netfs_ready_tx: Option<SyncSender<Res<()>>>,
+    pub mount_clients: MountClientManager,
+    pub mount_counters: Arc<Mutex<Vec<MountCounterEntry>>>,
 }
 
 fn clock_ns() -> u64 {
@@ -170,10 +176,12 @@ impl Drop for Engine {
 struct LinuxLifecycleOps<'a> {
     epfd: &'a Option<OwnedFd>,
     machines: &'a mut Vec<Option<Machine>>,
+    mount_clients: Option<&'a mut MountClientManager>,
     cgroup_dir: &'a Option<PathBuf>,
     cgroup_controllers: CgroupControllers,
     machine_names: &'a [String],
     machine_private_dirs: &'a [bool],
+    has_dns_machine: bool,
     run_dir: &'a std::path::Path,
     sig_fd: i32,
 }
@@ -258,6 +266,11 @@ impl<'a> LifecycleOps for LinuxLifecycleOps<'a> {
     }
 
     fn detach_tun(&mut self, mid: usize) -> Res<()> {
+        // Close FUSE client FDs FIRST so any blocked VFS callers in this machine wake with ENOTCONN
+        // before cgroup.kill runs (preventing D-state teardown hangs).
+        if let Some(mc) = self.mount_clients.as_deref_mut() {
+            mc.stop_machine_mounts(mid);
+        }
         if let (Some(epfd), Some(m)) = (self.epfd.as_ref(), self.machines[mid].as_ref()) {
             for tun in &m.tuns {
                 unsafe {
@@ -277,15 +290,48 @@ impl<'a> LifecycleOps for LinuxLifecycleOps<'a> {
         self.machines[mid] = None;
     }
 
-    fn create_and_attach_machine(&mut self, mid: usize, spec: &MachineSpec) -> Res<()> {
+    fn create_and_attach_machine(&mut self, mid: usize, epoch: u64, spec: &MachineSpec) -> Res<()> {
         let spec_clone = spec.clone();
         let sig_fd = self.sig_fd;
-        let m = std::thread::Builder::new()
+        let mut m = std::thread::Builder::new()
             .name("machine-restart".into())
             .spawn(move || setup_machine(&spec_clone, sig_fd, -1, std::time::Duration::from_secs(5)))
             .map_err(|e| format!("spawn setup thread for {}: {e}", spec.name))?
             .join()
             .map_err(|_| format!("machine {} setup panicked", spec.name))??;
+
+        let mut started_mounts = false;
+        if !spec.mounts.is_empty() {
+            let hosts_path = if self.has_dns_machine {
+                self.run_dir.join("machines").join(&spec.name).join("hosts")
+            } else {
+                self.run_dir.join("hosts")
+            };
+            let resolv_path = self.run_dir.join("resolv.conf");
+            let (priv_tmp, priv_run) = if spec.private_dirs {
+                let ep_dir = self
+                    .run_dir
+                    .join("machines")
+                    .join(&spec.name)
+                    .join(format!("ep-{epoch}"));
+                (Some(ep_dir.join("tmp")), Some(ep_dir.join("run")))
+            } else {
+                (None, None)
+            };
+            let mounted = setup_machine_mounts(
+                &hosts_path,
+                &resolv_path,
+                priv_tmp.as_deref(),
+                priv_run.as_deref(),
+                &spec.mounts,
+            )?;
+            m.mnt = Some(mounted.mnt_ns);
+            if let Some(mc) = self.mount_clients.as_deref_mut() {
+                mc.start_machine_mounts(mid, &spec.name, &m, &spec.mounts, mounted.fuse_fds)?;
+                started_mounts = true;
+            }
+        }
+
         if let Some(epfd) = self.epfd.as_ref() {
             let fds_and_tokens: Vec<(i32, u64)> = m
                 .tuns
@@ -293,7 +339,14 @@ impl<'a> LifecycleOps for LinuxLifecycleOps<'a> {
                 .zip(&spec.nics)
                 .map(|(tun, nic)| (tun.as_raw_fd(), TOKEN_TUN_BASE + nic.tun_id as u64))
                 .collect();
-            register_tuns_atomic(epfd.as_raw_fd(), &fds_and_tokens)?;
+            if let Err(e) = register_tuns_atomic(epfd.as_raw_fd(), &fds_and_tokens) {
+                if started_mounts {
+                    if let Some(mc) = self.mount_clients.as_deref_mut() {
+                        mc.stop_machine_mounts(mid);
+                    }
+                }
+                return Err(e);
+            }
         }
         self.machines[mid] = Some(m);
         Ok(())
@@ -345,6 +398,9 @@ pub(crate) fn run(mut args: Args, req_rx: Receiver<CtrlMsg>) -> Res<()> {
     };
     if let Err(err) = e.setup() {
         let _ = e.args.engine_ready_tx.try_send(Err(err.clone()));
+        if let Some(ref tx) = e.args.netfs_ready_tx {
+            let _ = tx.try_send(Err(err.clone()));
+        }
         return Err(err);
     }
     e.publish_watch_and_events();
@@ -364,6 +420,9 @@ pub(crate) fn run(mut args: Args, req_rx: Receiver<CtrlMsg>) -> Res<()> {
     if !e.args.ready_banner.is_empty() {
         println!("{}", e.args.ready_banner);
         let _ = std::io::stdout().flush();
+    }
+    if let Some(ref tx) = e.args.netfs_ready_tx {
+        let _ = tx.try_send(Ok(()));
     }
     let _ = e.args.engine_ready_tx.try_send(Ok(()));
     e.loop_()
@@ -417,6 +476,8 @@ impl Engine {
     fn teardown(&mut self) {
         self.accepting_exec = false;
         self.args.sup_wake.signal_shutdown();
+        // Close all FUSE client FDs FIRST so any blocked VFS syscalls wake with ENOTCONN immediately.
+        self.args.mount_clients.shutdown_all();
         self.sim.clear_pcap_taps_at(mono_now());
         self.publish_watch_and_events();
         self.sim.heap.clear();
@@ -597,10 +658,12 @@ impl Engine {
                 let mut ops = LinuxLifecycleOps {
                     epfd: &self.epfd,
                     machines: &mut self.args.machines,
+                    mount_clients: Some(&mut self.args.mount_clients),
                     cgroup_dir: &self.args.cgroup_dir,
                     cgroup_controllers: self.args.cgroup_controllers,
                     machine_names: &self.machine_names,
                     machine_private_dirs: &self.machine_private_dirs,
+                    has_dns_machine: self.sim.topo.dns_machine.is_some(),
                     run_dir: &self.args.run_dir,
                     sig_fd: self.args.sig_fd,
                 };
@@ -659,10 +722,12 @@ impl Engine {
             let mut ops = LinuxLifecycleOps {
                 epfd: &self.epfd,
                 machines: &mut self.args.machines,
+                mount_clients: Some(&mut self.args.mount_clients),
                 cgroup_dir: &self.args.cgroup_dir,
                 cgroup_controllers: self.args.cgroup_controllers,
                 machine_names: &self.machine_names,
                 machine_private_dirs: &self.machine_private_dirs,
+                has_dns_machine: self.sim.topo.dns_machine.is_some(),
                 run_dir: &self.args.run_dir,
                 sig_fd: self.args.sig_fd,
             };
@@ -785,10 +850,12 @@ impl Engine {
                     let mut ops = LinuxLifecycleOps {
                         epfd: &self.epfd,
                         machines: &mut self.args.machines,
+                        mount_clients: Some(&mut self.args.mount_clients),
                         cgroup_dir: &self.args.cgroup_dir,
                         cgroup_controllers: self.args.cgroup_controllers,
                         machine_names: &self.machine_names,
                         machine_private_dirs: &self.machine_private_dirs,
+                        has_dns_machine: self.sim.topo.dns_machine.is_some(),
                         run_dir: &self.args.run_dir,
                         sig_fd: self.args.sig_fd,
                     };
@@ -813,10 +880,12 @@ impl Engine {
                     let mut ops = LinuxLifecycleOps {
                         epfd: &self.epfd,
                         machines: &mut self.args.machines,
+                        mount_clients: Some(&mut self.args.mount_clients),
                         cgroup_dir: &self.args.cgroup_dir,
                         cgroup_controllers: self.args.cgroup_controllers,
                         machine_names: &self.machine_names,
                         machine_private_dirs: &self.machine_private_dirs,
+                        has_dns_machine: self.sim.topo.dns_machine.is_some(),
                         run_dir: &self.args.run_dir,
                         sig_fd: self.args.sig_fd,
                     };
@@ -845,10 +914,12 @@ impl Engine {
                     let mut ops = LinuxLifecycleOps {
                         epfd: &self.epfd,
                         machines: &mut self.args.machines,
+                        mount_clients: Some(&mut self.args.mount_clients),
                         cgroup_dir: &self.args.cgroup_dir,
                         cgroup_controllers: self.args.cgroup_controllers,
                         machine_names: &self.machine_names,
                         machine_private_dirs: &self.machine_private_dirs,
+                        has_dns_machine: self.sim.topo.dns_machine.is_some(),
                         run_dir: &self.args.run_dir,
                         sig_fd: self.args.sig_fd,
                     };
@@ -882,10 +953,12 @@ impl Engine {
                     let ops = LinuxLifecycleOps {
                         epfd: &self.epfd,
                         machines: &mut self.args.machines,
+                        mount_clients: None,
                         cgroup_dir: &self.args.cgroup_dir,
                         cgroup_controllers: self.args.cgroup_controllers,
                         machine_names: &self.machine_names,
                         machine_private_dirs: &self.machine_private_dirs,
+                        has_dns_machine: self.sim.topo.dns_machine.is_some(),
                         run_dir: &self.args.run_dir,
                         sig_fd: self.args.sig_fd,
                     };
@@ -978,8 +1051,13 @@ impl Engine {
                 return CtrlRsp::err(e);
             }
         }
-        let mut fds: Vec<OwnedFd> = Vec::with_capacity(3);
-        for fd in [self.args.user, m.net.as_raw_fd(), m.uts.as_raw_fd()] {
+        let mut fds: Vec<OwnedFd> = Vec::with_capacity(if m.mnt.is_some() { 4 } else { 3 });
+        let raw_fds: Vec<i32> = if let Some(ref mnt) = m.mnt {
+            vec![self.args.user, m.net.as_raw_fd(), m.uts.as_raw_fd(), mnt.as_raw_fd()]
+        } else {
+            vec![self.args.user, m.net.as_raw_fd(), m.uts.as_raw_fd()]
+        };
+        for fd in raw_fds {
             let n = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
             if n < 0 {
                 return CtrlRsp::err(format!("dup fd: {}", io_err(&std::io::Error::last_os_error())));
@@ -1078,6 +1156,10 @@ impl Engine {
         };
         let net_fd = dup_cloexec(m.net.as_raw_fd())?;
         let uts_fd = dup_cloexec(m.uts.as_raw_fd())?;
+        let mnt_fd = match m.mnt.as_ref() {
+            Some(f) => Some(dup_cloexec(f.as_raw_fd())?),
+            None => None,
+        };
         let (netns_dev, netns_ino) = Self::machine_netns_dev_ino(Some(m));
 
         let hosts_path = if self.sim.topo.dns_machine.is_some() {
@@ -1104,6 +1186,7 @@ impl Engine {
         Ok(ServiceAttachOk {
             net_fd,
             uts_fd,
+            mnt_fd,
             hosts_path: hosts_path.display().to_string(),
             resolv_path: resolv_path.display().to_string(),
             private_tmp_path,
@@ -1205,6 +1288,24 @@ impl Engine {
             })
             .collect();
 
+        let mounts: Vec<MetricsMountSample> = self
+            .args
+            .mount_counters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|e| MetricsMountSample {
+                machine: e.machine.clone(),
+                share: e.share.clone(),
+                path: e.path.clone(),
+                ops_total: e.counters.ops_total.load(std::sync::atomic::Ordering::Relaxed),
+                errors_total: e.counters.errors_total.load(std::sync::atomic::Ordering::Relaxed),
+                bytes_read: e.counters.bytes_read.load(std::sync::atomic::Ordering::Relaxed),
+                bytes_written: e.counters.bytes_written.load(std::sync::atomic::Ordering::Relaxed),
+                reconnects_total: e.counters.reconnects_total.load(std::sync::atomic::Ordering::Relaxed),
+            })
+            .collect();
+
         MetricsSnapshot {
             sim: self.sim.topo.sim.clone(),
             elapsed_ns: at.0.saturating_sub(self.start),
@@ -1224,6 +1325,7 @@ impl Engine {
             machines,
             gateways,
             services: Vec::new(),
+            mounts,
         }
     }
 
@@ -1846,13 +1948,15 @@ mod tests {
         };
         let topo = Topology::two_machine("t".into(), 0, None, 0, 1500, [cfg.clone(), cfg]);
         let devnull = || std::fs::File::open("/dev/null").unwrap();
-        let m0 = Machine { tuns: vec![devnull()], net: devnull(), uts: devnull() };
-        let m1 = Machine { tuns: vec![devnull()], net: devnull(), uts: devnull() };
+        let m0 = Machine { tuns: vec![devnull()], net: devnull(), uts: devnull(), mnt: None };
+        let m1 = Machine { tuns: vec![devnull()], net: devnull(), uts: devnull(), mnt: None };
         let user_file = devnull();
         let (_tx, rx) = std::sync::mpsc::channel();
         let (eb, _) = EventBus::new("t".into(), "rid-1".into(), 0, None);
         let (w_tx, _w_rx) = tokio::sync::watch::channel(Vec::new());
         let (er_tx, _er_rx) = std::sync::mpsc::sync_channel(1);
+        let mc = MountClientManager::new(2, Vec::new());
+        let mctrs = mc.counters_handle();
         let mut eng = Engine {
             args: Args {
                 machines: vec![Some(m0), Some(m1)],
@@ -1874,6 +1978,9 @@ mod tests {
                 machine_watch_tx: w_tx,
                 sup_wake: SupervisorWake::new(),
                 engine_ready_tx: er_tx,
+                netfs_ready_tx: None,
+                mount_clients: mc,
+                mount_counters: mctrs,
             },
             sim: Sim::new(topo, 64 * 1024 * 1024),
             machine_names: vec!["a".into(), "b".into()],
@@ -1972,6 +2079,7 @@ kind = "machine"
             ],
             net: std::fs::File::open("/dev/null").unwrap(),
             uts: std::fs::File::open("/dev/null").unwrap(),
+            mnt: None,
         };
         // Note: epfd tracks the underlying file description of efd1/efd2; dup shares it,
         // or we can remove efd1/efd2 directly via detach_tun if m_dummy holds the exact FDs.
@@ -1990,10 +2098,12 @@ kind = "machine"
         let mut ops = LinuxLifecycleOps {
             epfd: &ep_opt,
             machines: &mut machines,
+            mount_clients: None,
             cgroup_dir: &None,
             cgroup_controllers: CgroupControllers::default(),
             machine_names: &names,
             machine_private_dirs: &privs,
+            has_dns_machine: false,
             run_dir: &run_dir,
             sig_fd: -1,
         };

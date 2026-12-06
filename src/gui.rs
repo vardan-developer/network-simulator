@@ -15,6 +15,23 @@ pub struct TopoNicJson {
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
+pub struct TopoMountJson {
+    pub share: String,
+    pub path: String,
+    pub mode: String,
+    pub cache: String,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TopoShareJson {
+    pub name: String,
+    pub server: String,
+    pub port: u16,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct TopoNodeJson {
     pub id: usize,
     pub machine_index: Option<usize>,
@@ -26,6 +43,7 @@ pub struct TopoNodeJson {
     pub infra_ip: Option<String>,
     pub ip_forward: bool,
     pub nics: Vec<TopoNicJson>,
+    pub mounts: Vec<TopoMountJson>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -65,6 +83,7 @@ pub struct TopologyJson {
     pub nodes: Vec<TopoNodeJson>,
     pub links: Vec<TopoLinkJson>,
     pub services: Vec<TopoServiceJson>,
+    pub shares: Vec<TopoShareJson>,
     pub max_tier: u32,
 }
 
@@ -172,7 +191,7 @@ impl TopologyJson {
             let tier = tiers[nid];
             let order = *tier_counts.get(&tier).unwrap_or(&0);
             tier_counts.insert(tier, order + 1);
-            let (kind, machine_index, ips, infra_ip, ip_forward, nics) = match n.kind {
+            let (kind, machine_index, ips, infra_ip, ip_forward, nics, mounts) = match n.kind {
                 NodeKind::Machine(mid) => {
                     let m = &topo.machines[mid];
                     let ips = m
@@ -189,7 +208,18 @@ impl TopologyJson {
                             mtu: nic.mtu,
                         })
                         .collect();
-                    ("machine", Some(mid), ips, None, m.ip_forward, nics)
+                    let mounts = m
+                        .mounts
+                        .iter()
+                        .map(|mt| TopoMountJson {
+                            share: mt.share.clone(),
+                            path: mt.path.clone(),
+                            mode: mt.mode.as_str().to_string(),
+                            cache: mt.cache.as_str().to_string(),
+                            read_only: mt.read_only,
+                        })
+                        .collect();
+                    ("machine", Some(mid), ips, None, m.ip_forward, nics, mounts)
                 }
                 NodeKind::Switch(sid) => (
                     "switch",
@@ -198,6 +228,7 @@ impl TopologyJson {
                     Some(fmt_ip(topo.switches[sid].infra_ip)),
                     false,
                     Vec::new(),
+                    Vec::new(),
                 ),
                 NodeKind::Gateway(gwid) => (
                     "gateway",
@@ -205,6 +236,7 @@ impl TopologyJson {
                     Vec::new(),
                     Some(fmt_ip(topo.gateways[gwid].ip)),
                     false,
+                    Vec::new(),
                     Vec::new(),
                 ),
             };
@@ -219,6 +251,7 @@ impl TopologyJson {
                 infra_ip,
                 ip_forward,
                 nics,
+                mounts,
             });
         }
 
@@ -275,6 +308,17 @@ impl TopologyJson {
             })
             .collect();
 
+        let shares = topo
+            .shares
+            .iter()
+            .map(|sh| TopoShareJson {
+                name: sh.name.clone(),
+                server: sh.server.clone(),
+                port: sh.port,
+                read_only: sh.read_only,
+            })
+            .collect();
+
         TopologyJson {
             sim: topo.sim.clone(),
             run_id: run_id.to_string(),
@@ -282,6 +326,7 @@ impl TopologyJson {
             nodes,
             links,
             services,
+            shares,
             max_tier,
         }
     }
@@ -2237,6 +2282,7 @@ ready_tcp = 8080
                             machines: Vec::new(),
                             gateways: Vec::new(),
                             services: Vec::new(),
+                            mounts: Vec::new(),
                         });
                     }
                 }

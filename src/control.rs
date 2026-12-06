@@ -1791,8 +1791,8 @@ pub(crate) fn exec_client(
     )?;
     let (v, fds) = read_frame(sock.as_raw_fd())?;
     drop(sock);
-    if fds.len() != 3 {
-        return Err(format!("expected 3 namespace fds, got {}", fds.len()));
+    if fds.len() != 3 && fds.len() != 4 {
+        return Err(format!("expected 3 or 4 namespace fds, got {}", fds.len()));
     }
     let hosts = v.get("hosts_path").and_then(|p| p.as_str()).unwrap_or("").to_string();
     let resolv = v
@@ -1810,19 +1810,27 @@ pub(crate) fn exec_client(
         .map(|s| s.to_string());
 
     setns_or_err(fds[0].as_raw_fd(), libc::CLONE_NEWUSER, "user")?;
+    let has_mnt = fds.len() == 4;
+    if has_mnt {
+        setns_or_err(fds[3].as_raw_fd(), libc::CLONE_NEWNS, "mnt")?;
+    }
     setns_or_err(fds[1].as_raw_fd(), libc::CLONE_NEWNET, "net")?;
     setns_or_err(fds[2].as_raw_fd(), libc::CLONE_NEWUTS, "uts")?;
     drop(fds);
 
-    enter_private_mounts_and_cwd(
-        &hosts,
-        &resolv,
-        private_tmp.as_deref(),
-        private_run.as_deref(),
-        orig_cwd.as_deref(),
-        workdir,
-        false,
-    )?;
+    if has_mnt {
+        apply_cwd(orig_cwd.as_deref(), workdir)?;
+    } else {
+        enter_private_mounts_and_cwd(
+            &hosts,
+            &resolv,
+            private_tmp.as_deref(),
+            private_run.as_deref(),
+            orig_cwd.as_deref(),
+            workdir,
+            false,
+        )?;
+    }
 
     std::env::remove_var("NETSIM_EXEC_SCOPED");
     let c: Vec<CString> = cmd
@@ -1881,26 +1889,35 @@ pub(crate) fn enter_private_mounts_and_cwd(
 
     drop((hosts_dir_fd, resolv_dir_fd, fd_tmp, fd_run));
     if mount_proc {
-        let src = CString::new("proc").unwrap();
-        let dst = CString::new("/proc").unwrap();
-        let fstype = CString::new("proc").unwrap();
-        let flags = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
-        if unsafe {
-            libc::mount(
-                src.as_ptr(),
-                dst.as_ptr(),
-                fstype.as_ptr(),
-                flags,
-                std::ptr::null(),
-            )
-        } != 0
-        {
-            return Err(format!(
-                "mount procfs /proc: {}",
-                io_err(&Error::last_os_error())
-            ));
-        }
+        mount_procfs()?;
     }
+    apply_cwd(orig_cwd, workdir)
+}
+
+pub(crate) fn mount_procfs() -> Res<()> {
+    let src = CString::new("proc").unwrap();
+    let dst = CString::new("/proc").unwrap();
+    let fstype = CString::new("proc").unwrap();
+    let flags = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+    if unsafe {
+        libc::mount(
+            src.as_ptr(),
+            dst.as_ptr(),
+            fstype.as_ptr(),
+            flags,
+            std::ptr::null(),
+        )
+    } != 0
+    {
+        return Err(format!(
+            "mount procfs /proc: {}",
+            io_err(&Error::last_os_error())
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_cwd(orig_cwd: Option<&Path>, workdir: Option<&str>) -> Res<()> {
     if let Some(cwd) = orig_cwd {
         if std::env::set_current_dir(cwd).is_err() {
             let _ = std::env::set_current_dir("/");
@@ -1912,6 +1929,104 @@ pub(crate) fn enter_private_mounts_and_cwd(
         std::env::set_current_dir(wd).map_err(|e| format!("chdir {wd}: {e}"))?;
     }
     Ok(())
+}
+
+pub(crate) fn send_msg_with_fds(fd: i32, bytes: &[u8], fds: &[i32]) -> Res<()> {
+    #[repr(C, align(8))]
+    struct LargeCmsg([u8; 256]);
+    let mut cbuf = LargeCmsg([0u8; 256]);
+    let mut iov = libc::iovec {
+        iov_base: bytes.as_ptr().cast::<std::ffi::c_void>() as *mut std::ffi::c_void,
+        iov_len: bytes.len(),
+    };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    if !fds.is_empty() {
+        let data_len = std::mem::size_of_val(fds);
+        let space = unsafe { libc::CMSG_SPACE(data_len as _) } as usize;
+        if space > cbuf.0.len() {
+            return Err(format!("too many fds ({}) for SCM_RIGHTS", fds.len()));
+        }
+        msg.msg_control = cbuf.0.as_mut_ptr().cast::<std::ffi::c_void>();
+        msg.msg_controllen = space as _;
+        unsafe {
+            let hc = libc::CMSG_FIRSTHDR(&msg);
+            (*hc).cmsg_level = libc::SOL_SOCKET;
+            (*hc).cmsg_type = libc::SCM_RIGHTS;
+            (*hc).cmsg_len = libc::CMSG_LEN(data_len as _) as _;
+            std::ptr::copy_nonoverlapping(
+                fds.as_ptr().cast::<u8>(),
+                libc::CMSG_DATA(hc),
+                data_len,
+            );
+        }
+    }
+    loop {
+        let w = unsafe { libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL) };
+        if w < 0 {
+            let e = Error::last_os_error();
+            if e.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(format!("sendmsg: {}", io_err(&e)));
+        }
+        return Ok(());
+    }
+}
+
+pub(crate) fn recv_msg_with_fds(fd: i32, max_fds: usize) -> Res<(Vec<u8>, Vec<OwnedFd>)> {
+    #[repr(C, align(8))]
+    struct LargeCmsg([u8; 256]);
+    let mut cbuf = LargeCmsg([0u8; 256]);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast::<std::ffi::c_void>(),
+        iov_len: buf.len(),
+    };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    let cmsg_len = unsafe { libc::CMSG_SPACE((max_fds * std::mem::size_of::<i32>()) as _) } as usize;
+    msg.msg_control = cbuf.0.as_mut_ptr().cast::<std::ffi::c_void>();
+    msg.msg_controllen = cmsg_len.min(cbuf.0.len()) as _;
+    loop {
+        let r = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if r < 0 {
+            let e = Error::last_os_error();
+            if e.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(format!("recvmsg: {}", io_err(&e)));
+        }
+        if msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
+            return Err("truncated seqpacket control message".into());
+        }
+        buf.truncate(r as usize);
+        let mut fds = Vec::new();
+        unsafe {
+            let mut hc = libc::CMSG_FIRSTHDR(&msg);
+            while !hc.is_null() {
+                if (*hc).cmsg_level == libc::SOL_SOCKET && (*hc).cmsg_type == libc::SCM_RIGHTS {
+                    let hdr_len = libc::CMSG_LEN(0) as usize;
+                    let data_bytes = ((*hc).cmsg_len as usize).saturating_sub(hdr_len);
+                    let count = data_bytes / std::mem::size_of::<i32>();
+                    let data = libc::CMSG_DATA(hc);
+                    for i in 0..count {
+                        let mut raw: i32 = 0;
+                        std::ptr::copy_nonoverlapping(
+                            data.add(i * std::mem::size_of::<i32>()),
+                            (&mut raw as *mut i32).cast::<u8>(),
+                            std::mem::size_of::<i32>(),
+                        );
+                        fds.push(OwnedFd::from_raw_fd(raw));
+                    }
+                }
+                hc = libc::CMSG_NXTHDR(&msg, hc);
+            }
+        }
+        return Ok((buf, fds));
+    }
 }
 
 fn open_dir_fd(dir: &Path) -> Res<OwnedFd> {
@@ -2005,7 +2120,7 @@ fn prepare_bind_file_target(path: &str) -> Res<()> {
     }
 }
 
-fn setns_or_err(fd: i32, flags: libc::c_int, what: &str) -> Res<()> {
+pub(crate) fn setns_or_err(fd: i32, flags: libc::c_int, what: &str) -> Res<()> {
     let rc = unsafe { libc::setns(fd, flags) };
     if rc == 0 {
         Ok(())

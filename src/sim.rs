@@ -78,7 +78,7 @@ pub(crate) trait LifecycleOps {
     fn retire_private_dirs(&mut self, mid: usize, epoch: u64) -> Result<(), String>;
     fn detach_tun(&mut self, mid: usize) -> Result<(), String>;
     fn close_machine(&mut self, mid: usize);
-    fn create_and_attach_machine(&mut self, mid: usize, spec: &MachineSpec) -> Result<(), String>;
+    fn create_and_attach_machine(&mut self, mid: usize, epoch: u64, spec: &MachineSpec) -> Result<(), String>;
 }
 
 #[cfg(test)]
@@ -129,7 +129,7 @@ impl LifecycleOps for NoopLifecycleOps {
         Err("cgroups are disabled".into())
     }
     fn close_machine(&mut self, _: usize) {}
-    fn create_and_attach_machine(&mut self, _: usize, _: &MachineSpec) -> Result<(), String> {
+    fn create_and_attach_machine(&mut self, _: usize, _: u64, _: &MachineSpec) -> Result<(), String> {
         Err("cgroups are disabled".into())
     }
 }
@@ -1779,7 +1779,7 @@ impl<C> Sim<C> {
             return Err(e);
         }
         let spec = self.topo.machines[mid].clone();
-        if let Err(e) = ops.create_and_attach_machine(mid, &spec) {
+        if let Err(e) = ops.create_and_attach_machine(mid, epoch, &spec) {
             let _ = ops.retire_private_dirs(mid, epoch);
             if cg_created {
                 let _ = ops.cgroup_retire_gen(mid, epoch);
@@ -4030,7 +4030,7 @@ subnet = "10.0.0.0/16"
         fn close_machine(&mut self, mid: usize) {
             self.closed.push(mid);
         }
-        fn create_and_attach_machine(&mut self, _mid: usize, _spec: &MachineSpec) -> Result<(), String> {
+        fn create_and_attach_machine(&mut self, _mid: usize, _epoch: u64, _spec: &MachineSpec) -> Result<(), String> {
             if self.fail_setup {
                 return Err("setup_machine failed".into());
             }

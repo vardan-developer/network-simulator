@@ -690,6 +690,33 @@ mod linux {
             });
         }
 
+        // 2b. fuse (optional: required only for [[share]] / [[node.mount]] network filesystems)
+        let fuse_fd = unsafe {
+            libc::open(
+                c"/dev/fuse".as_ptr(),
+                libc::O_RDWR | libc::O_CLOEXEC,
+            )
+        };
+        if fuse_fd >= 0 {
+            unsafe { libc::close(fuse_fd) };
+            checks.push(CheckResult {
+                id: "fuse".into(),
+                status: CheckStatus::Ok,
+                summary: "/dev/fuse is readable and writable ([[share]] network FS ready)".into(),
+                detail: None,
+                fix: None,
+            });
+        } else {
+            let e = io::Error::last_os_error();
+            checks.push(CheckResult {
+                id: "fuse".into(),
+                status: CheckStatus::Warn,
+                summary: format!("/dev/fuse unavailable ({e}); [[share]] network mounts will be unavailable"),
+                detail: None,
+                fix: Some("sudo modprobe fuse && sudo chmod 666 /dev/fuse (or container --device /dev/fuse)".into()),
+            });
+        }
+
         // 4. namespaces (self-exec 3-stage probe)
         let mut ns_cmd = Command::new(exe);
         ns_cmd.arg("__doctor-ns-probe");

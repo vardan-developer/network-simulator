@@ -221,4 +221,33 @@ See [Services & Observability](services-and-observability.md) for lifecycle deta
 
 ---
 
+## 9. `[[share]]`, `[[node.mount]]`, & `[[spine_leaf.mount]]` — Shared Network Storage
+
+Export a directory from a simulated storage machine over TCP and mount it rootlessly via FUSE inside client machines so real file I/O traverses `netsim`'s simulated links and faults (up to `64` shares per sim, `16` mounts per machine):
+
+```toml
+[[share]]
+name = "cluster-data"
+server = "storage"               # must be a kind = "machine" node
+source = "/path/to/host/dir"     # optional; omit for ephemeral per-run dir
+port = 20490                     # optional; auto-allocated from 20490+
+read_only = false                # optional; enforces EROFS for all clients
+
+[[node]]
+name = "worker-1"
+kind = "machine"
+ip = "10.20.0.11/24"
+  [[node.mount]]
+  share = "cluster-data"
+  path = "/mnt/shared"           # canonical absolute path
+  mode = "hard"                  # "hard" (default, retry) | "soft" (ETIMEDOUT)
+  timeout = "5s"                 # per-attempt (hard) or total timeout (soft)
+  cache = "none"                 # "none" (default, direct IO) | "metadata" (1s TTL)
+  read_only = false              # optional per-mount read-only flag
+```
+
+You can also attach `[[spine_leaf.mount]]` inside a `[[spine_leaf]]` block to mount a share on every generated host. See [Shared Network FS](shared-storage.md) for full details, `flock` locking, fault testing recipes, and `/metrics`.
+
+---
+
 **Next:** [Faults & Chaos Scenarios →](faults-and-chaos.md)

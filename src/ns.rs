@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::io_err;
+use crate::netfs::linux::{MountClientManager, NetFsServerSupervisor, setup_machine_mounts};
 use crate::sim::CgroupControllers;
-use crate::topo::{Limits, MachineSpec, SubuidMode, Topology, compute_needed_fds, fmt_ip};
+use crate::topo::{Limits, MachineSpec, SubuidMode, Topology, compute_needed_fds, fmt_ip, netfs_extra_fds};
 
 pub(crate) struct Config {
     pub topo: Topology,
@@ -29,6 +30,7 @@ pub(crate) struct Machine {
     pub tuns: Vec<File>,
     pub net: File,
     pub uts: File,
+    pub mnt: Option<File>,
 }
 
 /// Every resource `up` creates, torn down in this exact declaration order:
@@ -159,6 +161,12 @@ impl Drop for SimCleanup {
                 if let Err(e) = remove_tree_nofollow(&services_dir) {
                     if e.kind() != ErrorKind::NotFound {
                         eprintln!("netsim: warning: cannot remove {}: {e}", services_dir.display());
+                    }
+                }
+                let shares_dir = rd.join("shares");
+                if let Err(e) = remove_tree_nofollow(&shares_dir) {
+                    if e.kind() != ErrorKind::NotFound {
+                        eprintln!("netsim: warning: cannot remove {}: {e}", shares_dir.display());
                     }
                 }
                 let _ = std::fs::remove_file(rd.join("hosts"));
@@ -1266,6 +1274,7 @@ fn needed_fds_for_up(
     http_disabled: bool,
     gw_max_flows: Option<usize>,
     services: usize,
+    netfs_fds: usize,
 ) -> crate::Res<(usize, libc::rlim_t)> {
     let open = std::fs::read_dir("/proc/self/fd")
         .map_err(|e| format!("/proc/self/fd: {e}"))?
@@ -1279,7 +1288,8 @@ fn needed_fds_for_up(
         http_disabled,
         gw_max_flows,
         services,
-    );
+    )
+    .saturating_add(netfs_fds);
     let needed_rlim = libc::rlim_t::try_from(needed)
         .map_err(|_| format!("needed fd count {needed} overflows rlim_t"))?;
     Ok((needed, needed_rlim))
@@ -1292,9 +1302,10 @@ fn check_fd_hard_limit(
     http_disabled: bool,
     gw_max_flows: Option<usize>,
     services: usize,
+    netfs_fds: usize,
 ) -> crate::Res<()> {
     let (needed, needed_rlim) =
-        needed_fds_for_up(limits, machines, total_nics, http_disabled, gw_max_flows, services)?;
+        needed_fds_for_up(limits, machines, total_nics, http_disabled, gw_max_flows, services, netfs_fds)?;
     let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } != 0 {
         return Err(format!("getrlimit(RLIMIT_NOFILE): {}", io_err(&std::io::Error::last_os_error())));
@@ -1325,16 +1336,17 @@ fn ensure_fd_limit(
     http_disabled: bool,
     gw_max_flows: Option<usize>,
     services: usize,
+    netfs_fds: usize,
 ) -> crate::Res<()> {
     let (_needed, needed_rlim) =
-        needed_fds_for_up(limits, machines, total_nics, http_disabled, gw_max_flows, services)?;
+        needed_fds_for_up(limits, machines, total_nics, http_disabled, gw_max_flows, services, netfs_fds)?;
     let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } != 0 {
         return Err(format!("getrlimit(RLIMIT_NOFILE): {}", io_err(&std::io::Error::last_os_error())));
     }
     if needed_rlim > rlim.rlim_cur {
         if rlim.rlim_max != libc::RLIM_INFINITY && needed_rlim > rlim.rlim_max {
-            check_fd_hard_limit(limits, machines, total_nics, http_disabled, gw_max_flows, services)?;
+            check_fd_hard_limit(limits, machines, total_nics, http_disabled, gw_max_flows, services, netfs_fds)?;
         }
         let old_cur = rlim.rlim_cur;
         rlim.rlim_cur = needed_rlim;
@@ -1474,6 +1486,9 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
                 .into(),
         );
     }
+    let total_mounts: usize = cfg.topo.machines.iter().map(|m| m.mounts.len()).sum();
+    let mounted_machines = cfg.topo.machines.iter().filter(|m| !m.mounts.is_empty()).count();
+    let netfs_fds = netfs_extra_fds(cfg.topo.shares.len(), total_mounts, mounted_machines);
     check_fd_hard_limit(
         &cfg.topo.limits,
         cfg.topo.machines.len(),
@@ -1481,6 +1496,7 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
         http_disabled,
         gw_max_flows,
         cfg.topo.services.len(),
+        netfs_fds,
     )?;
     check_ns_limits(cfg.topo.machines.len(), cfg.topo.gateways.len())?;
 
@@ -1521,6 +1537,7 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
         http_disabled,
         gw_max_flows,
         cfg.topo.services.len(),
+        netfs_fds,
     )?;
 
     let mut cg = SimCleanup::new();
@@ -1630,6 +1647,31 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
         }
     }
 
+    let _ = remove_tree_nofollow(&run_dir.join("shares"));
+    let mut share_backing_dirs: Vec<PathBuf> = Vec::with_capacity(cfg.topo.shares.len());
+    for sh in &cfg.topo.shares {
+        if let Some(ref src) = sh.source {
+            let p = Path::new(src);
+            if !p.is_dir() {
+                return Err(format!(
+                    "share '{}' source '{}' does not exist or is not a directory",
+                    sh.name, src
+                ));
+            }
+            let canon = std::fs::canonicalize(p)
+                .map_err(|e| format!("share '{}' source '{}': {e}", sh.name, src))?;
+            share_backing_dirs.push(canon);
+        } else {
+            let dir = run_dir.join("shares").join(&sh.name);
+            DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(&dir)
+                .map_err(|e| format!("create share dir {}: {e}", dir.display()))?;
+            share_backing_dirs.push(dir);
+        }
+    }
+
     let mut cgroup: Option<PathBuf> = None;
     let mut cgroup_controllers = CgroupControllers::default();
     if !cfg.no_cgroup {
@@ -1697,7 +1739,36 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
         return Err("interrupted during startup".into());
     }
 
-    let machines = ParallelMachines(setup_machines_parallel(&cfg.topo.machines, sig_fd)?);
+    let mut machines = ParallelMachines(setup_machines_parallel(&cfg.topo.machines, sig_fd)?);
+    let mut mount_clients = MountClientManager::new(cfg.topo.machines.len(), cfg.topo.shares.clone());
+    let mount_counters = mount_clients.counters_handle();
+    for (mid, m_spec) in cfg.topo.machines.iter().enumerate() {
+        if m_spec.mounts.is_empty() {
+            continue;
+        }
+        let hosts_path = if cfg.topo.dns_machine.is_some() {
+            run_dir.join("machines").join(&m_spec.name).join("hosts")
+        } else {
+            run_dir.join("hosts")
+        };
+        let resolv_path = run_dir.join("resolv.conf");
+        let (priv_tmp, priv_run) = if m_spec.private_dirs {
+            let ep_dir = run_dir.join("machines").join(&m_spec.name).join("ep-0");
+            (Some(ep_dir.join("tmp")), Some(ep_dir.join("run")))
+        } else {
+            (None, None)
+        };
+        let mounted = setup_machine_mounts(
+            &hosts_path,
+            &resolv_path,
+            priv_tmp.as_deref(),
+            priv_run.as_deref(),
+            &m_spec.mounts,
+        )?;
+        let m = machines.0[mid].as_mut().unwrap();
+        m.mnt = Some(mounted.mnt_ns);
+        mount_clients.start_machine_mounts(mid, &m_spec.name, m, &m_spec.mounts, mounted.fuse_fds)?;
+    }
 
     let ctrl_efd = eventfd()?;
     let wall_offset_ns = crate::events::calibrate_wall_offset_ns();
@@ -1743,6 +1814,7 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     let (req_tx, req_rx) = std::sync::mpsc::channel();
     let req_tx_sup = req_tx.clone();
+    let req_tx_netfs = req_tx.clone();
     let svc_shared_ctrl = service_shared.clone();
     let eb_ctrl = Arc::clone(&event_bus);
     let ctrl = match std::thread::Builder::new().name("control".into()).spawn(move || {
@@ -1892,6 +1964,36 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
     let (machine_watch_tx, machine_watch_rx) = tokio::sync::watch::channel(Vec::new());
     let sup_wake = crate::service::linux::SupervisorWake::new();
     let (engine_ready_tx, engine_ready_rx) = std::sync::mpsc::sync_channel(1);
+    let (netfs_ready_tx, mut netfs_sup) = if !cfg.topo.shares.is_empty() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        match NetFsServerSupervisor::spawn(
+            cfg.topo.shares.clone(),
+            share_backing_dirs,
+            rid.clone(),
+            cgroup.is_none(),
+            req_tx_netfs,
+            ctrl_efd,
+            machine_watch_tx.subscribe(),
+            Arc::clone(&sup_wake),
+            rx,
+        ) {
+            Ok(h) => (Some(tx), Some(h)),
+            Err(e) => {
+                drop(gateways);
+                let _ = shutdown_tx.send(true);
+                let _ = ctrl.join();
+                unsafe { libc::close(ctrl_efd) };
+                let _ = event_bus.finish_and_join(
+                    event_writer,
+                    crate::events::mono_now(),
+                    serde_json::json!({ "ok": false, "error": &e }),
+                );
+                return Err(e);
+            }
+        }
+    } else {
+        (None, None)
+    };
 
     let mut service_sup = if !cfg.topo.services.is_empty() {
         match crate::service::linux::spawn_service_supervisor(
@@ -1910,6 +2012,9 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
         ) {
             Ok(h) => Some(h),
             Err(e) => {
+                if let Some(mut nsup) = netfs_sup.take() {
+                    nsup.shutdown_and_join();
+                }
                 drop(gateways);
                 let _ = shutdown_tx.send(true);
                 let _ = ctrl.join();
@@ -1950,10 +2055,16 @@ pub(crate) fn up(cfg: Config) -> crate::Res<()> {
             machine_watch_tx,
             sup_wake,
             engine_ready_tx,
+            netfs_ready_tx,
+            mount_clients,
+            mount_counters,
         },
         req_rx,
     );
 
+    if let Some(mut sup) = netfs_sup.take() {
+        sup.shutdown_and_join();
+    }
     if let Some(mut sup) = service_sup.take() {
         sup.shutdown_and_join();
     }
@@ -2038,10 +2149,10 @@ pub(crate) fn close_machines_parallel(machines: Vec<Option<Machine>>) {
         drop(list);
         return;
     }
-    let mut ns_fds: Vec<(File, File)> = Vec::with_capacity(list.len());
+    let mut ns_fds: Vec<(File, File, Option<File>)> = Vec::with_capacity(list.len());
     let mut all_tuns: Vec<File> = Vec::with_capacity(total_tuns);
     for m in list {
-        ns_fds.push((m.net, m.uts));
+        ns_fds.push((m.net, m.uts, m.mnt));
         all_tuns.extend(m.tuns);
     }
     let workers = total_tuns.min(64);
@@ -2300,6 +2411,7 @@ pub(crate) fn setup_machine(
         tuns,
         net: open_ns("/proc/thread-self/ns/net")?,
         uts: open_ns("/proc/thread-self/ns/uts")?,
+        mnt: None,
     })
 }
 
@@ -2357,6 +2469,7 @@ mod tests {
             cpu_max: None,
             memory_max: None,
             pids_max: None,
+            mounts: Vec::new(),
         }
     }
 

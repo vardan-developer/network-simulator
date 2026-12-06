@@ -97,6 +97,7 @@ Every example in [`examples/`](examples/) is self-contained and tested end-to-en
 | **[`router_firewall.toml`](examples/router_firewall.toml)** | Multi-NIC Linux router (`fw:eth0`/`eth1`, `ip_forward = true`) + real `iptables` firewall | `netsim up examples/router_firewall.toml` |
 | **[`microservices_nat.toml`](examples/microservices_nat.toml)** | Private `/tmp`+`/var/run`, cgroup CPU/RAM/PID caps, `[[service]]` + `ready_tcp`, built-in NAT gateway | `netsim up examples/microservices_nat.toml` |
 | **[`spine_leaf_dc.toml`](examples/spine_leaf_dc.toml)** | 32-host Clos spine-leaf datacenter (10 Gbps, MTU 9000, ECN, ECMP failover) + `[[service]]` | `netsim up examples/spine_leaf_dc.toml` |
+| **[`shared_storage.toml`](examples/shared_storage.toml)** | Rootless FUSE-over-TCP shared filesystem (`[[share]]` + `[[node.mount]]`, `hard`/`soft`, `read_only`, `flock`) | `netsim up examples/shared_storage.toml` |
 
 **Example — test a real `iptables` firewall inside `router_firewall.toml`:**
 ```bash
@@ -126,6 +127,7 @@ curl -fsS http://127.0.0.1:7700/metrics | head -n 25                   # Prometh
 - **Container-grade isolation & resource faults:** Per-machine per-epoch private `/tmp` & `/var/run`, optional multi-UID `subuid` (`newuidmap`/`newgidmap`), cgroup v2 `cpu`/`memory`/`pids` caps, plus live `fault pause`, `crash`, `restart`, `cpu`, `memory`, `partition`, `isolate`, and timed TOML chaos scenarios.
 - **Built-in rootless NAT gateway:** `kind = "gateway"` gives simulated machines optional outbound internet & DNS access with zero extra crates and an SSRF/RFC1918/IMDS/host-IP blocklist enabled by default.
 - **Declarative `[[service]]` supervision:** Define services in TOML with `workdir`, `env`, `start_after`, `ready_tcp`, and `restart` policies (`never`, `on-failure`, `always`), with automatic recovery after `fault crash`/`restart`.
+- **Built-in rootless shared network filesystem (`[[share]]`):** Mount a storage machine's share at `/mnt/shared` (or any path) across clients via zero-`sudo` FUSE-over-TCP (`[[node.mount]]` / `[[spine_leaf.mount]]`) so real POSIX file I/O and `flock` locks experience simulated latency, bandwidth caps, packet loss, partitions (`hard` vs `soft`), and storage `pause`/`crash`/`restart`.
 - **First-class observability:** `netsim stats --watch`, raw-IP `netsim pcap` (`| wireshark -k -i -`), Prometheus `GET /metrics` (on the GUI port or headless `--no-gui --metrics-port`), structured JSONL `--events-log` + `/api/events` SSE, and an embedded pan/zoom + rack-clustered SVG GUI.
 
 ---
@@ -254,6 +256,7 @@ netsim up topo.toml                        (unprivileged user — no sudo)
      ├─ main thread (epoll, lock-free)     TUN I/O, timerfd heap, L3 Clos routing, port queues, faults
      ├─ control thread (tokio)             control.sock (SCM_RIGHTS), HTTP GUI, /metrics, /api/events SSE
      ├─ service-sup thread                 supervises [[service]] via internal __service-exec (+ PID ns in --no-cgroup)
+     ├─ netfs threads (optional)           rootless FUSE-over-TCP client workers & [[share]] storage server supervisor
      ├─ gateway thread(s)                  optional rootless NAT/DNS bridge (kind = "gateway")
      └─ event-writer thread                non-blocking bounded queue → 0o600 JSONL file
 
@@ -271,6 +274,7 @@ Full documentation is hosted at **[vardan-developer.github.io/network-simulator]
 - **[Topology Reference](docs/topology-reference.md)** — Complete TOML schema, defaults, `[limits]`, multi-NIC routers, NAT gateways, `[[service]]`
 - **[Faults & Chaos Scenarios](docs/faults-and-chaos.md)** — Every `netsim fault` subcommand, composition rules, and `netsim scenario` TOML
 - **[Services & Observability](docs/services-and-observability.md)** — `[[service]]` supervision, `stats --watch`, `pcap`, Prometheus `/metrics`, JSONL/SSE events, GUI
+- **[Shared Network FS](docs/shared-storage.md)** — Rootless FUSE-over-TCP shared storage (`[[share]]`, `[[node.mount]]`, `[[spine_leaf.mount]]`), `flock`, `hard`/`soft` modes, fault testing
 - **[Benchmarks & Scaling](docs/benchmarks.md)** — Full GCP `c3`/`n2` + v2 benchmark tables and reproduction guide
 
 <details>
@@ -408,6 +412,13 @@ restart_delay = "500ms"
 start_after = "0s"
 ready_tcp = 8080
 ready_timeout = "10s"
+
+[[share]]
+name = "cluster-data"
+server = "dc1.leaf-1.host-1"
+# source = "/path/to/host/dir"   # optional; omit for ephemeral dir
+port = 20490                     # optional; auto-allocated from 20490+
+read_only = false
 ```
 
 **Timed Chaos Scenario TOML (`netsim scenario run chaos.toml`):**
@@ -435,7 +446,7 @@ machine = "dc1.leaf-1.host-1"
 
 ## Requirements & Scope
 
-- **Host OS:** Linux (x86_64 / arm64) with unprivileged user namespaces and `/dev/net/tun`. Run `netsim doctor` to check everything automatically. *(Portable unit tests also build and pass on macOS.)*
+- **Host OS:** Linux (x86_64 / arm64) with unprivileged user namespaces, `/dev/net/tun`, and `/dev/fuse` *(optional — only needed when topologies declare `[[share]]`)*. Run `netsim doctor` to check everything automatically. *(Portable unit tests also build and pass on macOS.)*
 - **Cgroup v2 & `--no-cgroup`:** Uses systemd user cgroup v2 delegation (`cgroup.kill`, `pause`/`crash`/`cpu`/`memory`/`pids`) by default. Under `--no-cgroup` (e.g., Docker/CI containers without systemd), `[[service]]` runs inside a strict per-service PID namespace (`CLONE_NEWPID` + private `/proc`) with kernel-enforced teardown of all descendants (including `setsid()` daemons) on exit, `Ctrl-C`, or `kill -9`.
 - **Multi-UID daemons (`subuid`):** Default single-UID mapping covers most apps; daemons that call `setuid()` (e.g. `nginx`, `postgres`, `redis`) can use `subuid = "auto"` or `"require"` on hosts with `uidmap` (`newuidmap`/`newgidmap`) and `/etc/subuid` configured.
 - **Intentional scope boundaries:** IPv4 L3 only (no IPv6, L2/ARP/VLAN, or BGP/OSPF), read-only localhost HTTP server, append-only service/event logs without internal rotation.

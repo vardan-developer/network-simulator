@@ -21,6 +21,8 @@ pub(crate) const MAX_SWITCHES: usize = 512;
 pub(crate) const MAX_LINKS: usize = 16_384;
 pub(crate) const MAX_ROUTE_ENTRIES: usize = 262_144;
 pub const MAX_SERVICES: usize = 256;
+pub const MAX_SHARES: usize = 64;
+pub const MAX_MOUNTS_PER_MACHINE: usize = 16;
 pub(crate) const DEFAULT_MAX_INFLIGHT_BYTES: u64 = 67_108_864; // 64 MiB
 pub(crate) const DEFAULT_MAX_INFLIGHT_PKTS: u64 = 65_536;
 pub(crate) const DEFAULT_MAX_ACTIVE_FAULTS: usize = 4_096;
@@ -109,6 +111,16 @@ pub(crate) fn compute_needed_fds(
         .saturating_add(128)
 }
 
+#[allow(dead_code)]
+pub(crate) fn netfs_extra_fds(shares: usize, total_mounts: usize, mounted_machines: usize) -> usize {
+    // Per mounted machine: 1 persistent mnt_fd.
+    // Per mount: 1 /dev/fuse + 1 wake eventfd + 4 pooled TCP RPC sockets.
+    // Per share: up to 4 supervisor/control socket FDs.
+    mounted_machines
+        .saturating_add(total_mounts.saturating_mul(6))
+        .saturating_add(shares.saturating_mul(4))
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SubuidMode {
     #[default]
@@ -177,6 +189,62 @@ pub struct RouteSpec {
     pub nic_idx: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MountMode {
+    #[default]
+    Hard,
+    Soft,
+}
+
+impl MountMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MountMode::Hard => "hard",
+            MountMode::Soft => "soft",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MountCache {
+    #[default]
+    None,
+    Metadata,
+}
+
+impl MountCache {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MountCache::None => "none",
+            MountCache::Metadata => "metadata",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareSpec {
+    pub name: String,
+    pub server: String,
+    pub server_machine_id: usize,
+    pub server_ip: [u8; 4],
+    pub port: u16,
+    pub source: Option<String>,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountSpec {
+    pub share: String,
+    pub share_id: usize,
+    pub path: String,
+    pub mode: MountMode,
+    pub timeout_ns: u64,
+    pub cache: MountCache,
+    pub read_only: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct MachineSpec {
     pub name: String,
@@ -187,6 +255,7 @@ pub struct MachineSpec {
     pub cpu_max: Option<(u64, u64)>,
     pub memory_max: Option<u64>,
     pub pids_max: Option<u64>,
+    pub mounts: Vec<MountSpec>,
 }
 
 impl MachineSpec {
@@ -309,6 +378,7 @@ pub struct Topology {
     pub ports: Vec<PortSpec>,
     pub links: Vec<LinkSpec>,
     pub services: Vec<ServiceSpec>,
+    pub shares: Vec<ShareSpec>,
     pub link_count: usize,
     pub total_nics: usize,
     pub tun_owner: Vec<(usize, usize)>,
@@ -366,6 +436,7 @@ impl Topology {
             cpu_max: None,
             memory_max: None,
             pids_max: None,
+            mounts: Vec::new(),
         };
         let m1 = MachineSpec {
             name: "b".into(),
@@ -384,6 +455,7 @@ impl Topology {
             cpu_max: None,
             memory_max: None,
             pids_max: None,
+            mounts: Vec::new(),
         };
         let [c0, c1] = port_cfgs;
         let ports = vec![
@@ -452,6 +524,7 @@ impl Topology {
                 parallel_idx: None,
             }],
             services: Vec::new(),
+            shares: Vec::new(),
             link_count: 1,
             total_nics: 2,
             tun_owner: vec![(0, 0), (1, 0)],
@@ -687,6 +760,29 @@ struct TopoRaw {
     link: Vec<Spanned<LinkRaw>>,
     #[serde(default)]
     service: Vec<Spanned<ServiceRaw>>,
+    #[serde(default)]
+    share: Vec<Spanned<ShareRaw>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShareRaw {
+    name: Option<Spanned<String>>,
+    server: Option<Spanned<String>>,
+    port: Option<Spanned<i64>>,
+    source: Option<Spanned<String>>,
+    read_only: Option<Spanned<bool>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MountRaw {
+    share: Option<Spanned<String>>,
+    path: Option<Spanned<String>>,
+    mode: Option<Spanned<String>>,
+    timeout: Option<Spanned<Scalar>>,
+    cache: Option<Spanned<String>>,
+    read_only: Option<Spanned<bool>>,
 }
 
 #[derive(Deserialize)]
@@ -732,6 +828,7 @@ struct SpineLeafRaw {
     uplink: Option<Spanned<String>>,
     downlink: Option<Spanned<String>>,
     fwd_delay: Option<Spanned<Scalar>>,
+    mount: Option<Vec<Spanned<MountRaw>>>,
 }
 
 #[derive(Deserialize)]
@@ -842,6 +939,7 @@ struct NodeRaw {
     max_flows: Option<Spanned<i64>>,
     nic: Option<Vec<Spanned<NicRaw>>>,
     route: Option<Vec<Spanned<RouteRaw>>>,
+    mount: Option<Vec<Spanned<MountRaw>>>,
 }
 
 // ---------------------------------------------------------------- layer parsing & merge
@@ -1147,6 +1245,18 @@ struct PendingRoute {
     onlink: bool,
 }
 
+#[derive(Clone)]
+struct PendingMount {
+    line_start: usize,
+    share_name: String,
+    share_span: usize,
+    path: String,
+    mode: MountMode,
+    timeout_ns: u64,
+    cache: MountCache,
+    read_only: bool,
+}
+
 struct PendingNode {
     line_start: usize,
     name: String,
@@ -1164,6 +1274,7 @@ enum PendingNodeKind {
         cpu_max: Option<(u64, u64)>,
         memory_max: Option<u64>,
         pids_max: Option<u64>,
+        mounts: Vec<PendingMount>,
     },
     Switch {
         explicit_ip: Option<[u8; 4]>,
@@ -1190,6 +1301,7 @@ struct ValidatedSpineLeaf {
     uplink: Option<(String, usize)>,
     downlink: Option<(String, usize)>,
     fwd_delay_ns: u64,
+    mounts: Vec<PendingMount>,
 }
 
 struct PendingGenLink {
@@ -1755,6 +1867,10 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
             Some(sp) => parse_duration(&sp.get_ref().as_str()).map_err(|e| at_err(file, src, sp.span().start, &e))?,
             None => 1_000,
         };
+        let mounts = match sl.mount {
+            Some(raw_mounts) => parse_mount_list(file, src, &format!("spine_leaf '{name}'"), sl_start, raw_mounts)?,
+            None => Vec::new(),
+        };
 
         validated_sl.push(ValidatedSpineLeaf {
             line_start: sl_start,
@@ -1768,6 +1884,7 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
             uplink,
             downlink,
             fwd_delay_ns,
+            mounts,
         });
     }
 
@@ -1860,6 +1977,7 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                         cpu_max: None,
                         memory_max: None,
                         pids_max: None,
+                        mounts: sl.mounts.clone(),
                     },
                 });
             }
@@ -2182,6 +2300,11 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                     }
                 }
 
+                let parsed_mounts = match nr.mount {
+                    Some(raw_mounts) => parse_mount_list(file, src, &format!("machine '{name}'"), node_start, raw_mounts)?,
+                    None => Vec::new(),
+                };
+
                 pending_nodes.push(PendingNode {
                     line_start: node_start,
                     name,
@@ -2195,6 +2318,7 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                         cpu_max,
                         memory_max,
                         pids_max,
+                        mounts: parsed_mounts,
                     },
                 });
             }
@@ -2242,6 +2366,10 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                 if let Some(routes) = nr.route {
                     let sp = routes.first().map(|s| s.span().start).unwrap_or(node_start);
                     return Err(at_err(file, src, sp, "[[node.route]] is only valid on machines"));
+                }
+                if let Some(mounts) = nr.mount {
+                    let sp = mounts.first().map(|s| s.span().start).unwrap_or(node_start);
+                    return Err(at_err(file, src, sp, "[[node.mount]] is only valid on machines"));
                 }
                 let fwd_delay_ns = match nr.fwd_delay {
                     Some(sp) => parse_duration(&sp.get_ref().as_str()).map_err(|e| at_err(file, src, sp.span().start, &e))?,
@@ -2319,6 +2447,10 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                 if let Some(routes) = nr.route {
                     let sp = routes.first().map(|s| s.span().start).unwrap_or(node_start);
                     return Err(at_err(file, src, sp, "[[node.route]] is only valid on machines"));
+                }
+                if let Some(mounts) = nr.mount {
+                    let sp = mounts.first().map(|s| s.span().start).unwrap_or(node_start);
+                    return Err(at_err(file, src, sp, "[[node.mount]] is only valid on machines"));
                 }
 
                 let explicit_ip = match nr.ip {
@@ -2448,6 +2580,7 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
     let mut nic_explicit_mtu: Vec<Vec<Option<usize>>> = Vec::new();
     let mut machine_explicit_nics: Vec<bool> = Vec::new();
     let mut pending_routes_per_machine: Vec<Vec<PendingRoute>> = Vec::new();
+    let mut pending_mounts_per_machine: Vec<Vec<PendingMount>> = Vec::new();
     let mut tun_owner: Vec<(usize, usize)> = Vec::new();
 
     for (nid, pn) in pending_nodes.into_iter().enumerate() {
@@ -2529,6 +2662,7 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                 cpu_max,
                 memory_max,
                 pids_max,
+                mounts,
             } => {
                 let mid = machines.len();
                 let mut resolved_nics = Vec::with_capacity(nics.len());
@@ -2586,6 +2720,7 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                 nic_explicit_mtu.push(explicit_mtus);
                 machine_explicit_nics.push(explicit_nics);
                 pending_routes_per_machine.push(routes);
+                pending_mounts_per_machine.push(mounts);
                 machines.push(MachineSpec {
                     name: pn.name.clone(),
                     nics: resolved_nics,
@@ -2595,6 +2730,7 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                     cpu_max,
                     memory_max,
                     pids_max,
+                    mounts: Vec::new(),
                 });
                 nodes.push(NodeSpec {
                     name: pn.name,
@@ -3175,6 +3311,161 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         });
     }
 
+    // Parse & validate [[share]] blocks, then resolve each machine's [[node.mount]] / [[spine_leaf.mount]].
+    if raw.share.len() > MAX_SHARES {
+        return Err(at_err(
+            file,
+            src,
+            raw.share[MAX_SHARES].span().start,
+            &format!("too many shares ({}), max is {MAX_SHARES}", raw.share.len()),
+        ));
+    }
+    let mut shares: Vec<ShareSpec> = Vec::with_capacity(raw.share.len());
+    let mut share_by_name: HashMap<String, (usize, usize)> = HashMap::with_capacity(raw.share.len());
+    let mut used_server_ports: HashMap<(usize, u16), usize> = HashMap::new();
+    for sp_sh in raw.share {
+        let sh_start = sp_sh.span().start;
+        let sh = sp_sh.into_inner();
+        let name_sp = sh
+            .name
+            .ok_or_else(|| at_err(file, src, sh_start, "share is missing 'name'"))?;
+        let name_start = name_sp.span().start;
+        let name = name_sp.into_inner();
+        if !valid_sim(&name) {
+            return Err(at_err(
+                file,
+                src,
+                name_start,
+                &format!("invalid share name '{name}' (use [A-Za-z0-9_.-]+, max 64 chars)"),
+            ));
+        }
+        let lower = name.to_ascii_lowercase();
+        if let Some(&(_, prev)) = share_by_name.get(&lower) {
+            return Err(at_err(
+                file,
+                src,
+                name_start,
+                &format!("duplicate share name '{name}' (already defined at line {})", line_at(src, prev)),
+            ));
+        }
+
+        let srv_sp = sh
+            .server
+            .ok_or_else(|| at_err(file, src, sh_start, &format!("share '{name}' is missing 'server'")))?;
+        let srv_start = srv_sp.span().start;
+        let server = srv_sp.into_inner();
+        let server_machine_id = match node_by_name.get(&server).copied() {
+            Some(nid) => match nodes[nid].kind {
+                NodeKind::Machine(mid) => mid,
+                _ => {
+                    return Err(at_err(
+                        file,
+                        src,
+                        srv_start,
+                        &format!("share '{name}' server '{server}' must be a machine, not a switch or gateway"),
+                    ));
+                }
+            },
+            None => {
+                return Err(at_err(
+                    file,
+                    src,
+                    srv_start,
+                    &format!("share '{name}' references unknown server machine '{server}'"),
+                ));
+            }
+        };
+
+        let port = match sh.port {
+            Some(sp) => {
+                let v = *sp.get_ref();
+                if !(1..=65535).contains(&v) {
+                    return Err(at_err(
+                        file,
+                        src,
+                        sp.span().start,
+                        &format!("share '{name}' port must be 1..=65535, got {v}"),
+                    ));
+                }
+                v as u16
+            }
+            None => 2049,
+        };
+        if let Some(&prev) = used_server_ports.get(&(server_machine_id, port)) {
+            return Err(at_err(
+                file,
+                src,
+                sh_start,
+                &format!(
+                    "share '{name}' port {port} on server '{server}' is already used at line {}",
+                    line_at(src, prev)
+                ),
+            ));
+        }
+        used_server_ports.insert((server_machine_id, port), sh_start);
+
+        let source = match sh.source {
+            Some(sp) => {
+                let sp_start = sp.span().start;
+                let s = sp.into_inner();
+                if s.is_empty() || s.contains('\0') {
+                    return Err(at_err(
+                        file,
+                        src,
+                        sp_start,
+                        &format!("share '{name}' source must be a non-empty path without NUL bytes"),
+                    ));
+                }
+                Some(s)
+            }
+            None => None,
+        };
+        let read_only = sh.read_only.map(|sp| *sp.get_ref()).unwrap_or(false);
+        let server_ip = machines[server_machine_id].primary_ip();
+
+        let sid = shares.len();
+        share_by_name.insert(lower, (sid, name_start));
+        shares.push(ShareSpec {
+            name,
+            server,
+            server_machine_id,
+            server_ip,
+            port,
+            source,
+            read_only,
+        });
+    }
+
+    for (mid, pending_mounts) in pending_mounts_per_machine.into_iter().enumerate() {
+        let mut resolved = Vec::with_capacity(pending_mounts.len());
+        for pm in pending_mounts {
+            let lower = pm.share_name.to_ascii_lowercase();
+            let Some(&(share_id, _)) = share_by_name.get(&lower) else {
+                return Err(at_err(
+                    file,
+                    src,
+                    pm.share_span,
+                    &format!(
+                        "machine '{}' mount '{}' references unknown share '{}'",
+                        machines[mid].name, pm.path, pm.share_name
+                    ),
+                ));
+            };
+            let sh = &shares[share_id];
+            resolved.push(MountSpec {
+                share: sh.name.clone(),
+                share_id,
+                path: pm.path,
+                mode: pm.mode,
+                timeout_ns: pm.timeout_ns,
+                cache: pm.cache,
+                read_only: sh.read_only || pm.read_only,
+            });
+            let _ = pm.line_start;
+        }
+        machines[mid].mounts = resolved;
+    }
+
     Ok(Topology {
         sim,
         seed,
@@ -3195,6 +3486,7 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         ports,
         links,
         services,
+        shares,
         link_count,
         total_nics,
         tun_owner,
@@ -3204,6 +3496,150 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         known_topo_ips,
         broadcast_ips,
     })
+}
+
+fn validate_mount_path(path: &str) -> Result<(), String> {
+    if !path.starts_with('/') || path.contains('\0') {
+        return Err(format!("mount path '{path}' must be an absolute path without NUL bytes"));
+    }
+    if path == "/" || path.ends_with('/') {
+        return Err(format!("mount path '{path}' must not be '/' or end with '/'"));
+    }
+    for comp in path[1..].split('/') {
+        if comp.is_empty() || comp == "." || comp == ".." {
+            return Err(format!("mount path '{path}' must be canonical (no empty, '.', or '..' segments)"));
+        }
+    }
+    const FORBIDDEN_EXACT: &[&str] = &["/proc", "/sys", "/dev", "/etc", "/tmp", "/run", "/var/run", "/mnt"];
+    if FORBIDDEN_EXACT.contains(&path) {
+        return Err(format!("mount path '{path}' is reserved and cannot be mounted over directly"));
+    }
+    const FORBIDDEN_PREFIX: &[&str] = &["/proc/", "/sys/", "/dev/", "/etc/"];
+    for p in FORBIDDEN_PREFIX {
+        if path.starts_with(p) {
+            return Err(format!("mount path '{path}' cannot be placed under reserved directory '{}'", &p[..p.len() - 1]));
+        }
+    }
+    Ok(())
+}
+
+fn parse_mount_list(
+    file: &str,
+    src: &str,
+    owner: &str,
+    owner_span: usize,
+    raw_mounts: Vec<Spanned<MountRaw>>,
+) -> Result<Vec<PendingMount>, String> {
+    if raw_mounts.is_empty() {
+        return Err(at_err(file, src, owner_span, &format!("{owner} cannot have empty 'mount'")));
+    }
+    if raw_mounts.len() > MAX_MOUNTS_PER_MACHINE {
+        return Err(at_err(
+            file,
+            src,
+            raw_mounts[MAX_MOUNTS_PER_MACHINE].span().start,
+            &format!("{owner} has {} mounts, max is {MAX_MOUNTS_PER_MACHINE}", raw_mounts.len()),
+        ));
+    }
+    let mut out: Vec<PendingMount> = Vec::with_capacity(raw_mounts.len());
+    for sp_m in raw_mounts {
+        let m_start = sp_m.span().start;
+        let mr = sp_m.into_inner();
+        let share_sp = mr
+            .share
+            .ok_or_else(|| at_err(file, src, m_start, &format!("{owner} mount is missing 'share'")))?;
+        let share_span = share_sp.span().start;
+        let share_name = share_sp.into_inner();
+        if share_name.is_empty() {
+            return Err(at_err(file, src, share_span, &format!("{owner} mount 'share' cannot be empty")));
+        }
+
+        let path_sp = mr
+            .path
+            .ok_or_else(|| at_err(file, src, m_start, &format!("{owner} mount is missing 'path'")))?;
+        let path_span = path_sp.span().start;
+        let path = path_sp.into_inner();
+        validate_mount_path(&path).map_err(|e| at_err(file, src, path_span, &e))?;
+
+        for prev in &out {
+            if prev.path == path
+                || path.starts_with(&format!("{}/", prev.path))
+                || prev.path.starts_with(&format!("{path}/"))
+            {
+                return Err(at_err(
+                    file,
+                    src,
+                    path_span,
+                    &format!(
+                        "{owner} mount path '{path}' conflicts with '{}' (line {})",
+                        prev.path,
+                        line_at(src, prev.line_start)
+                    ),
+                ));
+            }
+        }
+
+        let mode = match mr.mode {
+            Some(sp) => match sp.get_ref().as_str() {
+                "hard" => MountMode::Hard,
+                "soft" => MountMode::Soft,
+                other => {
+                    return Err(at_err(
+                        file,
+                        src,
+                        sp.span().start,
+                        &format!("{owner} mount mode must be 'hard' or 'soft', got '{other}'"),
+                    ));
+                }
+            },
+            None => MountMode::Hard,
+        };
+
+        let timeout_ns = match mr.timeout {
+            Some(sp) => {
+                let d = parse_duration(&sp.get_ref().as_str()).map_err(|e| at_err(file, src, sp.span().start, &e))?;
+                if !(50_000_000..=300_000_000_000).contains(&d) {
+                    return Err(at_err(
+                        file,
+                        src,
+                        sp.span().start,
+                        &format!("{owner} mount timeout must be 50ms..=300s"),
+                    ));
+                }
+                d
+            }
+            None => 5_000_000_000,
+        };
+
+        let cache = match mr.cache {
+            Some(sp) => match sp.get_ref().as_str() {
+                "none" => MountCache::None,
+                "metadata" => MountCache::Metadata,
+                other => {
+                    return Err(at_err(
+                        file,
+                        src,
+                        sp.span().start,
+                        &format!("{owner} mount cache must be 'none' or 'metadata', got '{other}'"),
+                    ));
+                }
+            },
+            None => MountCache::None,
+        };
+
+        let read_only = mr.read_only.map(|sp| *sp.get_ref()).unwrap_or(false);
+        out.push(PendingMount {
+            line_start: m_start,
+            share_name,
+            share_span,
+            path,
+            mode,
+            timeout_ns,
+            cache,
+            read_only,
+        });
+    }
+    Ok(out)
 }
 
 fn parse_opt_mtu(file: &str, src: &str, raw: Option<Spanned<i64>>) -> Result<Option<usize>, String> {
@@ -5198,5 +5634,104 @@ ready_timeout = "5s"
             many.push_str(&format!("\n[[service]]\nname = \"svc-{i}\"\nmachine = \"a\"\ncmd = [\"true\"]\n"));
         }
         assert!(Topology::parse_str("many.toml", &many).unwrap_err().contains("too many [[service]]"));
+    }
+
+    #[test]
+    fn shares_and_mounts_parsing_and_validation() {
+        let ok = r#"
+[[node]]
+name = "storage"
+kind = "machine"
+ip = "10.0.0.10/24"
+
+[[node]]
+name = "worker"
+kind = "machine"
+ip = "10.0.0.11/24"
+  [[node.mount]]
+  share = "data"
+  path = "/mnt/shared"
+  mode = "soft"
+  timeout = "2s"
+  cache = "metadata"
+
+  [[node.mount]]
+  share = "ro"
+  path = "/tmp/readonly"
+
+[[node]]
+name = "sw"
+kind = "switch"
+
+[[spine_leaf]]
+name = "dc"
+spines = 1
+leaves = 1
+hosts_per_leaf = 2
+subnet = "10.20.0.0/16"
+  [[spine_leaf.mount]]
+  share = "data"
+  path = "/mnt/dc-data"
+  read_only = true
+
+[[share]]
+name = "data"
+server = "storage"
+source = "/var/tmp/my-seed"
+
+[[share]]
+name = "ro"
+server = "storage"
+port = 2050
+read_only = true
+
+[[link]]
+between = ["storage", "sw"]
+[[link]]
+between = ["worker", "sw"]
+[[link]]
+between = ["sw", "dc.spine-1"]
+"#;
+        let t = Topology::parse_str("fs.toml", ok).unwrap();
+        assert_eq!(t.shares.len(), 2);
+        assert_eq!(t.shares[0].name, "data");
+        assert_eq!(t.shares[0].server, "storage");
+        assert_eq!(t.shares[0].server_ip, [10, 0, 0, 10]);
+        assert_eq!(t.shares[0].port, 2049);
+        assert_eq!(t.shares[0].source.as_deref(), Some("/var/tmp/my-seed"));
+        assert!(!t.shares[0].read_only);
+        assert_eq!(t.shares[1].port, 2050);
+        assert!(t.shares[1].read_only);
+
+        let w = &t.machines[t.machine_by_name["worker"]];
+        assert_eq!(w.mounts.len(), 2);
+        assert_eq!(w.mounts[0].path, "/mnt/shared");
+        assert_eq!(w.mounts[0].mode, MountMode::Soft);
+        assert_eq!(w.mounts[0].timeout_ns, 2_000_000_000);
+        assert_eq!(w.mounts[0].cache, MountCache::Metadata);
+        assert!(!w.mounts[0].read_only);
+        assert_eq!(w.mounts[1].path, "/tmp/readonly");
+        assert_eq!(w.mounts[1].mode, MountMode::Hard);
+        assert_eq!(w.mounts[1].cache, MountCache::None);
+        assert!(w.mounts[1].read_only);
+
+        let h1 = &t.machines[t.machine_by_name["dc.leaf-1.host-1"]];
+        assert_eq!(h1.mounts.len(), 1);
+        assert_eq!(h1.mounts[0].path, "/mnt/dc-data");
+        assert!(h1.mounts[0].read_only);
+
+        let base = "[[node]]\nname = \"s\"\nkind = \"machine\"\nip = \"10.0.0.1/24\"\n[[node]]\nname = \"sw\"\nkind = \"switch\"\n";
+        let err = |extra: &str| Topology::parse_str("bad.toml", &format!("{base}\n{extra}")).unwrap_err();
+        assert!(err("[[share]]\nname = \"a\"\nserver = \"sw\"\n").contains("must be a machine"));
+        assert!(err("[[share]]\nname = \"a\"\nserver = \"missing\"\n").contains("unknown server"));
+        assert!(err("[[share]]\nname = \"a\"\nserver = \"s\"\n[[share]]\nname = \"A\"\nserver = \"s\"\nport = 2050\n").contains("duplicate share"));
+        assert!(err("[[share]]\nname = \"a\"\nserver = \"s\"\n[[share]]\nname = \"b\"\nserver = \"s\"\n").contains("already used"));
+        assert!(err("[[node]]\nname = \"c\"\nkind = \"machine\"\nip = \"10.0.0.2/24\"\n[[node.mount]]\nshare = \"nope\"\npath = \"/mnt/x\"\n").contains("unknown share"));
+        assert!(err("[[share]]\nname = \"a\"\nserver = \"s\"\n[[node]]\nname = \"c\"\nkind = \"machine\"\nip = \"10.0.0.2/24\"\n[[node.mount]]\nshare = \"a\"\npath = \"/etc/x\"\n").contains("reserved"));
+        assert!(err("[[share]]\nname = \"a\"\nserver = \"s\"\n[[node]]\nname = \"c\"\nkind = \"machine\"\nip = \"10.0.0.2/24\"\n[[node.mount]]\nshare = \"a\"\npath = \"/mnt\"\n").contains("reserved"));
+        assert!(err("[[share]]\nname = \"a\"\nserver = \"s\"\n[[node]]\nname = \"c\"\nkind = \"machine\"\nip = \"10.0.0.2/24\"\n[[node.mount]]\nshare = \"a\"\npath = \"/mnt/a\"\n[[node.mount]]\nshare = \"a\"\npath = \"/mnt/a/b\"\n").contains("conflicts"));
+        assert!(err("[[share]]\nname = \"a\"\nserver = \"s\"\n[[node]]\nname = \"c\"\nkind = \"machine\"\nip = \"10.0.0.2/24\"\n[[node.mount]]\nshare = \"a\"\npath = \"rel/path\"\n").contains("absolute"));
+        assert!(err("[[share]]\nname = \"a\"\nserver = \"s\"\n[[node]]\nname = \"c\"\nkind = \"machine\"\nip = \"10.0.0.2/24\"\n[[node.mount]]\nshare = \"a\"\npath = \"/mnt/a\"\nmode = \"bogus\"\n").contains("hard"));
+        assert!(err("[[node]]\nname = \"sw2\"\nkind = \"switch\"\n[[node.mount]]\nshare = \"a\"\npath = \"/mnt/a\"\n").contains("only valid on machines"));
     }
 }

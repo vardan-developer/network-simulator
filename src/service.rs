@@ -121,6 +121,8 @@ pub struct ServiceExecPayload {
     pub service_name: String,
     #[serde(default)]
     pub use_pidns: bool,
+    #[serde(default)]
+    pub has_mnt_fd: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -288,6 +290,7 @@ pub mod linux {
     pub struct ServiceAttachOk {
         pub net_fd: OwnedFd,
         pub uts_fd: OwnedFd,
+        pub mnt_fd: Option<OwnedFd>,
         pub hosts_path: String,
         pub resolv_path: String,
         pub private_tmp_path: Option<String>,
@@ -537,19 +540,59 @@ pub mod linux {
         unsafe { libc::_exit(127) };
     }
 
-    fn run_pidns_init(payload: ServiceExecPayload, init_ctrl: OwnedFd, pay_cred: OwnedFd) -> ! {
+    fn run_pidns_init(
+        payload: ServiceExecPayload,
+        mnt_fd: Option<OwnedFd>,
+        init_ctrl: OwnedFd,
+        pay_cred: OwnedFd,
+    ) -> ! {
         let ctrl_fd = init_ctrl.as_raw_fd();
         let cred_fd = pay_cred.as_raw_fd();
 
-        if let Err(e) = enter_private_mounts_and_cwd(
-            &payload.hosts_path,
-            &payload.resolv_path,
-            payload.private_tmp_path.as_deref(),
-            payload.private_run_path.as_deref(),
-            payload.orig_cwd.as_deref().map(Path::new),
-            payload.workdir.as_deref(),
-            true,
-        ) {
+        let mount_res = if let Some(mfd) = mnt_fd {
+            (|| -> Res<()> {
+                crate::control::setns_or_err(mfd.as_raw_fd(), libc::CLONE_NEWNS, "mnt")?;
+                drop(mfd);
+                if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
+                    return Err(format!(
+                        "unshare(CLONE_NEWNS): {}",
+                        io_err(&std::io::Error::last_os_error())
+                    ));
+                }
+                let root = CString::new("/").unwrap();
+                if unsafe {
+                    libc::mount(
+                        std::ptr::null(),
+                        root.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_REC | libc::MS_SLAVE,
+                        std::ptr::null(),
+                    )
+                } != 0
+                {
+                    return Err(format!(
+                        "mount(/, MS_SLAVE): {}",
+                        io_err(&std::io::Error::last_os_error())
+                    ));
+                }
+                crate::control::mount_procfs()?;
+                crate::control::apply_cwd(
+                    payload.orig_cwd.as_deref().map(Path::new),
+                    payload.workdir.as_deref(),
+                )
+            })()
+        } else {
+            enter_private_mounts_and_cwd(
+                &payload.hosts_path,
+                &payload.resolv_path,
+                payload.private_tmp_path.as_deref(),
+                payload.private_run_path.as_deref(),
+                payload.orig_cwd.as_deref().map(Path::new),
+                payload.workdir.as_deref(),
+                true,
+            )
+        };
+        if let Err(e) = mount_res {
             send_init_msg(ctrl_fd, &InitMsg::Error { error: e });
             drop(pay_cred);
             drop(init_ctrl);
@@ -773,7 +816,8 @@ pub mod linux {
             fail_helper(fd, "empty service command");
         }
 
-        let expected_fds = if payload.use_pidns { 4 } else { 2 };
+        let expected_fds =
+            2 + usize::from(payload.has_mnt_fd) + if payload.use_pidns { 2 } else { 0 };
         if fds.len() != expected_fds {
             fail_helper(
                 fd,
@@ -783,6 +827,11 @@ pub mod linux {
 
         let net_fd = fds.remove(0);
         let uts_fd = fds.remove(0);
+        let mnt_fd = if payload.has_mnt_fd {
+            Some(fds.remove(0))
+        } else {
+            None
+        };
 
         if unsafe { libc::setns(net_fd.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
             fail_helper(
@@ -801,15 +850,27 @@ pub mod linux {
 
         if !payload.use_pidns {
             // Direct cgroup v2 path: cgroup.kill provides kernel containment without extra init process.
-            if let Err(e) = enter_private_mounts_and_cwd(
-                &payload.hosts_path,
-                &payload.resolv_path,
-                payload.private_tmp_path.as_deref(),
-                payload.private_run_path.as_deref(),
-                payload.orig_cwd.as_deref().map(Path::new),
-                payload.workdir.as_deref(),
-                false,
-            ) {
+            let mnt_res = if let Some(mfd) = mnt_fd {
+                crate::control::setns_or_err(mfd.as_raw_fd(), libc::CLONE_NEWNS, "mnt")
+                    .and_then(|()| {
+                        drop(mfd);
+                        crate::control::apply_cwd(
+                            payload.orig_cwd.as_deref().map(Path::new),
+                            payload.workdir.as_deref(),
+                        )
+                    })
+            } else {
+                enter_private_mounts_and_cwd(
+                    &payload.hosts_path,
+                    &payload.resolv_path,
+                    payload.private_tmp_path.as_deref(),
+                    payload.private_run_path.as_deref(),
+                    payload.orig_cwd.as_deref().map(Path::new),
+                    payload.workdir.as_deref(),
+                    false,
+                )
+            };
+            if let Err(e) = mnt_res {
                 fail_helper(fd, &e);
             }
             apply_env_and_exec(&payload, fd);
@@ -838,11 +899,12 @@ pub mod linux {
         }
         if init_outer_pid == 0 {
             unsafe { libc::close(fd) };
-            run_pidns_init(payload, init_ctrl, pay_cred);
+            run_pidns_init(payload, mnt_fd, init_ctrl, pay_cred);
         }
 
         // Outer helper process: close child endpoints immediately, hand init handle to supervisor,
         // and block waiting for init to exit (pinning init_outer_pid until fully reaped).
+        drop(mnt_fd);
         drop(init_ctrl);
         drop(pay_cred);
 
@@ -899,6 +961,14 @@ pub mod linux {
 
         pub fn gen(&self) -> u64 {
             *self.mu.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        pub fn wait_timeout(&self, dur: Duration) {
+            let g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+            if self.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = self.cv.wait_timeout(g, dur);
         }
     }
 
@@ -2418,6 +2488,7 @@ pub mod linux {
             }
         };
 
+        let has_mnt_fd = att.mnt_fd.is_some();
         let payload = ServiceExecPayload {
             hosts_path: att.hosts_path,
             resolv_path: att.resolv_path,
@@ -2429,16 +2500,17 @@ pub mod linux {
             env: svc.spec.env.clone(),
             service_name: svc.spec.name.clone(),
             use_pidns,
+            has_mnt_fd,
         };
         let payload_bytes =
             serde_json::to_vec(&payload).map_err(|e| format!("serialize payload: {e}"))?;
 
         if !use_pidns {
-            if let Err(e) = send_seqpacket(
-                sup_sock.as_raw_fd(),
-                &payload_bytes,
-                &[att.net_fd.as_raw_fd(), att.uts_fd.as_raw_fd()],
-            ) {
+            let mut send_fds = vec![att.net_fd.as_raw_fd(), att.uts_fd.as_raw_fd()];
+            if let Some(ref mfd) = att.mnt_fd {
+                send_fds.push(mfd.as_raw_fd());
+            }
+            if let Err(e) = send_seqpacket(sup_sock.as_raw_fd(), &payload_bytes, &send_fds) {
                 drop(sup_sock);
                 unsafe { libc::kill(-pgid, libc::SIGKILL) };
                 let _ = reap_blocking(pid);
@@ -2479,16 +2551,13 @@ pub mod linux {
                 return Err(e);
             }
 
-            if let Err(e) = send_seqpacket(
-                sup_sock.as_raw_fd(),
-                &payload_bytes,
-                &[
-                    att.net_fd.as_raw_fd(),
-                    att.uts_fd.as_raw_fd(),
-                    init_ctrl.as_raw_fd(),
-                    pay_cred.as_raw_fd(),
-                ],
-            ) {
+            let mut send_fds = vec![att.net_fd.as_raw_fd(), att.uts_fd.as_raw_fd()];
+            if let Some(ref mfd) = att.mnt_fd {
+                send_fds.push(mfd.as_raw_fd());
+            }
+            send_fds.push(init_ctrl.as_raw_fd());
+            send_fds.push(pay_cred.as_raw_fd());
+            if let Err(e) = send_seqpacket(sup_sock.as_raw_fd(), &payload_bytes, &send_fds) {
                 drop(init_ctrl);
                 drop(pay_cred);
                 drop(sup_sock);

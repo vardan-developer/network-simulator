@@ -8,6 +8,7 @@ mod events;
 mod gateway;
 mod gui;
 mod metrics;
+mod netfs;
 #[cfg(any(target_os = "linux", test))]
 mod netlink;
 #[cfg(target_os = "linux")]
@@ -214,6 +215,16 @@ enum Cmd {
     },
     #[command(hide = true, name = "__service-exec")]
     ServiceExec {
+        #[arg(long)]
+        fd: i32,
+    },
+    #[command(hide = true, name = "__mnt-setup")]
+    MntSetup {
+        #[arg(long)]
+        fd: i32,
+    },
+    #[command(hide = true, name = "__netfs-server")]
+    NetfsServer {
         #[arg(long)]
         fd: i32,
     },
@@ -1077,6 +1088,28 @@ fn run(cmd: Cmd) -> Res<()> {
             #[cfg(target_os = "linux")]
             {
                 service::linux::service_exec_helper(fd)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = fd;
+                Err("netsim runtime is only supported on Linux".into())
+            }
+        }
+        Cmd::MntSetup { fd } => {
+            #[cfg(target_os = "linux")]
+            {
+                netfs::linux::mnt_setup_helper(fd)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = fd;
+                Err("netsim runtime is only supported on Linux".into())
+            }
+        }
+        Cmd::NetfsServer { fd } => {
+            #[cfg(target_os = "linux")]
+            {
+                netfs::linux::netfs_server_helper(fd)
             }
             #[cfg(not(target_os = "linux"))]
             {

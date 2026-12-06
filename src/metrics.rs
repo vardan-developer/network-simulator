@@ -72,6 +72,18 @@ pub struct MetricsServiceSample {
 }
 
 #[derive(Debug, Clone)]
+pub struct MetricsMountSample {
+    pub machine: String,
+    pub share: String,
+    pub path: String,
+    pub ops_total: u64,
+    pub errors_total: u64,
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+    pub reconnects_total: u64,
+}
+
+#[derive(Debug, Clone)]
 pub struct MetricsSnapshot {
     pub sim: String,
     pub elapsed_ns: u64,
@@ -86,6 +98,7 @@ pub struct MetricsSnapshot {
     pub machines: Vec<MetricsMachineSample>,
     pub gateways: Vec<MetricsGatewaySample>,
     pub services: Vec<MetricsServiceSample>,
+    pub mounts: Vec<MetricsMountSample>,
 }
 
 pub fn escape_prom_label(s: &str) -> String {
@@ -574,6 +587,82 @@ pub fn format_prometheus(snap: &MetricsSnapshot) -> String {
         }
     }
 
+    // Shared network filesystem mount metrics
+    if !snap.mounts.is_empty() {
+        let mnt_labels: Vec<(String, String, String)> = snap
+            .mounts
+            .iter()
+            .map(|m| {
+                (
+                    escape_prom_label(&m.machine),
+                    escape_prom_label(&m.share),
+                    escape_prom_label(&m.path),
+                )
+            })
+            .collect();
+
+        family_header(
+            &mut out,
+            "netsim_mount_ops_total",
+            "Total FUSE filesystem operations handled on each mounted network share.",
+            "counter",
+        );
+        for (m, (mn, sn, pn)) in snap.mounts.iter().zip(&mnt_labels) {
+            let _ = writeln!(
+                out,
+                "netsim_mount_ops_total{{sim=\"{sim}\",machine=\"{mn}\",share=\"{sn}\",path=\"{pn}\"}} {}",
+                m.ops_total
+            );
+        }
+
+        family_header(
+            &mut out,
+            "netsim_mount_errors_total",
+            "Total RPC timeout or transport errors returned on each mounted network share.",
+            "counter",
+        );
+        for (m, (mn, sn, pn)) in snap.mounts.iter().zip(&mnt_labels) {
+            let _ = writeln!(
+                out,
+                "netsim_mount_errors_total{{sim=\"{sim}\",machine=\"{mn}\",share=\"{sn}\",path=\"{pn}\"}} {}",
+                m.errors_total
+            );
+        }
+
+        family_header(
+            &mut out,
+            "netsim_mount_bytes_total",
+            "Total bytes read or written across each mounted network share.",
+            "counter",
+        );
+        for (m, (mn, sn, pn)) in snap.mounts.iter().zip(&mnt_labels) {
+            let _ = writeln!(
+                out,
+                "netsim_mount_bytes_total{{sim=\"{sim}\",machine=\"{mn}\",share=\"{sn}\",path=\"{pn}\",dir=\"read\"}} {}",
+                m.bytes_read
+            );
+            let _ = writeln!(
+                out,
+                "netsim_mount_bytes_total{{sim=\"{sim}\",machine=\"{mn}\",share=\"{sn}\",path=\"{pn}\",dir=\"write\"}} {}",
+                m.bytes_written
+            );
+        }
+
+        family_header(
+            &mut out,
+            "netsim_mount_reconnects_total",
+            "Total TCP reconnect attempts on each mounted network share.",
+            "counter",
+        );
+        for (m, (mn, sn, pn)) in snap.mounts.iter().zip(&mnt_labels) {
+            let _ = writeln!(
+                out,
+                "netsim_mount_reconnects_total{{sim=\"{sim}\",machine=\"{mn}\",share=\"{sn}\",path=\"{pn}\"}} {}",
+                m.reconnects_total
+            );
+        }
+    }
+
     out
 }
 
@@ -683,6 +772,7 @@ mod tests {
             } else {
                 Vec::new()
             },
+            mounts: Vec::new(),
         }
     }
 
