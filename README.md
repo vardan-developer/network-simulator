@@ -9,20 +9,20 @@
 **Run real, unmodified Linux binaries inside isolated kernel namespaces connected by a fast, deterministic L3 network & chaos engine — no `sudo`, no Docker, no VMs.**
 
 [![Rust](https://img.shields.io/badge/Rust-2021-141417?style=flat-square&logo=rust&logoColor=F6F4F2)](Cargo.toml)
-[![Platform](https://img.shields.io/badge/Platform-Linux-141417?style=flat-square&logo=linux&logoColor=34FAC8)](#requirements)
+[![Platform](https://img.shields.io/badge/Platform-Linux-141417?style=flat-square&logo=linux&logoColor=34FAC8)](#requirements--scope)
 [![Rootless](https://img.shields.io/badge/Privileges-Rootless%20(Zero%20Sudo)-16A34A?style=flat-square)](#how-it-works)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB?style=flat-square)](LICENSE)
 
-[Quickstart](#-30-second-quickstart) · [Why netsim](#-how-netsim-compares) · [Examples](#-ready-to-run-examples) · [Benchmarks](#-benchmarks) · [CLI & TOML Reference](#-reference) · [Architecture](ARCHITECTURE.md)
+[Quickstart](#30-second-quickstart) · [Why netsim](#how-netsim-compares) · [Examples](#ready-to-run-examples) · [Benchmarks](#benchmarks) · [CLI & TOML Reference](#reference) · [Architecture](ARCHITECTURE.md)
 
 </div>
 
 ---
 
 <p align="center">
-  <img src="assets/gui-preview.png" alt="netsim embedded SVG GUI rendering a 512-machine Clos spine-leaf topology with rack clustering, live link utilization, services, and fault telemetry" width="100%">
+  <img src="assets/gui-preview.png" alt="netsim embedded SVG GUI rendering a 4-tier hybrid topology with NAT gateway, multi-NIC Linux firewall router, 2 spines, 4 leaves, 4 collapsed 16-host racks, live link utilization, active link-down fault, and supervised services" width="100%">
 </p>
-<p align="center"><sub>Built-in read-only SVG GUI (<code>127.0.0.1:7700</code>): 512-machine Clos fabric auto-clustered into 36 interactive rack cards with live utilization, services, search, pan/zoom, and event stream.</sub></p>
+<p align="center"><sub>Built-in read-only SVG GUI (<code>127.0.0.1:7700</code>): 4-tier hybrid fabric (<code>nat-gw</code> + multi-NIC Linux router <code>fw-edge</code> → 2 spines → 4 leaves → 4 collapsed 16-host racks) with live link load, queue depths, active <code>spine-1 &lt;-&gt; leaf-3</code> link-down fault, services, and gateways.</sub></p>
 
 ---
 
@@ -43,7 +43,8 @@ Most network testing forces an ugly choice: either spin up heavyweight VMs/Docke
 |---|---|---|---|---|
 | **Root / `sudo` needed?** | **No** (100% rootless) | Usually daemon root | Yes (`sudo`) | VM privileges |
 | **500-node boot time** | **~1.3 s** | Minutes | Minutes | Minutes |
-| **Engine RAM @ 500 nodes** | **~10 MiB** (~20 KiB/node) | Gigabytes | Hundreds of MiB | Tens of GiB |
+| **Zero-delay RTT floor** | **`30.5 µs` p50** (GCP `c3`) | Hundreds of µs | Hundreds of µs | Milliseconds |
+| **Max tested scale (1 host)** | **8,000 hosts** (`3.16 GiB` RAM) | Hundreds | Hundreds | Dozens |
 | **Real Linux TCP/UDP/`iptables`** | **Yes** | Yes | Yes | Yes |
 | **Built-in Clos ECMP + live faults** | **Yes** (CLI + TOML) | Manual scripting | Partial | Manual |
 | **Built-in GUI, `/metrics`, Pcap** | **Yes** (single binary) | Separate stack | Separate tools | Separate stack |
@@ -130,19 +131,117 @@ curl -fsS http://127.0.0.1:7700/metrics | head -n 25                   # Prometh
 
 ## Benchmarks
 
-Measured on a 4 vCPU / 8 GiB Linux VM (release build, cgroup v2 enabled) using `scripts/stress_bench.sh`:
+All numbers below were measured on real Linux hosts (release builds, cgroup v2 enabled, `netsim doctor --fix --yes --bench` applied to raise `rmem_max`/`wmem_max` to `16 MiB` and load `tcp_bbr` + `tcp_dctcp`, **0 stray processes** after every run).
+
+### Test Machines & Provenance
+
+| Host | Instance / Hardware | CPU | vCPU / RAM | OS & Kernel | Build Tested |
+|---|---|---|---|---|---|
+| **GCP C3** | Google Cloud `c3-standard-8` (Spot, `asia-south1-b`) | Intel Xeon Platinum 8481C @ 2.70 GHz (Sapphire Rapids) | 8 vCPU (4 phys cores) / 32 GiB | Debian 12 (`bookworm`), `6.1.0-57-cloud-amd64`, `tsc` | `deacdf4` (release) |
+| **GCP N2** | Google Cloud `n2-custom-12-65536` (Spot, `asia-south1-a`) | Intel Xeon @ 2.80 GHz | 12 vCPU (6 phys cores) / 64 GiB | Debian 12 (`bookworm`), `6.1.0-57-cloud-amd64`, `tsc` | `deacdf4` (release) |
+| **4-vCPU VM** | KVM Linux VM | 4 vCPU | 4 vCPU / 8 GiB | Kali / Debian rolling, `7.1.5+kali-cloud-amd64`, `kvm-clock` | `f7d2d7a` (v2, post-M7) |
+
+> **Version note:** The GCP `c3-standard-8` and `n2-custom-12-65536` runs benchmarked the packet engine, latency fidelity, peak TCP throughput, real-app accuracy, and 8,000-machine scale on `deacdf4` (before Milestone 7's pure-Rust `rtnetlink` + parallel boot rewrite, which subsequently cut boot time by **6.3×** and teardown by **15.9×** on the 4-vCPU VM while leaving the single-threaded packet plane unchanged).
+
+### 1. Zero-Delay RTT Floor & Sub-Millisecond Delay Fidelity (GCP `c3-standard-8`)
+
+Two machines, `--core 0 --spin 500us --bw 0`, measured via TCP RTT probe (`200` samples) and engine delivery lateness:
+
+- **Zero-delay floor (`--delay 0ms`):** **`29.7 µs` min · `30.5 µs` p50 · `36.8 µs` p99** (`ping` avg `35 µs`; `tun_write` p50 `3.0 µs`, engine lateness `1.0 / 2.0 µs`).
+
+| Target RTT (1-Way Link Delay) | Measured TCP p50 | Measured TCP p99 | Fixed Overhead | Engine Delivery Lateness (p50 / p99) |
+|---|---:|---:|---:|---:|
+| `100 µs` (`50 µs` 1-way) | `143.5 µs` | `155.2 µs` | `+43.5 µs` | `1.0 µs / 1.0 µs` |
+| `200 µs` (`100 µs` 1-way) | `232.0 µs` | `305.6 µs` | `+32.0 µs` | `1.0 µs / 1.0 µs` |
+| `500 µs` (`250 µs` 1-way) | `546.0 µs` | `551.9 µs` | `+46.0 µs` | `1.0 µs / 1.0 µs` |
+| `1,000 µs` (`500 µs` 1-way) | `1,046.8 µs` | `1,064.3 µs` | `+46.8 µs` | `1.0 µs / 1.0 µs` |
+| `2,000 µs` (`1 ms` 1-way) | `2,060.3 µs` | `2,095.3 µs` | `+60.3 µs` | `1.0 µs / 1.0 µs` |
+| `10,000 µs` (`5 ms` 1-way) | `10,076.3 µs` | `10,088.8 µs` | `+76.3 µs` | `1.0 µs / 1.0 µs` |
+| `50,000 µs` (`25 ms` 1-way) | `50,089.1 µs` | `50,109.9 µs` | `+89.1 µs` (`0.18%`) | `1.0 µs / 1.0 µs` |
+
+### 2. Peak TCP Throughput & Multi-Core Scaling (GCP `c3-standard-8` & `n2-custom-12-65536`)
+
+Measured with `loadgen` (3 s TCP streams, `--delay 0ms --bw 0 --spin 100us`, zero GSO/GRO, `0` engine overload drops):
+
+| Benchmark | GCP `c3-standard-8` (4 phys / 8 vCPU) | GCP `n2-custom-12-65536` (6 phys / 12 vCPU) |
+|---|---:|---:|
+| **Single-sim, MTU `1500` (1 / 4 flows)** | **`2.91` / `2.82` Gbps** (`tun_write` p50 `2.0 µs`) | — |
+| **Single-sim, MTU `9000` (1 / 4 flows)** | **`11.38–12.11` / `9.51` Gbps** (`tun_write` p50 `3.0 µs`) | **`6.72` Gbps** (1 flow) |
+| **Parallel `K=2` pinned sims (MTU `9000`)** | **`19.91 Gbps`** aggregate (`9.33–10.58 Gbps`/sim) | **`14.88 Gbps`** aggregate (`7.23–7.65 Gbps`/sim) |
+| **Parallel `K=4` pinned sims (MTU `9000`)** | **`35.93 Gbps`** aggregate (`8.72–9.16 Gbps`/sim) | **`21.99 Gbps`** aggregate (`5.07–5.89 Gbps`/sim) |
+| **Parallel `K=8` pinned sims (MTU `9000`)** | `30.87 Gbps` (HT saturated) | **`30.47 Gbps`** aggregate (`2.55–5.31 Gbps`/sim) |
+
+### 3. Large-Scale Clos Fabric Sweep — Up to 8,000 Live Machines (GCP `n2-custom-12-65536`)
+
+2-spine Clos fabrics (`--core 0 --spin 100us`, `bw=0`, `delay=0ms`) with `[limits]` raised for `5,000+` hosts and `RLIMIT_NOFILE` auto-raised from `1,024`:
+
+| Machines (`M`) | Switches (`S`) | Route Entries | Engine RSS | Total Sys RAM (`MiB/M`) | Open FDs (`NOFILE`) | Cross-Spine TCP RTT p50 / p99 | Fault RPC | Live Cross-Fabric `iperf3` |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `500` | `12` | `6,144` | `8.0 MiB` | `198 MiB` (`0.40`) | `1,513` (`1,888`) | `42.8 / 69.8 µs` | `3.2 ms` | — |
+| `1,000` | `22` | `22,484` | `11.5 MiB` | `357 MiB` (`0.36`) | `3,013` (`3,388`) | `41.9 / 71.9 µs` | `3.3 ms` | — |
+| `2,000` | `22` | `44,484` | `17.8 MiB` | `738 MiB` (`0.37`) | `6,013` (`6,388`) | `41.4 / 72.5 µs` | `2.9 ms` | — |
+| `4,000` | `42` | `169,764` | `37.5 MiB` | `1,589 MiB` (`0.40`) | `12,013` (`12,388`) | `41.2 / 60.2 µs` | `3.5 ms` | — |
+| `5,000` | `27` | `135,729` | `35.6 MiB` | `1,975 MiB` (`0.40`) | `15,013` (`15,388`) | `41.2 / 45.8 µs` | `3.4 ms` | **`1,560 Mbps`** |
+| **`8,000`** | **`42`** | **`337,764`** | **`68.4 MiB`** | **`3,233 MiB` (`0.40`)** | **`24,013` (`24,388`)** | **`42.1 / 79.8 µs`** | **`3.7 ms`** | **`1,546 Mbps`** |
+
+On **GCP `c3-standard-8`** (`M = 1,000`, `S = 22`, `--core 0 --spin 500us`), cross-spine TCP RTT stayed flat at **`36.3 µs` p50 / `42.2 µs` p99** with **`11.5 MiB` engine RSS**, **`365 MiB` total system RAM** (`0.37 MiB/machine`), and **`2.2 ms` fault RPC**.
+
+### 4. Real Unmodified Linux Programs (GCP `c3-standard-8`)
+
+Hybrid 2-spine / 2-leaf DC (`1 Gbps`, `100 µs`/hop = `0.4 ms` RTT, `256 KB` buffer, `ecn_k = 32 KB`) connected to a `100 Mbps` / `50 ms` RTT WAN client (`office`):
+
+- **`iperf3` congestion control & active ECN:**
+  - DC `1 Gbps` (`0.4 ms` RTT): CUBIC **`940.5 Mbps`** · BBR **`939.5 Mbps`** · **DCTCP + `tcp_ecn=1` (`-P 4`)**: **`843.2 Mbps`**, **`0` retransmits**, **`0` queue drops**, **`28,866` ECN CE marks**.
+  - WAN `100 Mbps` (`50 ms` RTT): CUBIC **`85.6 Mbps`** · BBR **`85.2 Mbps`**.
+- **`nginx` + `curl` + live `netsim pcap | tshark`:**
+  - WAN HTTP `200 OK`, `ttfb = 101.9 ms` (exact `2 × 50 ms` SYN + GET), 1 MB download `2.50 MB/s`.
+  - `tshark` decoded `GET /index.html` and `GET /payload.bin` from `netsim pcap`; HTTP survived a live `fault down` spine cut via ECMP reconvergence; timed out (`curl` exit `28`) under `fault pause` and recovered on `fault resume`.
+- **`redis-server` + `redis-benchmark` (`-c 10`):**
+  - DC (`0.4 ms` RTT): **`11,152 req/s`** (`p50 = 0.88 ms`, `p99 = 0.91 ms`).
+  - WAN (`50 ms` RTT): **`190.7 req/s`** (`p50 = 50.75 ms`, `p99 = 50.82 ms` — textbook Little's Law).
+  - DC + `2%` packet loss: **`896.9 req/s`** (`p50 = 0.88 ms`, **`p99 = 208.9 ms`** — exact Linux 200 ms TCP RTO spike).
+
+### 5. v2 Parallel `rtnetlink` Boot & Teardown (4-vCPU KVM VM, `f7d2d7a`)
+
+Measured with `scripts/stress_bench.sh` on a 4 vCPU / 8 GiB Linux VM (after Milestone 7 replaced sequential `ip` subprocesses with pure-Rust parallel `rtnetlink`):
 
 | Topology Size | Boot Time | Teardown Time | Engine RSS | RSS / Machine | 4-Hop Ping RTT | Fault RPC |
 |---|---:|---:|---:|---:|---:|---:|
 | `M = 10` (`S=6`) | `155 ms` | `64 ms` | `7.2 MiB` | `737 KiB` | `0.75 ms` | `11.0 ms` |
 | `M = 50` (`S=4`) | `255 ms` | `165 ms` | `7.1 MiB` | `145 KiB` | `0.85 ms` | `10.5 ms` |
 | `M = 100` (`S=4`) | `408 ms` | `266 ms` | `7.3 MiB` | `74 KiB` | `1.08 ms` | `7.6 ms` |
-| `M = 250` (`S=8`) | `611 ms` | `568 ms` | `8.4 MiB` | `34 KiB` | `1.78 ms` | `8.5 ms` |
-| `M = 500` (`S=12`) | `1325 ms` | `971 ms` | `10.1 MiB` | `20.6 KiB` | `3.18 ms` | `9.7 ms` |
+| `M = 250` (`S=8`) | **`611 ms`** *(6.3× vs v1)* | **`568 ms`** *(15.9× vs v1)* | `8.4 MiB` | `34 KiB` | `1.78 ms` | `8.5 ms` |
+| `M = 500` (`S=12`) | **`1,325 ms`** | **`971 ms`** | `10.1 MiB` | `20.6 KiB` | `3.18 ms` | `9.7 ms` |
 
-- **2-machine `doctor --bench`:** `53.7 ms` boot · `50.9 ms` teardown · `231 µs` p50 RTT floor.
-- **TCP throughput (`mtu=9000`):** `1.99 Gbps` single-sim · `2.80 Gbps` across 2 parallel sims · `0` overload drops.
-- **Large-host scaling:** Verified up to **4,000+ machines** on a 16-vCPU cloud Linux VM with auto-raised `RLIMIT_NOFILE`.
+<details>
+<summary><strong>Reproduce these benchmarks on your own Linux host / GCP VM</strong> (click to expand)</summary>
+
+```bash
+# 1. Build release binaries and tune host socket buffers / TCP congestion modules
+./scripts/install.sh
+netsim doctor --fix --yes --bench
+
+# 2. Sub-millisecond RTT floor (adjust --delay to 50us, 250us, 500us, 5ms, 25ms)
+netsim up --sim lat --no-gui --core 0 --spin 500us --bw 0 --delay 0ms &
+netsim exec --sim lat a -- ping -c 20 -i 0.05 b
+
+# 3. Single-core peak TCP throughput (MTU 9000, zero GSO/GRO)
+netsim up --sim tp --no-gui --core 0 --spin 100us --bw 0 --delay 0ms --mtu 9000 --link-mtu 9000 &
+netsim exec --sim tp b -- loadgen server 10.0.0.2:5201 &
+netsim exec --sim tp a -- loadgen client 10.0.0.2:5201 3 1
+
+# 4. Automated Clos scale sweep (boot, teardown, RSS, RTT, fault RPC, hygiene)
+./scripts/stress_bench.sh --sizes "10,50,100,250,500" --duration 2
+
+# 5. For 5,000–8,000 machines on a 64 GiB VM, raise [limits] in your topology TOML:
+#    [limits]
+#    max_nodes = 8200
+#    max_links = 16500
+#    max_route_entries = 350000
+#    (netsim automatically raises RLIMIT_NOFILE up to the host hard limit)
+```
+
+</details>
 
 ---
 

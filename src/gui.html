@@ -736,6 +736,7 @@
 
   function fmtNs(ns) {
     if (ns === null || ns === undefined) return "—";
+    if (ns >= 1e9) return (ns / 1e9).toFixed(2) + "s";
     if (ns >= 1e6) return (ns / 1e6).toFixed(2) + "ms";
     if (ns >= 1e3) return (ns / 1e3).toFixed(1) + "us";
     return ns + "ns";
@@ -777,8 +778,10 @@
     const h = Math.max(200, rect.height);
     const bw = Math.max(120, contentBounds.maxX - contentBounds.minX);
     const bh = Math.max(120, contentBounds.maxY - contentBounds.minY);
-    const pad = 48;
-    return Math.min((w - pad * 2) / bw, (h - pad * 2) / bh, 1.8);
+    const padX = 48;
+    const padTop = 36;
+    const padBottom = 80;
+    return Math.min((w - padX * 2) / bw, (h - padTop - padBottom) / bh, 1.8);
   }
 
   function updateMinScale() {
@@ -805,8 +808,10 @@
     const fit = computeFitScale();
     minScale = Math.max(0.01, Math.min(0.15, fit * 0.85));
     scale = Math.max(minScale, fit);
+    const padTop = 36;
+    const padBottom = 80;
     panX = (w - bw * scale) / 2 - contentBounds.minX * scale;
-    panY = (h - bh * scale) / 2 - contentBounds.minY * scale;
+    panY = padTop + (h - padTop - padBottom - bh * scale) / 2 - contentBounds.minY * scale;
     applyTransform();
   }
 
@@ -1071,10 +1076,10 @@
     const maxTierWidth = Math.max(1, ...tiers.map((t) => tierGroups.get(t).length));
     const nodeW = maxTierWidth > 16 ? 116 : 148;
     const nodeH = 44;
-    const clW = 160;
+    const clW = 176;
     const clH = 54;
     const xGap = maxTierWidth > 16 ? 128 : 178;
-    const yGap = 140;
+    const yGap = Math.max(156, Math.min(340, Math.round(132 + maxTierWidth * 14)));
 
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (let ti = 0; ti < tiers.length; ti++) {
@@ -1105,6 +1110,10 @@
     updateMinScale();
 
     const anyBounded = topo.links.some((l) => l.bw_ab_bps !== null || l.bw_ba_bps !== null);
+    const visibleLinkCount = topo.links.filter(
+      (l) => !hiddenNodeIds.has(l.a_id) && !hiddenNodeIds.has(l.b_id) && visibleCoords.has(l.a_id) && visibleCoords.has(l.b_id)
+    ).length;
+    const denseLinks = visibleLinkCount > 24;
 
     // Regular visible links
     for (const l of topo.links) {
@@ -1128,19 +1137,25 @@
         ? "M " + p1.x + " " + p1.y + " Q " + cx.toFixed(1) + " " + cy.toFixed(1) + " " + p2.x + " " + p2.y
         : "M " + p1.x + " " + p1.y + " L " + p2.x + " " + p2.y;
 
-      let width = 3.0;
+      let width = denseLinks ? 1.8 : 2.6;
       if (anyBounded) {
         const bw = Math.max(l.bw_ab_bps || 0, l.bw_ba_bps || 0);
         if (bw > 0) {
           const logBw = Math.log10(bw);
           const norm = Math.max(0, Math.min(1, (logBw - 5) / 6));
-          width = 2.2 + norm * 5.8;
+          width = denseLinks ? (1.3 + norm * 1.5) : (1.8 + norm * 2.4);
         }
       }
 
-      const haloPath = svg("path", { d, class: "link-halo", "stroke-width": (width + 7).toFixed(1) });
+      const haloPath = svg("path", { d, class: "link-halo", "stroke-width": (width + 6).toFixed(1) });
       if (selectedLinkId === l.id) haloPath.style.display = "inline";
-      const visPath = svg("path", { d, class: "link-vis", "stroke-width": width.toFixed(2), stroke: "rgb(255 255 255 / 0.22)" });
+      const visPath = svg("path", {
+        d,
+        class: "link-vis",
+        "stroke-width": width.toFixed(2),
+        "stroke-opacity": denseLinks ? "0.78" : "0.92",
+        stroke: "rgb(255 255 255 / 0.22)",
+      });
       const hitPath = svg("path", { d, class: "link-hit" });
       hitPath.addEventListener("click", function (ev) {
         ev.stopPropagation();
@@ -1180,7 +1195,7 @@
       const visPath = svg("path", {
         d,
         class: "link-vis",
-        "stroke-width": "4.2",
+        "stroke-width": "3.0",
         stroke: "rgb(255 255 255 / 0.26)",
       });
       const hitPath = svg("path", { d, class: "link-hit" });
@@ -1974,8 +1989,8 @@
         else crashed++;
       }
       let parts = [ok + " ok"];
-      if (paused > 0) parts.push(paused + " psd");
-      if (crashed > 0) parts.push(crashed + " crsh");
+      if (paused > 0) parts.push(paused + "p");
+      if (crashed > 0) parts.push(crashed + "c");
       cv.countsText.textContent = parts.join(" · ");
       cv.dot.setAttribute("fill", crashed > 0 ? "#ef4444" : paused > 0 ? "#f59e0b" : "#22c55e");
 
