@@ -851,6 +851,11 @@ struct SpineLeafRaw {
     uplink: Option<Spanned<String>>,
     downlink: Option<Spanned<String>>,
     fwd_delay: Option<Spanned<Scalar>>,
+    private_dirs: Option<Spanned<bool>>,
+    cpu: Option<Spanned<Scalar>>,
+    memory: Option<Spanned<String>>,
+    pids: Option<Spanned<i64>>,
+    host_mtu: Option<Spanned<i64>>,
     mount: Option<Vec<Spanned<MountRaw>>>,
 }
 
@@ -1324,6 +1329,11 @@ struct ValidatedSpineLeaf {
     uplink: Option<(String, usize)>,
     downlink: Option<(String, usize)>,
     fwd_delay_ns: u64,
+    private_dirs: Option<bool>,
+    cpu_max: Option<(u64, u64)>,
+    memory_max: Option<u64>,
+    pids_max: Option<u64>,
+    host_mtu: Option<usize>,
     mounts: Vec<PendingMount>,
 }
 
@@ -1890,6 +1900,25 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
             Some(sp) => parse_duration(&sp.get_ref().as_str()).map_err(|e| at_err(file, src, sp.span().start, &e))?,
             None => 1_000,
         };
+        let private_dirs = sl.private_dirs.map(|sp| *sp.get_ref());
+        let cpu_max = match sl.cpu {
+            Some(sp) => parse_cpu_quota(&sp.get_ref().as_str())
+                .map_err(|e| at_err(file, src, sp.span().start, &e))?,
+            None => None,
+        };
+        let memory_max = match sl.memory {
+            Some(sp) => parse_memory_limit(sp.get_ref())
+                .map_err(|e| at_err(file, src, sp.span().start, &e))?,
+            None => None,
+        };
+        let pids_max = match sl.pids {
+            Some(sp) => Some(
+                parse_pids_limit(*sp.get_ref())
+                    .map_err(|e| at_err(file, src, sp.span().start, &e))?,
+            ),
+            None => None,
+        };
+        let host_mtu = parse_opt_mtu(file, src, sl.host_mtu)?;
         let mounts = match sl.mount {
             Some(raw_mounts) => parse_mount_list(file, src, &format!("spine_leaf '{name}'"), sl_start, raw_mounts)?,
             None => Vec::new(),
@@ -1907,6 +1936,11 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
             uplink,
             downlink,
             fwd_delay_ns,
+            private_dirs,
+            cpu_max,
+            memory_max,
+            pids_max,
+            host_mtu,
             mounts,
         });
     }
@@ -1990,16 +2024,16 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                             line_start: sl.line_start,
                             name: "tun0".into(),
                             ips: PendingMachineIps::FromSubnet { net: leaf_net, mode: sl.ip_mode, min_host: 10 },
-                            mtu: None,
+                            mtu: sl.host_mtu,
                             default_route: None,
                         }],
                         ip_forward: false,
                         explicit_nics: false,
                         routes: Vec::new(),
-                        private_dirs: default_private_dirs,
-                        cpu_max: None,
-                        memory_max: None,
-                        pids_max: None,
+                        private_dirs: sl.private_dirs.unwrap_or(default_private_dirs),
+                        cpu_max: sl.cpu_max,
+                        memory_max: sl.memory_max,
+                        pids_max: sl.pids_max,
                         mounts: sl.mounts.clone(),
                     },
                 });
@@ -3359,7 +3393,7 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
                 file,
                 src,
                 name_start,
-                &format!("invalid share name '{name}' (use [A-Za-z0-9_.-]+, max 64 chars)"),
+                &format!("invalid share name '{name}' (use [A-Za-z0-9_.-]+, max 32 chars)"),
             ));
         }
         let lower = name.to_ascii_lowercase();
@@ -3489,6 +3523,16 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         machines[mid].mounts = resolved;
     }
 
+    let legacy_router_ip = if known_topo_ips.contains(&LEGACY_ROUTER_IP) {
+        (1u32..65_535u32)
+            .rev()
+            .map(|o| (u32::from_be_bytes([100, 64, 0, 0]) | o).to_be_bytes())
+            .find(|ip| !known_topo_ips.contains(ip) && !broadcast_ips.contains(ip))
+            .unwrap_or(LEGACY_ROUTER_IP)
+    } else {
+        LEGACY_ROUTER_IP
+    };
+
     Ok(Topology {
         sim,
         seed,
@@ -3500,7 +3544,7 @@ fn build_topology(file: &str, src: &str, raw: TopoRaw) -> Result<Topology, Strin
         dns_machine,
         subuid,
         legacy_banner: false,
-        legacy_router_ip: LEGACY_ROUTER_IP,
+        legacy_router_ip,
         limits,
         nodes,
         machines,
@@ -4115,6 +4159,9 @@ pub fn parse_duration(s: &str) -> Result<u64, String> {
             "fractional durations are not supported: '{s}'; use an integer with ns/us/ms/s (for example '1500ms' instead of '1.5s')"
         ));
     }
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid integer duration: '{s}'"));
+    }
     let n: u64 = digits.parse().map_err(|_| format!("invalid integer duration: '{s}'"))?;
     n.checked_mul(mult).ok_or_else(|| format!("duration overflow: '{s}'"))
 }
@@ -4182,6 +4229,9 @@ pub fn parse_size(s: &str) -> Result<u64, String> {
     } else {
         return Err(format!("expected size with B/KB/MB/GB/KiB/MiB/GiB, got '{s}'"));
     };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid size: '{s}'"));
+    }
     let n: u64 = digits.parse().map_err(|_| format!("size out of range: '{s}'"))?;
     let bytes = n.checked_mul(mult).ok_or_else(|| format!("size overflow: '{s}'"))?;
     if bytes == 0 {
@@ -4191,7 +4241,7 @@ pub fn parse_size(s: &str) -> Result<u64, String> {
 }
 
 pub fn parse_cpu_quota(s: &str) -> Result<Option<(u64, u64)>, String> {
-    if s == "max" {
+    if matches!(s, "max" | "unlimited" | "0") {
         return Ok(None);
     }
     let cores: f64 = if let Some(num_s) = s.strip_suffix('%') {
@@ -4207,7 +4257,7 @@ pub fn parse_cpu_quota(s: &str) -> Result<Option<(u64, u64)>, String> {
         s.parse().map_err(|_| format!("invalid cpu quota '{s}'"))?
     };
     if !cores.is_finite() || !(0.01..=1024.0).contains(&cores) {
-        return Err(format!("cpu quota must be in 0.01..=1024.0 cores (1%..=102400%) or 'max', got '{s}'"));
+        return Err(format!("cpu quota must be in 0.01..=1024.0 cores (1%..=102400%) or 'max'/'unlimited'/'0', got '{s}'"));
     }
     let period_us = 100_000u64;
     let quota_us = (cores * period_us as f64).round() as u64;
@@ -4218,7 +4268,7 @@ pub fn parse_cpu_quota(s: &str) -> Result<Option<(u64, u64)>, String> {
 }
 
 pub fn parse_memory_limit(s: &str) -> Result<Option<u64>, String> {
-    if s == "max" {
+    if matches!(s, "max" | "unlimited" | "0") {
         return Ok(None);
     }
     let bytes = parse_size(s)?;
@@ -5771,5 +5821,61 @@ between = ["sw", "dc.spine-1"]
         assert!(err("[[share]]\nname = \"a\"\nserver = \"s\"\n[[node]]\nname = \"c\"\nkind = \"machine\"\nip = \"10.0.0.2/24\"\n[[node.mount]]\nshare = \"a\"\npath = \"rel/path\"\n").contains("absolute"));
         assert!(err("[[share]]\nname = \"a\"\nserver = \"s\"\n[[node]]\nname = \"c\"\nkind = \"machine\"\nip = \"10.0.0.2/24\"\n[[node.mount]]\nshare = \"a\"\npath = \"/mnt/a\"\nmode = \"bogus\"\n").contains("hard"));
         assert!(err("[[node]]\nname = \"sw2\"\nkind = \"switch\"\n[[node.mount]]\nshare = \"a\"\npath = \"/mnt/a\"\n").contains("only valid on machines"));
+    }
+
+    #[test]
+    fn spine_leaf_limits_unlimited_units_plus_rejection_and_router_ip() {
+        let toml = r#"
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.0.1/24"
+cpu = "unlimited"
+memory = "0"
+
+[[spine_leaf]]
+name = "dc"
+spines = 1
+leaves = 1
+hosts_per_leaf = 2
+subnet = "10.20.0.0/16"
+cpu = "50%"
+memory = "128MiB"
+pids = 32
+private_dirs = true
+host_mtu = 1400
+
+[[link]]
+between = ["a", "dc.spine-1"]
+"#;
+        let t = Topology::parse_str("sl.toml", toml).unwrap();
+        let a = &t.machines[t.machine_by_name["a"]];
+        assert_eq!(a.cpu_max, None);
+        assert_eq!(a.memory_max, None);
+        let h1 = &t.machines[t.machine_by_name["dc.leaf-1.host-1"]];
+        assert_eq!(h1.cpu_max, Some((50_000, 100_000)));
+        assert_eq!(h1.memory_max, Some(128 * 1024 * 1024));
+        assert_eq!(h1.pids_max, Some(32));
+        assert!(h1.private_dirs);
+        assert_eq!(h1.nics[0].mtu, 1400);
+
+        // legacy_router_ip must not collide with any switch infra_ip (e.g. 100.64.0.1)
+        assert!(
+            t.switches.iter().all(|s| s.infra_ip != t.legacy_router_ip),
+            "legacy_router_ip {:?} collided with switch infra_ip",
+            t.legacy_router_ip
+        );
+
+        // Leading '+' is rejected on durations and sizes
+        assert!(parse_duration("+10ms").is_err());
+        assert!(parse_size("+64KB").is_err());
+
+        // Share name > 32 chars error message says 32, not 64
+        let long_share = format!(
+            "[[node]]\nname = \"s\"\nkind = \"machine\"\nip = \"10.0.0.1/24\"\n[[share]]\nname = \"{}\"\nserver = \"s\"\n",
+            "x".repeat(33)
+        );
+        let msg = Topology::parse_str("bad.toml", &long_share).unwrap_err();
+        assert!(msg.contains("max 32"), "unexpected error: {msg}");
     }
 }

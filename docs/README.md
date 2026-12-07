@@ -1,4 +1,4 @@
-# netsim Documentation (v0.2.0)
+# netsim Documentation (v0.2.1)
 
 `netsim` runs **unmodified Linux programs** (`curl`, `nginx`, `redis`, `iperf3`, PostgreSQL, your own binaries) inside isolated Linux network namespaces connected by a deterministic L3 packet simulator — with **no root, no sudo, no Docker, and no VMs**.
 

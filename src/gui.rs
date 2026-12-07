@@ -1127,13 +1127,41 @@ pub mod server {
                         return Poll::Ready(None);
                     };
                     if *srx.borrow() {
+                        // Drain any remaining buffered events (such as sim_down) before closing.
+                        loop {
+                            match live_rx.try_recv() {
+                                Ok((seq, line)) => {
+                                    if seq > self.high_water_seq {
+                                        self.high_water_seq = seq;
+                                        self.pending_items.push_back(
+                                            Event::default()
+                                                .id(seq.to_string())
+                                                .event("event")
+                                                .data((*line).clone()),
+                                        );
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(skipped)) => {
+                                    self.pending_items.push_back(
+                                        Event::default()
+                                            .event("lag")
+                                            .data(json!({ "skipped": skipped }).to_string()),
+                                    );
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        self.closed = true;
+                        if let Some(ev) = self.pending_items.pop_front() {
+                            return Poll::Ready(Some(Ok(ev)));
+                        }
                         return Poll::Ready(None);
                     }
                     self.pending_fut = Some(Box::pin(async move {
                         let out = tokio::select! {
                             biased;
-                            _ = srx.changed() => None,
                             r = live_rx.recv() => Some(r),
+                            _ = srx.changed() => None,
                         };
                         ((live_rx, srx), out)
                     }));

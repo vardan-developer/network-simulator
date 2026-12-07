@@ -2,12 +2,12 @@ use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError};
 
 use serde_json::json;
 
 use crate::Res;
-use crate::control::{CtrlMsg, CtrlReq, CtrlRsp};
+use crate::control::{CtrlMsg, CtrlReq, CtrlRsp, StatsCgroupTarget};
 use crate::events::EventBus;
 use crate::gateway::linux::{GatewayHandle, ToGatewayMsg};
 use crate::gui::{HistSummaryJson, PcapSummaryJson, RawPortSample, ServiceFrameJson, server::GuiSnapshot};
@@ -19,8 +19,8 @@ use crate::metrics::{
 use crate::netfs::MountCounterEntry;
 use crate::netfs::linux::{MountClientManager, setup_machine_mounts};
 use crate::ns::{
-    Machine, cgroup_create_gen, cgroup_kill_and_wait, cgroup_move_pid, cgroup_read_cpu_usage_usec,
-    cgroup_read_frozen, cgroup_read_memory_current, cgroup_read_pids_current, cgroup_retire_gen,
+    Machine, cgroup_create_gen, cgroup_kill_and_wait, cgroup_move_pid,
+    cgroup_read_frozen, cgroup_read_pids_current, cgroup_retire_gen,
     cgroup_wait_frozen, cgroup_write_cpu_max, cgroup_write_freeze, cgroup_write_memory_max,
     cgroup_write_pids_max, create_machine_private_dirs, pid_in_cgroup,
     retire_machine_private_dirs, setup_machine,
@@ -113,15 +113,18 @@ impl LatenessHist {
         if self.samples == 0 {
             return None;
         }
-        let rank = (self.samples * p / 100).max(1);
+        // Nearest-rank ceiling: ceil(samples * p / 100), clamped to [1, samples].
+        let rank = self.samples.saturating_mul(p).saturating_add(99) / 100;
+        let rank = rank.clamp(1, self.samples);
         let mut seen = 0u64;
         for (i, &c) in self.counts.iter().enumerate() {
             seen += c;
             if seen >= rank {
-                return Some(edge(i));
+                // Clamp bucket upper edge to observed max_ns so p50/p99 never exceed max.
+                return Some(edge(i).min(self.max_ns));
             }
         }
-        Some(u64::MAX)
+        Some(self.max_ns)
     }
 }
 
@@ -145,9 +148,50 @@ fn edge(i: usize) -> u64 {
 const TOKEN_SIG: u64 = 0;
 const TOKEN_TIMER: u64 = 1;
 const TOKEN_CTRL: u64 = 2;
+const TOKEN_LIFECYCLE: u64 = 3;
 const TOKEN_GW_BASE: u64 = 10;
 const TOKEN_TUN_BASE: u64 = 100;
 const MAX_PACKET: usize = 65_536;
+
+enum PauseWorkerOutcome {
+    Frozen,
+    RolledBack(String),
+    ReconciledPaused(String),
+    Failed(String),
+}
+
+enum LifecycleDone {
+    Crash {
+        mid: usize,
+        cgroup_done: bool,
+        result: Res<()>,
+        duration_ns: Option<u64>,
+        source: &'static str,
+        rsp_tx: Option<tokio::sync::oneshot::Sender<CtrlRsp>>,
+    },
+    Pause {
+        mid: usize,
+        outcome: PauseWorkerOutcome,
+        duration_ns: Option<u64>,
+        source: &'static str,
+        rsp_tx: Option<tokio::sync::oneshot::Sender<CtrlRsp>>,
+    },
+    Resume {
+        mid: usize,
+        result: Res<()>,
+        reason: &'static str,
+        expire_fault_id: Option<u64>,
+        rsp_tx: Option<tokio::sync::oneshot::Sender<CtrlRsp>>,
+    },
+    Restart {
+        mid: usize,
+        epoch: u64,
+        result: Res<(Machine, Vec<OwnedFd>)>,
+        reason: &'static str,
+        expire_fault_id: Option<u64>,
+        rsp_tx: Option<tokio::sync::oneshot::Sender<CtrlRsp>>,
+    },
+}
 
 struct Engine {
     args: Args,
@@ -162,6 +206,11 @@ struct Engine {
     accepting_exec: bool,
     epfd: Option<OwnedFd>,
     timerfd: Option<OwnedFd>,
+    lifecycle_efd: Option<Arc<OwnedFd>>,
+    lifecycle_tx: Sender<LifecycleDone>,
+    lifecycle_rx: Receiver<LifecycleDone>,
+    lifecycle_busy: Vec<bool>,
+    lifecycle_threads: Vec<std::thread::JoinHandle<()>>,
     buf: [u8; MAX_PACKET],
     req_rx: Receiver<CtrlMsg>,
     last_watch: Vec<MachineWatchInfo>,
@@ -379,6 +428,8 @@ pub(crate) fn run(mut args: Args, req_rx: Receiver<CtrlMsg>) -> Res<()> {
     let max_inflight = args.max_inflight_bytes;
     let machine_names: Vec<String> = topo.machines.iter().map(|m| m.name.clone()).collect();
     let machine_private_dirs: Vec<bool> = topo.machines.iter().map(|m| m.private_dirs).collect();
+    let num_machines = topo.machines.len();
+    let (lifecycle_tx, lifecycle_rx) = std::sync::mpsc::channel();
     let mut e = Engine {
         args,
         sim: Sim::new(topo, max_inflight),
@@ -392,6 +443,11 @@ pub(crate) fn run(mut args: Args, req_rx: Receiver<CtrlMsg>) -> Res<()> {
         accepting_exec: true,
         epfd: None,
         timerfd: None,
+        lifecycle_efd: None,
+        lifecycle_tx,
+        lifecycle_rx,
+        lifecycle_busy: vec![false; num_machines],
+        lifecycle_threads: Vec::new(),
         buf: [0; MAX_PACKET],
         req_rx,
         last_watch: Vec::new(),
@@ -447,6 +503,7 @@ impl Engine {
 
         let epfd = epoll_create()?;
         let timerfd = timerfd_create()?;
+        let lifecycle_efd = Arc::new(eventfd_create()?);
         for (mid, m_opt) in self.args.machines.iter().enumerate() {
             if let Some(m) = m_opt {
                 let fds_and_tokens: Vec<(i32, u64)> = m
@@ -463,6 +520,7 @@ impl Engine {
         }
         add(epfd.as_raw_fd(), timerfd.as_raw_fd(), TOKEN_TIMER)?;
         add(epfd.as_raw_fd(), self.args.ctrl_efd, TOKEN_CTRL)?;
+        add(epfd.as_raw_fd(), lifecycle_efd.as_raw_fd(), TOKEN_LIFECYCLE)?;
         add(epfd.as_raw_fd(), self.args.sig_fd, TOKEN_SIG)?;
         let m1 = clock_ns() as i128;
         let r = realtime_ns();
@@ -470,6 +528,7 @@ impl Engine {
         self.sim.wall_offset_ns = r - (m1 + (m2 - m1) / 2);
         self.epfd = Some(epfd);
         self.timerfd = Some(timerfd);
+        self.lifecycle_efd = Some(lifecycle_efd);
         Ok(())
     }
 
@@ -478,6 +537,12 @@ impl Engine {
         self.args.sup_wake.signal_shutdown();
         // Close all FUSE client FDs FIRST so any blocked VFS syscalls wake with ENOTCONN immediately.
         self.args.mount_clients.shutdown_all();
+        // Join any in-flight async lifecycle workers before tearing down machines/cgroups.
+        for h in self.lifecycle_threads.drain(..) {
+            let _ = h.join();
+        }
+        // Drop any completed lifecycle results cleanly (closing any newly built Machine FDs).
+        while let Ok(_done) = self.lifecycle_rx.try_recv() {}
         self.sim.clear_pcap_taps_at(mono_now());
         self.publish_watch_and_events();
         self.sim.heap.clear();
@@ -486,6 +551,7 @@ impl Engine {
         for mut gw in self.args.gateways.drain(..) {
             gw.shutdown();
         }
+        self.lifecycle_efd = None;
         self.timerfd = None;
         self.epfd = None;
         crate::ns::close_machines_parallel(std::mem::take(&mut self.args.machines));
@@ -525,6 +591,23 @@ impl Engine {
         }
         let cur = self.current_watch_vec();
         if cur != self.last_watch {
+            if !self.last_watch.is_empty() && !self.args.gateways.is_empty() {
+                for (mid, info) in cur.iter().enumerate() {
+                    if let Some(prev) = self.last_watch.get(mid) {
+                        let crashed_or_new_epoch = info.epoch != prev.epoch
+                            || (matches!(info.state, MachineState::Crashing | MachineState::Crashed)
+                                && !matches!(
+                                    prev.state,
+                                    MachineState::Crashing | MachineState::Crashed
+                                ));
+                        if crashed_or_new_epoch {
+                            for gw in &self.args.gateways {
+                                gw.send_to_gateway(ToGatewayMsg::InvalidateMachine { mid });
+                            }
+                        }
+                    }
+                }
+            }
             self.last_watch = cur.clone();
             let _ = self.args.machine_watch_tx.send(cur);
             self.args.sup_wake.notify();
@@ -555,13 +638,15 @@ impl Engine {
                         }
                     }
                     TOKEN_CTRL => more_work |= self.drain_ctrl(),
+                    TOKEN_LIFECYCLE => more_work |= self.drain_lifecycle(),
                     t if (TOKEN_GW_BASE..TOKEN_TUN_BASE).contains(&t) => {
                         more_work |= self.drain_gw_replies((t - TOKEN_GW_BASE) as usize);
                     }
                     t if t >= TOKEN_TUN_BASE => {
                         let tun_id = (t - TOKEN_TUN_BASE) as usize;
+                        let revents = events[i].events;
                         if let Some(&(mid, nic_idx)) = self.sim.topo.tun_owner.get(tun_id) {
-                            self.read_tun(mid, nic_idx);
+                            self.read_tun(mid, nic_idx, revents);
                         }
                     }
                     _ => {}
@@ -621,7 +706,20 @@ impl Engine {
         })
     }
 
-    fn read_tun(&mut self, mid: usize, nic_idx: usize) {
+    fn detach_single_tun(&self, fd: i32) {
+        if let Some(ref epfd) = self.epfd {
+            unsafe {
+                libc::epoll_ctl(
+                    epfd.as_raw_fd(),
+                    libc::EPOLL_CTL_DEL,
+                    fd,
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+    }
+
+    fn read_tun(&mut self, mid: usize, nic_idx: usize, revents: u32) {
         let Some(ref m) = self.args.machines.get(mid).and_then(|o| o.as_ref()) else {
             return;
         };
@@ -629,13 +727,33 @@ impl Engine {
             return;
         };
         let fd = tun.as_raw_fd();
+        let hup_or_err = (revents & (libc::EPOLLHUP | libc::EPOLLERR) as u32) != 0;
         for _ in 0..64 {
             let n = unsafe { libc::read(fd, self.buf.as_mut_ptr().cast(), self.buf.len()) };
-            if n <= 0 {
+            if n < 0 {
                 let e = std::io::Error::last_os_error();
-                if n < 0 && e.raw_os_error() == Some(libc::EINTR) {
-                    continue;
+                match e.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    Some(libc::EAGAIN) => {
+                        if hup_or_err {
+                            self.detach_single_tun(fd);
+                        }
+                        break;
+                    }
+                    Some(libc::ENODEV | libc::EIO | libc::EBADF | libc::ENXIO) => {
+                        self.detach_single_tun(fd);
+                        break;
+                    }
+                    _ => {
+                        if hup_or_err {
+                            self.detach_single_tun(fd);
+                        }
+                        break;
+                    }
                 }
+            }
+            if n == 0 {
+                self.detach_single_tun(fd);
                 break;
             }
             let at = mono_now();
@@ -654,6 +772,16 @@ impl Engine {
                 }
             }
             let item = self.sim.pop_event().unwrap();
+            if let SimEvent::FaultExpire { fault_id } = item.ev {
+                if let Some((mid, is_crash)) = self.sim.peek_blocking_expire(fault_id) {
+                    if is_crash {
+                        self.start_async_restart(mid, "expired", Some(fault_id), item.at, None);
+                    } else {
+                        self.start_async_resume(mid, "expired", Some(fault_id), item.at, None);
+                    }
+                    continue;
+                }
+            }
             let outcome = {
                 let mut ops = LinuxLifecycleOps {
                     epfd: &self.epfd,
@@ -717,6 +845,35 @@ impl Engine {
         self.sim.record_tun_write(mid, kind, outcome);
     }
 
+    fn fault_apply_result_rsp(&self, r: crate::sim::FaultApplyResult) -> CtrlRsp {
+        let mut obj = serde_json::Map::new();
+        obj.insert("ok".into(), json!(true));
+        obj.insert("id".into(), json!(r.id));
+        obj.insert("kind".into(), json!(r.kind));
+        if !r.link_ids.is_empty() {
+            obj.insert("link_id".into(), json!(r.link_id));
+            obj.insert("link_ids".into(), json!(r.link_ids));
+            if r.link_ids.len() == 1 {
+                let link = &self.sim.topo.links[r.link_ids[0]];
+                obj.insert("a".into(), json!(self.sim.topo.nodes[link.a_node].name));
+                obj.insert("b".into(), json!(self.sim.topo.nodes[link.b_node].name));
+                obj.insert("index".into(), json!(link.parallel_idx));
+            }
+            let pnames: Vec<&str> =
+                r.port_ids.iter().map(|&p| self.sim.ports[p].name.as_str()).collect();
+            obj.insert("ports".into(), json!(pnames));
+        }
+        if let Some(mid) = r.machine_id {
+            obj.insert("machine".into(), json!(self.sim.topo.machines[mid].name));
+            obj.insert("state".into(), json!(self.sim.machine_state[mid].as_str()));
+            obj.insert("machine_epoch".into(), json!(self.sim.machine_epoch[mid]));
+        }
+        obj.insert("changed".into(), json!(r.changed));
+        obj.insert("route_epoch".into(), json!(r.route_epoch));
+        obj.insert("reconverge_in_ns".into(), json!(r.reconverge_in_ns));
+        CtrlRsp::json(&serde_json::Value::Object(obj))
+    }
+
     fn fault_apply_rsp(&mut self, spec: FaultSpec, duration_ns: Option<u64>, at: MonoTime) -> CtrlRsp {
         let res = {
             let mut ops = LinuxLifecycleOps {
@@ -734,35 +891,696 @@ impl Engine {
             self.sim.fault_apply_with_ops(spec, duration_ns, at, &mut ops)
         };
         match res {
-            Ok(r) => {
-                let mut obj = serde_json::Map::new();
-                obj.insert("ok".into(), json!(true));
-                obj.insert("id".into(), json!(r.id));
-                obj.insert("kind".into(), json!(r.kind));
-                if !r.link_ids.is_empty() {
-                    obj.insert("link_id".into(), json!(r.link_id));
-                    obj.insert("link_ids".into(), json!(r.link_ids));
-                    if r.link_ids.len() == 1 {
-                        let link = &self.sim.topo.links[r.link_ids[0]];
-                        obj.insert("a".into(), json!(self.sim.topo.nodes[link.a_node].name));
-                        obj.insert("b".into(), json!(self.sim.topo.nodes[link.b_node].name));
-                        obj.insert("index".into(), json!(link.parallel_idx));
-                    }
-                    let pnames: Vec<&str> = r.port_ids.iter().map(|&p| self.sim.ports[p].name.as_str()).collect();
-                    obj.insert("ports".into(), json!(pnames));
-                }
-                if let Some(mid) = r.machine_id {
-                    obj.insert("machine".into(), json!(self.sim.topo.machines[mid].name));
-                    obj.insert("state".into(), json!(self.sim.machine_state[mid].as_str()));
-                    obj.insert("machine_epoch".into(), json!(self.sim.machine_epoch[mid]));
-                }
-                obj.insert("changed".into(), json!(r.changed));
-                obj.insert("route_epoch".into(), json!(r.route_epoch));
-                obj.insert("reconverge_in_ns".into(), json!(r.reconverge_in_ns));
-                CtrlRsp::json(&serde_json::Value::Object(obj))
-            }
+            Ok(r) => self.fault_apply_result_rsp(r),
             Err(e) => CtrlRsp::err(e),
         }
+    }
+
+    fn spawn_lifecycle_worker(
+        &mut self,
+        name: &str,
+        f: impl FnOnce(Sender<LifecycleDone>, Arc<OwnedFd>) + Send + 'static,
+    ) -> Res<()> {
+        // Reap any previously finished worker handles so the vec never grows unbounded.
+        let mut i = 0;
+        while i < self.lifecycle_threads.len() {
+            if self.lifecycle_threads[i].is_finished() {
+                let _ = self.lifecycle_threads.swap_remove(i).join();
+            } else {
+                i += 1;
+            }
+        }
+        let efd = self
+            .lifecycle_efd
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| "engine lifecycle eventfd unavailable".to_string())?;
+        let tx = self.lifecycle_tx.clone();
+        let handle = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || f(tx, efd))
+            .map_err(|e| format!("spawn {name}: {e}"))?;
+        self.lifecycle_threads.push(handle);
+        Ok(())
+    }
+
+    fn finish_or_reply(
+        rsp_tx: Option<tokio::sync::oneshot::Sender<CtrlRsp>>,
+        rsp: CtrlRsp,
+    ) {
+        if let Some(tx) = rsp_tx {
+            let _ = tx.send(rsp);
+        }
+    }
+
+    fn start_async_crash(
+        &mut self,
+        mid: usize,
+        duration_ns: Option<u64>,
+        source: &'static str,
+        at: MonoTime,
+        rsp_tx: Option<tokio::sync::oneshot::Sender<CtrlRsp>>,
+    ) {
+        if self.args.cgroup_dir.is_none() {
+            Self::finish_or_reply(rsp_tx, CtrlRsp::err("cgroups are disabled; crash requires cgroups"));
+            return;
+        }
+        if self.lifecycle_busy[mid] {
+            Self::finish_or_reply(
+                rsp_tx,
+                CtrlRsp::err(format!(
+                    "machine '{}' has a lifecycle operation in progress",
+                    self.machine_names[mid]
+                )),
+            );
+            return;
+        }
+        let (old_gen, cgroup_done_init) = match self.sim.begin_crash_async(mid, at, source) {
+            Ok(v) => v,
+            Err(e) => {
+                Self::finish_or_reply(rsp_tx, CtrlRsp::err(e));
+                return;
+            }
+        };
+        // Detach TUNs immediately on the engine thread (microseconds, zero blocking)
+        // and move the Machine & MountWorkers to the worker thread so FUSE teardown,
+        // cgroup.kill wait, netns close, and private-dir cleanup never stall packets.
+        if let (Some(epfd), Some(m)) = (self.epfd.as_ref(), self.args.machines[mid].as_ref()) {
+            for tun in &m.tuns {
+                unsafe {
+                    libc::epoll_ctl(
+                        epfd.as_raw_fd(),
+                        libc::EPOLL_CTL_DEL,
+                        tun.as_raw_fd(),
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+        }
+        let old_machine = self.args.machines[mid].take();
+        let old_mounts = self.args.mount_clients.take_machine_mounts(mid);
+        self.lifecycle_busy[mid] = true;
+        self.publish_watch_and_events();
+
+        let gen_dir = self.gen_cgroup(&self.machine_names[mid], old_gen);
+        let private_dirs = self.machine_private_dirs[mid];
+        let run_dir = self.args.run_dir.clone();
+        let mname = self.machine_names[mid].clone();
+
+        if let Err(e) = self.spawn_lifecycle_worker("lifecycle-crash", move |tx, efd| {
+            for mut w in old_mounts {
+                w.abort_and_join();
+            }
+            let mut cgroup_done = cgroup_done_init;
+            let result: Res<()> = (|| {
+                if !cgroup_done {
+                    if let Some(ref gd) = gen_dir {
+                        cgroup_kill_and_wait(gd, 5_000)?;
+                        cgroup_retire_gen(gd)?;
+                    }
+                    cgroup_done = true;
+                }
+                drop(old_machine);
+                if private_dirs {
+                    retire_machine_private_dirs(&run_dir, &mname, old_gen)?;
+                }
+                Ok(())
+            })();
+            let _ = tx.send(LifecycleDone::Crash {
+                mid,
+                cgroup_done,
+                result,
+                duration_ns,
+                source,
+                rsp_tx,
+            });
+            let _ = crate::write_all(efd.as_raw_fd(), &1u64.to_ne_bytes());
+        }) {
+            self.lifecycle_busy[mid] = false;
+            // Worker didn't spawn — log error via event; machine remains Crashing so retry works.
+            self.sim.push_event(
+                "lifecycle_error",
+                mono_now(),
+                json!({ "machine": self.machine_names[mid], "op": "crash", "error": e }),
+            );
+            self.publish_watch_and_events();
+        }
+    }
+
+    fn start_async_pause(
+        &mut self,
+        mid: usize,
+        duration_ns: Option<u64>,
+        source: &'static str,
+        at: MonoTime,
+        rsp_tx: Option<tokio::sync::oneshot::Sender<CtrlRsp>>,
+    ) {
+        if self.args.cgroup_dir.is_none() {
+            Self::finish_or_reply(rsp_tx, CtrlRsp::err("cgroups are disabled; pause requires cgroups"));
+            return;
+        }
+        if self.lifecycle_busy[mid] {
+            Self::finish_or_reply(
+                rsp_tx,
+                CtrlRsp::err(format!(
+                    "machine '{}' has a lifecycle operation in progress",
+                    self.machine_names[mid]
+                )),
+            );
+            return;
+        }
+        if matches!(self.sim.machine_state[mid], MachineState::Crashing | MachineState::Crashed) {
+            Self::finish_or_reply(
+                rsp_tx,
+                CtrlRsp::err(format!(
+                    "machine '{}' is {}",
+                    self.machine_names[mid],
+                    self.sim.machine_state[mid].as_str()
+                )),
+            );
+            return;
+        }
+        if self.sim.machine_state[mid] == MachineState::Paused {
+            let r = self
+                .sim
+                .commit_pause_async(mid, at, duration_ns, source, false, false);
+            Self::finish_or_reply(rsp_tx, self.fault_apply_result_rsp(r));
+            self.publish_watch_and_events();
+            return;
+        }
+        let epoch = self.sim.machine_epoch[mid];
+        let Some(gen_dir) = self.gen_cgroup(&self.machine_names[mid], epoch) else {
+            Self::finish_or_reply(rsp_tx, CtrlRsp::err("cgroups are disabled"));
+            return;
+        };
+        self.lifecycle_busy[mid] = true;
+        if let Err(e) = self.spawn_lifecycle_worker("lifecycle-pause", move |tx, efd| {
+            let outcome = match cgroup_write_freeze(&gen_dir, true) {
+                Err(e) => PauseWorkerOutcome::Failed(e),
+                Ok(()) => match cgroup_wait_frozen(&gen_dir, true, 5_000) {
+                    Ok(()) => PauseWorkerOutcome::Frozen,
+                    Err(_) => {
+                        let _ = cgroup_write_freeze(&gen_dir, false);
+                        let _ = cgroup_wait_frozen(&gen_dir, false, 1_000);
+                        match cgroup_read_frozen(&gen_dir) {
+                            Ok(false) => PauseWorkerOutcome::RolledBack(
+                                "pause timed out (rolled back to running)".into(),
+                            ),
+                            Ok(true) => match cgroup_write_freeze(&gen_dir, true) {
+                                Ok(()) => PauseWorkerOutcome::ReconciledPaused(
+                                    "pause wait timed out; cgroup observed frozen (reconciled as paused)"
+                                        .into(),
+                                ),
+                                Err(e) => PauseWorkerOutcome::Failed(format!(
+                                    "pause timed out; rollback left cgroup frozen and re-freeze failed: {e}"
+                                )),
+                            },
+                            Err(e) => PauseWorkerOutcome::Failed(format!(
+                                "pause timed out and frozen check failed: {e}"
+                            )),
+                        }
+                    }
+                },
+            };
+            let _ = tx.send(LifecycleDone::Pause {
+                mid,
+                outcome,
+                duration_ns,
+                source,
+                rsp_tx,
+            });
+            let _ = crate::write_all(efd.as_raw_fd(), &1u64.to_ne_bytes());
+        }) {
+            self.lifecycle_busy[mid] = false;
+            self.sim.push_event(
+                "lifecycle_error",
+                mono_now(),
+                json!({ "machine": self.machine_names[mid], "op": "pause", "error": e }),
+            );
+            self.publish_watch_and_events();
+        }
+    }
+
+    fn start_async_resume(
+        &mut self,
+        mid: usize,
+        reason: &'static str,
+        expire_fault_id: Option<u64>,
+        at: MonoTime,
+        rsp_tx: Option<tokio::sync::oneshot::Sender<CtrlRsp>>,
+    ) {
+        if self.args.cgroup_dir.is_none() {
+            let err = "cgroups are disabled; resume requires cgroups".to_string();
+            if let Some(fid) = expire_fault_id {
+                self.sim.record_expire_failure_async(fid, at, &err);
+            }
+            Self::finish_or_reply(rsp_tx, CtrlRsp::err(err));
+            self.publish_watch_and_events();
+            return;
+        }
+        if self.lifecycle_busy[mid] {
+            let err = format!(
+                "machine '{}' has a lifecycle operation in progress",
+                self.machine_names[mid]
+            );
+            if let Some(fid) = expire_fault_id {
+                self.sim.record_expire_failure_async(fid, at, &err);
+            }
+            Self::finish_or_reply(rsp_tx, CtrlRsp::err(err));
+            self.publish_watch_and_events();
+            return;
+        }
+        match self.sim.machine_state[mid] {
+            MachineState::Crashing | MachineState::Crashed => {
+                let err = format!(
+                    "machine '{}' is {}",
+                    self.machine_names[mid],
+                    self.sim.machine_state[mid].as_str()
+                );
+                if let Some(fid) = expire_fault_id {
+                    self.sim.record_expire_failure_async(fid, at, &err);
+                }
+                Self::finish_or_reply(rsp_tx, CtrlRsp::err(err));
+                self.publish_watch_and_events();
+                return;
+            }
+            MachineState::Running => {
+                let name = self.machine_names[mid].clone();
+                let mut ops = LinuxLifecycleOps {
+                    epfd: &self.epfd,
+                    machines: &mut self.args.machines,
+                    mount_clients: Some(&mut self.args.mount_clients),
+                    cgroup_dir: &self.args.cgroup_dir,
+                    cgroup_controllers: self.args.cgroup_controllers,
+                    machine_names: &self.machine_names,
+                    machine_private_dirs: &self.machine_private_dirs,
+                    has_dns_machine: self.sim.topo.dns_machine.is_some(),
+                    run_dir: &self.args.run_dir,
+                    sig_fd: self.args.sig_fd,
+                };
+                let _ = self.sim.resume_with_reason(&name, at, reason, &mut ops);
+                if let Some(fid) = expire_fault_id {
+                    self.sim.clear_expire_retry(fid);
+                }
+                Self::finish_or_reply(
+                    rsp_tx,
+                    CtrlRsp::json(&json!({
+                        "ok": true,
+                        "machine": name,
+                        "state": self.sim.machine_state[mid].as_str(),
+                        "machine_epoch": self.sim.machine_epoch[mid],
+                        "changed": false,
+                    })),
+                );
+                self.publish_watch_and_events();
+                return;
+            }
+            MachineState::Paused => {}
+        }
+        let epoch = self.sim.machine_epoch[mid];
+        let Some(gen_dir) = self.gen_cgroup(&self.machine_names[mid], epoch) else {
+            Self::finish_or_reply(rsp_tx, CtrlRsp::err("cgroups are disabled"));
+            return;
+        };
+        self.lifecycle_busy[mid] = true;
+        if let Err(e) = self.spawn_lifecycle_worker("lifecycle-resume", move |tx, efd| {
+            let result = (|| -> Res<()> {
+                cgroup_write_freeze(&gen_dir, false)?;
+                cgroup_wait_frozen(&gen_dir, false, 5_000)?;
+                Ok(())
+            })();
+            let _ = tx.send(LifecycleDone::Resume {
+                mid,
+                result,
+                reason,
+                expire_fault_id,
+                rsp_tx,
+            });
+            let _ = crate::write_all(efd.as_raw_fd(), &1u64.to_ne_bytes());
+        }) {
+            self.lifecycle_busy[mid] = false;
+            if let Some(fid) = expire_fault_id {
+                self.sim.record_expire_failure_async(fid, mono_now(), &e);
+            }
+            self.publish_watch_and_events();
+        }
+    }
+
+    fn start_async_restart(
+        &mut self,
+        mid: usize,
+        reason: &'static str,
+        expire_fault_id: Option<u64>,
+        at: MonoTime,
+        rsp_tx: Option<tokio::sync::oneshot::Sender<CtrlRsp>>,
+    ) {
+        if self.lifecycle_busy[mid] {
+            let err = format!(
+                "machine '{}' has a lifecycle operation in progress",
+                self.machine_names[mid]
+            );
+            if let Some(fid) = expire_fault_id {
+                self.sim.record_expire_failure_async(fid, at, &err);
+            }
+            Self::finish_or_reply(rsp_tx, CtrlRsp::err(err));
+            self.publish_watch_and_events();
+            return;
+        }
+        if self.sim.machine_state[mid] != MachineState::Crashed {
+            let err = format!(
+                "machine '{}' is {}, not crashed",
+                self.machine_names[mid],
+                self.sim.machine_state[mid].as_str()
+            );
+            if let Some(fid) = expire_fault_id {
+                self.sim.record_expire_failure_async(fid, at, &err);
+            }
+            Self::finish_or_reply(rsp_tx, CtrlRsp::err(err));
+            self.publish_watch_and_events();
+            return;
+        }
+        let epoch = self.sim.machine_epoch[mid];
+        let spec = self.sim.topo.machines[mid].clone();
+        let gen_dir = self.gen_cgroup(&spec.name, epoch);
+        let ctrls = self.args.cgroup_controllers;
+        let eff_cpu = self.sim.effective_cpu_max(mid);
+        let eff_mem = self.sim.effective_memory_max(mid);
+        let base_pids = spec.pids_max;
+        let has_dns_machine = self.sim.topo.dns_machine.is_some();
+        let run_dir = self.args.run_dir.clone();
+        let sig_fd = self.args.sig_fd;
+
+        self.lifecycle_busy[mid] = true;
+        if let Err(e) = self.spawn_lifecycle_worker("lifecycle-restart", move |tx, efd| {
+            let result = (|| -> Res<(Machine, Vec<OwnedFd>)> {
+                let mut cg_created = false;
+                if let Some(ref gd) = gen_dir {
+                    cgroup_create_gen(gd)?;
+                    cg_created = true;
+                    let apply_res = (|| -> Res<()> {
+                        if ctrls.cpu || eff_cpu.is_some() {
+                            cgroup_write_cpu_max(gd, eff_cpu)?;
+                        }
+                        if ctrls.memory || eff_mem.is_some() {
+                            cgroup_write_memory_max(gd, eff_mem)?;
+                        }
+                        if ctrls.pids || base_pids.is_some() {
+                            cgroup_write_pids_max(gd, base_pids)?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = apply_res {
+                        let _ = cgroup_retire_gen(gd);
+                        return Err(e);
+                    }
+                }
+                if spec.private_dirs {
+                    if let Err(e) = create_machine_private_dirs(&run_dir, &spec.name, epoch) {
+                        if cg_created {
+                            if let Some(ref gd) = gen_dir {
+                                let _ = cgroup_retire_gen(gd);
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
+                let mut m = match setup_machine(&spec, sig_fd, -1, std::time::Duration::from_secs(5)) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        if spec.private_dirs {
+                            let _ = retire_machine_private_dirs(&run_dir, &spec.name, epoch);
+                        }
+                        if cg_created {
+                            if let Some(ref gd) = gen_dir {
+                                let _ = cgroup_retire_gen(gd);
+                            }
+                        }
+                        return Err(e);
+                    }
+                };
+                let mut fuse_fds = Vec::new();
+                if !spec.mounts.is_empty() {
+                    let hosts_path = if has_dns_machine {
+                        run_dir.join("machines").join(&spec.name).join("hosts")
+                    } else {
+                        run_dir.join("hosts")
+                    };
+                    let resolv_path = run_dir.join("resolv.conf");
+                    let (priv_tmp, priv_run) = if spec.private_dirs {
+                        let ep_dir = run_dir
+                            .join("machines")
+                            .join(&spec.name)
+                            .join(format!("ep-{epoch}"));
+                        (Some(ep_dir.join("tmp")), Some(ep_dir.join("run")))
+                    } else {
+                        (None, None)
+                    };
+                    match setup_machine_mounts(
+                        &hosts_path,
+                        &resolv_path,
+                        priv_tmp.as_deref(),
+                        priv_run.as_deref(),
+                        &spec.mounts,
+                    ) {
+                        Ok(mounted) => {
+                            m.mnt = Some(mounted.mnt_ns);
+                            fuse_fds = mounted.fuse_fds;
+                        }
+                        Err(e) => {
+                            drop(m);
+                            if spec.private_dirs {
+                                let _ = retire_machine_private_dirs(&run_dir, &spec.name, epoch);
+                            }
+                            if cg_created {
+                                if let Some(ref gd) = gen_dir {
+                                    let _ = cgroup_retire_gen(gd);
+                                }
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                Ok((m, fuse_fds))
+            })();
+            let _ = tx.send(LifecycleDone::Restart {
+                mid,
+                epoch,
+                result,
+                reason,
+                expire_fault_id,
+                rsp_tx,
+            });
+            let _ = crate::write_all(efd.as_raw_fd(), &1u64.to_ne_bytes());
+        }) {
+            self.lifecycle_busy[mid] = false;
+            if let Some(fid) = expire_fault_id {
+                self.sim.record_expire_failure_async(fid, mono_now(), &e);
+            }
+            self.publish_watch_and_events();
+        }
+    }
+
+    fn drain_lifecycle(&mut self) -> bool {
+        if let Some(ref efd) = self.lifecycle_efd {
+            let mut b = [0u8; 8];
+            let _ = unsafe { libc::read(efd.as_raw_fd(), b.as_mut_ptr().cast(), 8) };
+        }
+        let mut any = false;
+        while let Ok(done) = self.lifecycle_rx.try_recv() {
+            any = true;
+            let at = mono_now();
+            match done {
+                LifecycleDone::Crash {
+                    mid,
+                    cgroup_done,
+                    result,
+                    duration_ns,
+                    source,
+                    rsp_tx,
+                } => {
+                    self.lifecycle_busy[mid] = false;
+                    if cgroup_done {
+                        self.sim.mark_crash_cgroup_done(mid);
+                    }
+                    match result {
+                        Ok(()) => {
+                            let r = self.sim.commit_crash_async(mid, at, duration_ns, source);
+                            Self::finish_or_reply(rsp_tx, self.fault_apply_result_rsp(r));
+                        }
+                        Err(e) => {
+                            Self::finish_or_reply(rsp_tx, CtrlRsp::err(e));
+                        }
+                    }
+                }
+                LifecycleDone::Pause {
+                    mid,
+                    outcome,
+                    duration_ns,
+                    source,
+                    rsp_tx,
+                } => {
+                    self.lifecycle_busy[mid] = false;
+                    match outcome {
+                        PauseWorkerOutcome::Frozen => {
+                            let r = self.sim.commit_pause_async(
+                                mid,
+                                at,
+                                duration_ns,
+                                source,
+                                true,
+                                false,
+                            );
+                            Self::finish_or_reply(rsp_tx, self.fault_apply_result_rsp(r));
+                        }
+                        PauseWorkerOutcome::ReconciledPaused(err) => {
+                            let _ = self.sim.commit_pause_async(
+                                mid,
+                                at,
+                                duration_ns,
+                                source,
+                                true,
+                                true,
+                            );
+                            Self::finish_or_reply(rsp_tx, CtrlRsp::err(err));
+                        }
+                        PauseWorkerOutcome::RolledBack(err) | PauseWorkerOutcome::Failed(err) => {
+                            Self::finish_or_reply(rsp_tx, CtrlRsp::err(err));
+                        }
+                    }
+                }
+                LifecycleDone::Resume {
+                    mid,
+                    result,
+                    reason,
+                    expire_fault_id,
+                    rsp_tx,
+                } => {
+                    self.lifecycle_busy[mid] = false;
+                    match result {
+                        Ok(()) => {
+                            self.sim.commit_resume_async(mid, at, reason);
+                            if let Some(fid) = expire_fault_id {
+                                self.sim.clear_expire_retry(fid);
+                            }
+                            Self::finish_or_reply(
+                                rsp_tx,
+                                CtrlRsp::json(&json!({
+                                    "ok": true,
+                                    "machine": self.machine_names[mid],
+                                    "state": self.sim.machine_state[mid].as_str(),
+                                    "machine_epoch": self.sim.machine_epoch[mid],
+                                    "changed": true,
+                                })),
+                            );
+                        }
+                        Err(e) => {
+                            if let Some(fid) = expire_fault_id {
+                                self.sim.record_expire_failure_async(fid, at, &e);
+                            }
+                            Self::finish_or_reply(rsp_tx, CtrlRsp::err(e));
+                        }
+                    }
+                }
+                LifecycleDone::Restart {
+                    mid,
+                    epoch,
+                    result,
+                    reason,
+                    expire_fault_id,
+                    rsp_tx,
+                } => {
+                    self.lifecycle_busy[mid] = false;
+                    let attach_res: Res<()> = match result {
+                        Err(e) => Err(e),
+                        Ok((m, fuse_fds)) => {
+                            let spec = &self.sim.topo.machines[mid];
+                            let mut started_mounts = false;
+                            let mount_res = if !spec.mounts.is_empty() {
+                                self.args
+                                    .mount_clients
+                                    .start_machine_mounts(mid, &spec.name, &m, &spec.mounts, fuse_fds)
+                                    .map(|()| started_mounts = true)
+                            } else {
+                                Ok(())
+                            };
+                            let tun_res = mount_res.and_then(|()| {
+                                if let Some(epfd) = self.epfd.as_ref() {
+                                    let fds_and_tokens: Vec<(i32, u64)> = m
+                                        .tuns
+                                        .iter()
+                                        .zip(&spec.nics)
+                                        .map(|(tun, nic)| {
+                                            (tun.as_raw_fd(), TOKEN_TUN_BASE + nic.tun_id as u64)
+                                        })
+                                        .collect();
+                                    register_tuns_atomic(epfd.as_raw_fd(), &fds_and_tokens)
+                                } else {
+                                    Ok(())
+                                }
+                            });
+                            match tun_res {
+                                Ok(()) => {
+                                    self.args.machines[mid] = Some(m);
+                                    Ok(())
+                                }
+                                Err(e) => {
+                                    let old_mounts = if started_mounts {
+                                        self.args.mount_clients.take_machine_mounts(mid)
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let gen_dir = self.gen_cgroup(&spec.name, epoch);
+                                    let private_dirs = spec.private_dirs;
+                                    let run_dir = self.args.run_dir.clone();
+                                    let mname = spec.name.clone();
+                                    let _ = std::thread::Builder::new()
+                                        .name("lifecycle-rollback".into())
+                                        .spawn(move || {
+                                            for mut w in old_mounts {
+                                                w.abort_and_join();
+                                            }
+                                            drop(m);
+                                            if private_dirs {
+                                                let _ = retire_machine_private_dirs(&run_dir, &mname, epoch);
+                                            }
+                                            if let Some(gd) = gen_dir {
+                                                let _ = cgroup_retire_gen(&gd);
+                                            }
+                                        });
+                                    Err(e)
+                                }
+                            }
+                        }
+                    };
+                    match attach_res {
+                        Ok(()) => {
+                            self.sim.commit_restart_async(mid, at, reason);
+                            if let Some(fid) = expire_fault_id {
+                                self.sim.clear_expire_retry(fid);
+                            }
+                            Self::finish_or_reply(
+                                rsp_tx,
+                                CtrlRsp::json(&json!({
+                                    "ok": true,
+                                    "machine": self.machine_names[mid],
+                                    "state": self.sim.machine_state[mid].as_str(),
+                                    "machine_epoch": self.sim.machine_epoch[mid],
+                                    "changed": true,
+                                })),
+                            );
+                        }
+                        Err(e) => {
+                            if let Some(fid) = expire_fault_id {
+                                self.sim.record_expire_failure_async(fid, at, &e);
+                            }
+                            Self::finish_or_reply(rsp_tx, CtrlRsp::err(e));
+                        }
+                    }
+                }
+            }
+            self.publish_watch_and_events();
+        }
+        any
     }
 
     fn control(&mut self, msg: CtrlMsg, at: MonoTime) {
@@ -814,17 +1632,19 @@ impl Engine {
                 "metrics_url": eff_metrics_port.map(|p| format!("http://127.0.0.1:{p}/metrics")),
             })),
             CtrlReq::Stats { reset } => {
-                let snap = self.stats(at);
+                let (snap, targets) = self.stats(at);
                 if reset {
                     self.reset(at);
                 }
-                CtrlRsp::json(&json!({ "ok": true, "stats": snap }))
+                CtrlRsp::stats(snap, targets)
             }
             CtrlReq::ExecBegin { machine } => {
                 if !self.accepting_exec {
                     CtrlRsp::err("shutdown in progress")
                 } else if let Some(&mid) = self.sim.topo.machine_by_name.get(&machine) {
-                    if self.sim.machine_state[mid] != MachineState::Running || self.args.machines[mid].is_none() {
+                    if self.lifecycle_busy[mid] {
+                        CtrlRsp::err(format!("machine '{machine}' has a lifecycle operation in progress"))
+                    } else if self.sim.machine_state[mid] != MachineState::Running || self.args.machines[mid].is_none() {
                         CtrlRsp::err(format!("machine '{machine}' is {}", self.sim.machine_state[mid].as_str()))
                     } else {
                         CtrlRsp::json(&json!({
@@ -844,65 +1664,43 @@ impl Engine {
             CtrlReq::FaultDown { a, b, index, duration_ns } => {
                 self.fault_apply_rsp(FaultSpec::Down { a, b, index }, duration_ns, at)
             }
-            CtrlReq::FaultApply { spec, duration_ns } => self.fault_apply_rsp(spec, duration_ns, at),
-            CtrlReq::FaultResume { machine } => {
-                let res = {
-                    let mut ops = LinuxLifecycleOps {
-                        epfd: &self.epfd,
-                        machines: &mut self.args.machines,
-                        mount_clients: Some(&mut self.args.mount_clients),
-                        cgroup_dir: &self.args.cgroup_dir,
-                        cgroup_controllers: self.args.cgroup_controllers,
-                        machine_names: &self.machine_names,
-                        machine_private_dirs: &self.machine_private_dirs,
-                        has_dns_machine: self.sim.topo.dns_machine.is_some(),
-                        run_dir: &self.args.run_dir,
-                        sig_fd: self.args.sig_fd,
-                    };
-                    self.sim.resume_with_reason(&machine, at, "rpc", &mut ops)
-                };
-                match res {
-                    Ok(changed) => {
-                        let mid = self.sim.topo.machine_by_name[&machine];
-                        CtrlRsp::json(&json!({
-                            "ok": true,
-                            "machine": machine,
-                            "state": self.sim.machine_state[mid].as_str(),
-                            "machine_epoch": self.sim.machine_epoch[mid],
-                            "changed": changed,
-                        }))
+            CtrlReq::FaultApply { spec, duration_ns } => match spec {
+                FaultSpec::Crash { ref machine } => {
+                    match self.sim.topo.machine_by_name.get(machine).copied() {
+                        Some(mid) => {
+                            self.start_async_crash(mid, duration_ns, "rpc", at, Some(rsp_tx));
+                            return;
+                        }
+                        None => CtrlRsp::err(format!("unknown machine '{machine}'")),
                     }
-                    Err(e) => CtrlRsp::err(e),
+                }
+                FaultSpec::Pause { ref machine } => {
+                    match self.sim.topo.machine_by_name.get(machine).copied() {
+                        Some(mid) => {
+                            self.start_async_pause(mid, duration_ns, "rpc", at, Some(rsp_tx));
+                            return;
+                        }
+                        None => CtrlRsp::err(format!("unknown machine '{machine}'")),
+                    }
+                }
+                other => self.fault_apply_rsp(other, duration_ns, at),
+            },
+            CtrlReq::FaultResume { machine } => {
+                match self.sim.topo.machine_by_name.get(&machine).copied() {
+                    Some(mid) => {
+                        self.start_async_resume(mid, "rpc", None, at, Some(rsp_tx));
+                        return;
+                    }
+                    None => CtrlRsp::err(format!("unknown machine '{machine}'")),
                 }
             }
             CtrlReq::FaultRestart { machine } => {
-                let res = {
-                    let mut ops = LinuxLifecycleOps {
-                        epfd: &self.epfd,
-                        machines: &mut self.args.machines,
-                        mount_clients: Some(&mut self.args.mount_clients),
-                        cgroup_dir: &self.args.cgroup_dir,
-                        cgroup_controllers: self.args.cgroup_controllers,
-                        machine_names: &self.machine_names,
-                        machine_private_dirs: &self.machine_private_dirs,
-                        has_dns_machine: self.sim.topo.dns_machine.is_some(),
-                        run_dir: &self.args.run_dir,
-                        sig_fd: self.args.sig_fd,
-                    };
-                    self.sim.restart_with_reason(&machine, at, "rpc", &mut ops)
-                };
-                match res {
-                    Ok(changed) => {
-                        let mid = self.sim.topo.machine_by_name[&machine];
-                        CtrlRsp::json(&json!({
-                            "ok": true,
-                            "machine": machine,
-                            "state": self.sim.machine_state[mid].as_str(),
-                            "machine_epoch": self.sim.machine_epoch[mid],
-                            "changed": changed,
-                        }))
+                match self.sim.topo.machine_by_name.get(&machine).copied() {
+                    Some(mid) => {
+                        self.start_async_restart(mid, "rpc", None, at, Some(rsp_tx));
+                        return;
                     }
-                    Err(e) => CtrlRsp::err(e),
+                    None => CtrlRsp::err(format!("unknown machine '{machine}'")),
                 }
             }
             CtrlReq::FaultLs => {
@@ -910,42 +1708,49 @@ impl Engine {
                 CtrlRsp::json(&json!({ "ok": true, "faults": faults }))
             }
             CtrlReq::FaultClear { id } => {
-                let res = {
-                    let mut ops = LinuxLifecycleOps {
-                        epfd: &self.epfd,
-                        machines: &mut self.args.machines,
-                        mount_clients: Some(&mut self.args.mount_clients),
-                        cgroup_dir: &self.args.cgroup_dir,
-                        cgroup_controllers: self.args.cgroup_controllers,
-                        machine_names: &self.machine_names,
-                        machine_private_dirs: &self.machine_private_dirs,
-                        has_dns_machine: self.sim.topo.dns_machine.is_some(),
-                        run_dir: &self.args.run_dir,
-                        sig_fd: self.args.sig_fd,
+                if let Some(busy_mid) = self.lifecycle_busy.iter().position(|&b| b) {
+                    CtrlRsp::err(format!(
+                        "machine '{}' has a lifecycle operation in progress; retry fault clear shortly",
+                        self.machine_names[busy_mid]
+                    ))
+                } else {
+                    let res = {
+                        let mut ops = LinuxLifecycleOps {
+                            epfd: &self.epfd,
+                            machines: &mut self.args.machines,
+                            mount_clients: Some(&mut self.args.mount_clients),
+                            cgroup_dir: &self.args.cgroup_dir,
+                            cgroup_controllers: self.args.cgroup_controllers,
+                            machine_names: &self.machine_names,
+                            machine_private_dirs: &self.machine_private_dirs,
+                            has_dns_machine: self.sim.topo.dns_machine.is_some(),
+                            run_dir: &self.args.run_dir,
+                            sig_fd: self.args.sig_fd,
+                        };
+                        self.sim.fault_clear_with_ops(id, at, &mut ops)
                     };
-                    self.sim.fault_clear_with_ops(id, at, &mut ops)
-                };
-                match res {
-                    Ok(r) if r.failed.is_empty() => CtrlRsp::json(&json!({
-                        "ok": true,
-                        "cleared": r.cleared,
-                        "changed": r.changed,
-                        "route_epoch": r.route_epoch,
-                        "reconverge_in_ns": r.reconverge_in_ns,
-                    })),
-                    Ok(r) => {
-                        let msg = r.failed.iter().map(|(fid, e)| format!("fault {fid}: {e}")).collect::<Vec<_>>().join("; ");
-                        CtrlRsp::json(&json!({
-                            "ok": false,
-                            "error": msg,
+                    match res {
+                        Ok(r) if r.failed.is_empty() => CtrlRsp::json(&json!({
+                            "ok": true,
                             "cleared": r.cleared,
-                            "failed": r.failed,
                             "changed": r.changed,
                             "route_epoch": r.route_epoch,
                             "reconverge_in_ns": r.reconverge_in_ns,
-                        }))
+                        })),
+                        Ok(r) => {
+                            let msg = r.failed.iter().map(|(fid, e)| format!("fault {fid}: {e}")).collect::<Vec<_>>().join("; ");
+                            CtrlRsp::json(&json!({
+                                "ok": false,
+                                "error": msg,
+                                "cleared": r.cleared,
+                                "failed": r.failed,
+                                "changed": r.changed,
+                                "route_epoch": r.route_epoch,
+                                "reconverge_in_ns": r.reconverge_in_ns,
+                            }))
+                        }
+                        Err(e) => CtrlRsp::err(e),
                     }
-                    Err(e) => CtrlRsp::err(e),
                 }
             }
             CtrlReq::ScenarioRun { events } => {
@@ -1011,6 +1816,11 @@ impl Engine {
         let Some(&mid) = self.sim.topo.machine_by_name.get(machine) else {
             return CtrlRsp::err(format!("unknown machine '{machine}'"));
         };
+        if self.lifecycle_busy[mid] {
+            return CtrlRsp::err(format!(
+                "machine '{machine}' has a lifecycle operation in progress"
+            ));
+        }
         if self.sim.machine_state[mid] != MachineState::Running {
             return CtrlRsp::err(format!(
                 "machine '{machine}' is {}",
@@ -1104,6 +1914,11 @@ impl Engine {
             return Err(ServiceAttachErr::Permanent(format!("unknown machine index {mid}")));
         }
         let machine = self.machine_names[mid].clone();
+        if self.lifecycle_busy[mid] {
+            return Err(ServiceAttachErr::Transient(format!(
+                "machine '{machine}' has a lifecycle operation in progress"
+            )));
+        }
         if self.sim.machine_state[mid] != MachineState::Running {
             return Err(ServiceAttachErr::Transient(format!(
                 "machine '{machine}' is {}",
@@ -1220,6 +2035,9 @@ impl Engine {
                 drop_down: p.stats.drop_down,
                 drop_overload: p.stats.drop_overload,
                 drop_no_route: p.stats.drop_no_route,
+                drop_host: p.stats.drop_host,
+                drop_short_write: p.stats.drop_short_write,
+                drop_malformed: p.stats.drop_malformed,
                 ecn_marked: p.stats.ecn_marked,
                 corrupted: p.stats.corrupted,
                 duplicated: p.stats.duplicated,
@@ -1351,8 +2169,8 @@ impl Engine {
                     bw_bps: cfg.bw_bps,
                     buffer_bytes: cfg.buffer_bytes,
                     backlog_bytes: p.backlog_bytes_at(at),
-                    serialized_wire_bytes: p.stats.serialized_wire_bytes,
-                    serialized_pkts: p.stats.serialized_pkts,
+                    serialized_wire_bytes: p.serialized_wire_bytes_at(at),
+                    serialized_pkts: p.serialized_pkts_at(at),
                     busy_ns: p.busy_ns_at(at),
                     down: p.is_down(),
                     drop_queue: p.stats.drop_queue,
@@ -1416,7 +2234,8 @@ impl Engine {
         }
     }
 
-    fn stats(&self, at: MonoTime) -> serde_json::Value {
+    fn stats(&self, at: MonoTime) -> (serde_json::Value, Vec<StatsCgroupTarget>) {
+        let mut cgroup_targets = Vec::new();
         let ports: serde_json::Map<String, serde_json::Value> = self
             .sim
             .ports
@@ -1471,8 +2290,8 @@ impl Engine {
                     "ecn_k_bytes": cfg.ecn_k_bytes,
                     "backlog_bytes": p.backlog_bytes_at(at),
                     "busy_ns": p.busy_ns_at(at),
-                    "serialized_pkts": p.stats.serialized_pkts,
-                    "serialized_wire_bytes": p.stats.serialized_wire_bytes,
+                    "serialized_pkts": p.serialized_pkts_at(at),
+                    "serialized_wire_bytes": p.serialized_wire_bytes_at(at),
                     "drop_queue": p.stats.drop_queue,
                     "drop_loss": p.stats.drop_loss,
                     "drop_mtu": p.stats.drop_mtu,
@@ -1537,16 +2356,18 @@ impl Engine {
                 };
                 let cpu_max = self.sim.effective_cpu_max(mid).map(|(q, p)| [q, p]);
                 let memory_max = self.sim.effective_memory_max(mid);
-                let cpu_usage_usec = if self.args.cgroup_controllers.cpu {
-                    gen_dir.as_deref().and_then(cgroup_read_cpu_usage_usec)
-                } else {
-                    None
-                };
-                let memory_current_bytes = if self.args.cgroup_controllers.memory {
-                    gen_dir.as_deref().and_then(cgroup_read_memory_current)
-                } else {
-                    None
-                };
+                if let Some(gd) = gen_dir {
+                    if self.args.cgroup_controllers.cpu || self.args.cgroup_controllers.memory {
+                        cgroup_targets.push(StatsCgroupTarget {
+                            machine: m.name.clone(),
+                            gen_dir: gd,
+                            read_cpu: self.args.cgroup_controllers.cpu,
+                            read_memory: self.args.cgroup_controllers.memory,
+                        });
+                    }
+                }
+                let cpu_usage_usec: Option<u64> = None;
+                let memory_current_bytes: Option<u64> = None;
                 (
                     m.name.clone(),
                     json!({
@@ -1643,7 +2464,7 @@ impl Engine {
             })
             .collect();
 
-        json!({
+        let val = json!({
             "run_id": self.args.run_id,
             "reset_gen": self.reset_gen,
             "gui_port": self.args.gui_port,
@@ -1695,7 +2516,8 @@ impl Engine {
                 "dropped": self.sim.pcap_dropped,
             },
             "gui_snapshots": self.gui_snapshots,
-        })
+        });
+        (val, cgroup_targets)
     }
 
     fn next_wake(&mut self, more_work: bool) -> libc::c_int {
@@ -1795,6 +2617,15 @@ fn timerfd_create() -> Res<OwnedFd> {
     }
 }
 
+fn eventfd_create() -> Res<OwnedFd> {
+    let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    if fd < 0 {
+        Err(format!("eventfd: {}", io_err(&std::io::Error::last_os_error())))
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
 fn add(epfd: i32, fd: i32, token: u64) -> Res<()> {
     let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: token };
     let rc = unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, &mut ev) };
@@ -1872,8 +2703,13 @@ mod tests {
         for _ in 0..10 {
             h.record(2_500);
         }
+        // Bucket upper edge (3_000) is clamped to observed max_ns (2_500) so p50/p99 never exceed max.
+        assert_eq!(h.pct(50), Some(2_500));
+        assert_eq!(h.pct(99), Some(2_500));
+        // Add a larger outlier so bucket edge 3_000 is below max_ns and ceiling nearest-rank holds.
+        h.record(50_000);
         assert_eq!(h.pct(50), Some(3_000));
-        assert_eq!(h.pct(99), Some(3_000));
+        assert_eq!(h.pct(99), Some(50_000));
     }
 
     #[test]
@@ -1957,6 +2793,7 @@ mod tests {
         let (er_tx, _er_rx) = std::sync::mpsc::sync_channel(1);
         let mc = MountClientManager::new(2, Vec::new());
         let mctrs = mc.counters_handle();
+        let (lc_tx, lc_rx) = std::sync::mpsc::channel();
         let mut eng = Engine {
             args: Args {
                 machines: vec![Some(m0), Some(m1)],
@@ -1993,6 +2830,11 @@ mod tests {
             accepting_exec: true,
             epfd: None,
             timerfd: None,
+            lifecycle_efd: None,
+            lifecycle_tx: lc_tx,
+            lifecycle_rx: lc_rx,
+            lifecycle_busy: vec![false, false],
+            lifecycle_threads: Vec::new(),
             buf: [0; MAX_PACKET],
             req_rx: rx,
             last_watch: Vec::new(),

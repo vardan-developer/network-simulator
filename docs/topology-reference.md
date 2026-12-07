@@ -71,7 +71,7 @@ Every unit parser enforces strict ranges across both TOML and CLI flags:
 | `spin` | duration | `"0"` | Busy-wait window before `timerfd` sleep (max `"500us"`). Improves sub-millisecond p99 RTT. |
 | `infra` | CIDR | `"100.64.0.0/16"` | Infrastructure subnet used to assign switch loopback IPs (visible in `traceroute` / ICMP errors). |
 | `dns` | string | unset | Name of a `machine` node; points all machines' `/etc/resolv.conf` at that machine's primary IP. |
-| `reconverge` | duration | `"0"` | Delay between a link/node topology change and L3 route table recomputation. |
+| `reconverge` | duration | `"50ms"` | Delay between a link/node topology change and L3 route table recomputation (set `"0"` for immediate recomputation). |
 | `gui_port` | u16 | auto from `7700` | Explicit localhost HTTP port for the web GUI and `/metrics`. |
 | `events_log` | path | unset | Append-only JSONL event log path (overridden by `--events-log`). |
 | `ips` | `"sequential"` \| `"random"` | `"sequential"` | Auto-IP allocation mode for machines using `subnet`. |
@@ -112,18 +112,18 @@ Reusable sets of link parameters referenced by `[[link]]` (`profile = "..."`) or
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `bandwidth` | rate | `"0"` (unlimited) | Wire serialization ceiling. |
+| `bandwidth` | rate | `"1Gbps"` | Wire serialization ceiling (`"0"` disables shaping for unlimited bandwidth). |
 | `latency` | duration | `"0"` | One-way propagation delay. |
 | `jitter` | duration | `"0"` | Mean one-way jitter added on top of `latency`. |
 | `jitter_dist` | `"exp"` \| `"pareto"` \| `"uniform"` | `"exp"` | Jitter distribution family. |
 | `jitter_corr` | float in `[0, 1)` | `0.0` | Lag-1 autocorrelation coefficient (Gaussian copula). |
-| `buffer` | size | `"256KB"` | Per-direction tail-drop queue capacity. |
+| `buffer` | size | `"512KB"` | Per-direction tail-drop queue byte capacity (also capped at `65,536` queued packets per port). |
 | `ecn_k` | size or `false` | disabled | Queue backlog byte threshold for ECN CE marking on ECT packets. |
 | `mtu` | integer (`68..=65535`) | `1500` | Link MTU; oversized DF packets trigger ICMP Fragmentation Needed. |
 | `framing` | `"ethernet"` \| `"none"` | `"ethernet"` | `"ethernet"` bills +38 B wire overhead (min 84 B); `"none"` bills raw IP length. |
 | `loss` | probability | `0` | Independent Bernoulli packet drop probability. |
-| `p_bad`, `p_good`, `loss_bad`, `loss_good` | probabilities | unset | 2-state Gilbert-Elliott bursty loss model (all four required together; replaces Bernoulli `loss` when specified in an override layer). |
-| `blackhole` | bool | `false` | Silently drop packets on this port without generating ICMP errors. |
+| `p_bad`, `p_good`, `loss_bad`, `loss_good` | probabilities | unset | 2-state Gilbert-Elliott bursty loss model (`p_bad`, `p_good`, and `loss_bad` required together; `loss_good` optional, default `0`; replaces Bernoulli `loss` when specified in an override layer). |
+| `blackhole` | bool | `false` | PMTUD blackhole: silently drop oversized DF packets without generating ICMP Fragmentation Needed (to drop all traffic on a link, use `netsim fault down` or `loss = "100%"`). |
 | `cost` | u32 (`>= 1`) | `1` | Dijkstra routing metric for this link (`[[link]]` only). |
 
 ---
@@ -149,7 +149,7 @@ A real Linux network + UTS namespace with one or more TUN interfaces.
 
 ### 2. Switch (`kind = "switch"`)
 
-A simulated L3 forwarding switch/router managed inside the engine (zero extra namespaces or TUN FDs). Automatically receives an infra IP from `infra` for `traceroute` and ICMP TTL Exceeded / Host Unreachable replies.
+A simulated L3 forwarding switch/router managed inside the engine (zero extra namespaces or TUN FDs). Automatically receives an infra IP from `infra` for `traceroute` and ICMP TTL Exceeded / Host Unreachable replies. Switches add a configurable forwarding delay (`fwd_delay`, default `"1us"`).
 
 ### 3. Gateway (`kind = "gateway"`)
 
@@ -157,10 +157,10 @@ Built-in rootless outbound NAT + DNS proxy allowing simulated machines to reach 
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `allow_internet` | bool | `true` | Allow outbound public IPv4 destinations (RFC1918, link-local, IMDS `169.254.169.254`, and host loopback remain blocked unless `allow_host = true`). |
-| `allow_host` | bool | `false` | Opt-in to allow reaching host loopback and private LAN ranges. |
+| `allow_internet` | bool | `true` | Allow outbound public IPv4 destinations (RFC1918, link-local, IMDS `169.254.169.254`, host interface IPs, and host loopback remain blocked). |
+| `allow_host` | bool | `false` | Opt-in to map traffic sent to the gateway's own IP onto host loopback (`127.0.0.1`); private LAN ranges remain blocked. |
 | `dns` | IPv4 string | host `/etc/resolv.conf` | Upstream DNS resolver IPv4 address for proxied queries. |
-| `max_flows` | usize | **`512`** | Maximum concurrent NAT TCP + UDP flows (range `1..=65536`). |
+| `max_flows` | usize | **`512`** | Maximum concurrent NAT TCP + UDP flows (range `1..=16384`). |
 
 > **One-gateway limit & multi-path failover:** A topology may declare **at most one** `kind = "gateway"` node. To test gateway path failover, connect that single gateway node to two upstream switches (or two links with different `cost` values) — the router automatically installs weighted/ECMP default routes and fails over onto the surviving link when one path goes down.
 

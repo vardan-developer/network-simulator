@@ -181,6 +181,8 @@ pub struct Port {
     backlog_bytes: u64,
     busy_until: MonoTime,
     busy_ns_acc: u64,
+    wire_bytes_acc: u64,
+    wire_pkts_acc: u64,
     tx_rem: u128,
     last_arrive: MonoTime,
     rng: ChaCha8Rng,
@@ -216,6 +218,8 @@ impl Port {
             backlog_bytes: 0,
             busy_until: MonoTime(0),
             busy_ns_acc: 0,
+            wire_bytes_acc: 0,
+            wire_pkts_acc: 0,
             tx_rem: 0,
             last_arrive: MonoTime(0),
             rng: ChaCha8Rng::from_seed(seed),
@@ -267,8 +271,10 @@ impl Port {
 
     pub fn set_down_at(&mut self, down: bool, at: MonoTime) {
         if down && !self.down {
-            // Clamp busy_ns_acc to `at` BEFORE zeroing busy_until so busy_ns_at never jumps or regresses.
+            // Clamp accumulators to `at` BEFORE zeroing backlog/busy_until so wire stats never jump or regress.
             self.busy_ns_acc = self.busy_ns_at(at);
+            self.wire_bytes_acc = self.serialized_wire_bytes_at(at);
+            self.wire_pkts_acc = self.serialized_pkts_at(at);
             self.epoch = self.epoch.wrapping_add(1);
             self.backlog.clear();
             self.backlog_bytes = 0;
@@ -295,7 +301,7 @@ impl Port {
         self.busy_ns_acc.saturating_sub(self.busy_until.0.saturating_sub(t.0))
     }
 
-    /// Strictly read-only queue depth at model time `t`.
+    /// Strictly read-only queue depth in bytes at model time `t`.
     pub fn backlog_bytes_at(&self, t: MonoTime) -> u64 {
         if self.backlog.back().is_none_or(|e| e.depart <= t) {
             return 0;
@@ -307,10 +313,34 @@ impl Port {
         self.backlog_bytes.saturating_sub(expired)
     }
 
-    /// Zero counters only and rebase `busy_ns_acc` at `at`; queue, RNG, loss, jitter, and epoch stay intact.
+    /// Strictly read-only queued packet count at model time `t`.
+    pub fn backlog_pkts_at(&self, t: MonoTime) -> u64 {
+        if self.backlog.back().is_none_or(|e| e.depart <= t) {
+            return 0;
+        }
+        if self.backlog.front().is_some_and(|e| e.depart > t) {
+            return self.backlog.len() as u64;
+        }
+        let expired = self.backlog.iter().take_while(|e| e.depart <= t).count();
+        (self.backlog.len().saturating_sub(expired)) as u64
+    }
+
+    /// Monotonic wire bytes actually departed from the serializer by model time `t`.
+    pub fn serialized_wire_bytes_at(&self, t: MonoTime) -> u64 {
+        self.wire_bytes_acc.saturating_sub(self.backlog_bytes_at(t))
+    }
+
+    /// Monotonic packets actually departed from the serializer by model time `t`.
+    pub fn serialized_pkts_at(&self, t: MonoTime) -> u64 {
+        self.wire_pkts_acc.saturating_sub(self.backlog_pkts_at(t))
+    }
+
+    /// Zero counters only and rebase accumulators at `at`; queue, RNG, loss, jitter, and epoch stay intact.
     pub fn reset_stats_at(&mut self, at: MonoTime) {
         self.stats = PortStats::default();
         self.busy_ns_acc = self.busy_until.0.saturating_sub(at.0);
+        self.wire_bytes_acc = self.backlog_bytes_at(at);
+        self.wire_pkts_acc = self.backlog_pkts_at(at);
     }
 
     #[cfg(test)]
@@ -400,7 +430,7 @@ impl Port {
                     self.stats.ecn_marked += 1;
                 }
             }
-            if t >= self.busy_until {
+            if t > self.busy_until {
                 self.busy_until = t;
                 self.tx_rem = 0;
             }
@@ -421,6 +451,8 @@ impl Port {
 
         self.stats.serialized_pkts += 1;
         self.stats.serialized_wire_bytes += wire;
+        self.wire_pkts_acc += 1;
+        self.wire_bytes_acc += wire;
 
         if self.should_drop_loss() {
             self.stats.drop_loss += 1;
@@ -1231,5 +1263,40 @@ mod tests {
         assert_eq!(port.busy_ns_at(MonoTime(420)), 70);
         assert_eq!(port.busy_ns_at(MonoTime(600)), 70);
         assert_eq!(port.backlog_bytes_at(MonoTime(420)), 0);
+    }
+
+    #[test]
+    fn sub_ns_shaper_remainder_and_wire_rate_departures() {
+        // Above 672 Gbps (1 Tbps, 84 B = 0.672 ns), sub-ns remainder must accumulate rather than reset!
+        let mut cfg = default_cfg();
+        cfg.framing = Framing::Ethernet;
+        cfg.bw_bps = Some(1_000_000_000_000); // 1 Tbps
+        cfg.buffer_bytes = 10_000_000;
+        let mut port = new_port("a->b", 0, 0, cfg);
+        let mut id = 0;
+        let mut last_arrive = MonoTime(0);
+        for _ in 0..10_000 {
+            let mut p = pkt(46, 0, true); // 46+38 = 84 B wire
+            match port.enqueue(&mut p, MonoTime(1_000), &bcast(), ROUTER, &mut id) {
+                EnqueueOutcome::Deliver { arrive, .. } => last_arrive = arrive,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        // 10_000 * 84 B * 8 bits / 1 Tbps = 6720 ns -> arrives around 1000 + 6720 = 7720 ns.
+        assert_eq!(last_arrive.0, 1_000 + 6_720);
+
+        // serialized_wire_bytes_at tracks departed wire bytes, never bursting above link bandwidth.
+        let mut cfg2 = default_cfg();
+        cfg2.framing = Framing::None;
+        cfg2.bw_bps = Some(8_000_000_000); // 1 B/ns
+        cfg2.buffer_bytes = 10_000;
+        let mut p2 = new_port("a->b", 0, 0, cfg2);
+        for _ in 0..10 {
+            let mut pk = pkt(100, 0, true);
+            assert!(matches!(p2.enqueue(&mut pk, MonoTime(100), &bcast(), ROUTER, &mut id), EnqueueOutcome::Deliver { .. }));
+        }
+        assert_eq!(p2.serialized_wire_bytes_at(MonoTime(100)), 0);
+        assert_eq!(p2.serialized_wire_bytes_at(MonoTime(600)), 500);
+        assert_eq!(p2.serialized_wire_bytes_at(MonoTime(1100)), 1000);
     }
 }

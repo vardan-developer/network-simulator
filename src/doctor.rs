@@ -423,21 +423,38 @@ mod linux {
 
     impl FixAction {
         fn display_cmd(&self) -> String {
+            let prefix = if unsafe { libc::geteuid() } == 0 { "" } else { "sudo " };
             match self {
                 FixAction::Modprobe(mods) if mods.len() > 1 => {
-                    format!("sudo modprobe -a {}", mods.join(" "))
+                    format!("{prefix}modprobe -a {}", mods.join(" "))
                 }
-                FixAction::Modprobe(mods) => format!("sudo modprobe {}", mods.join(" ")),
-                FixAction::Sysctl { key, value } => format!("sudo sysctl -w {key}={value}"),
+                FixAction::Modprobe(mods) => format!("{prefix}modprobe {}", mods.join(" ")),
+                FixAction::Sysctl { key, value } => format!("{prefix}sysctl -w {key}={value}"),
             }
         }
 
         fn apply(&self, quiet_stdout: bool) -> crate::Res<()> {
-            let mut cmd = Command::new("sudo");
-            cmd.arg("--");
+            let is_root = unsafe { libc::geteuid() } == 0;
+            let mut cmd = if is_root {
+                match self {
+                    FixAction::Modprobe(_) => Command::new("modprobe"),
+                    FixAction::Sysctl { .. } => Command::new("sysctl"),
+                }
+            } else {
+                let mut c = Command::new("sudo");
+                c.arg("--");
+                match self {
+                    FixAction::Modprobe(_) => {
+                        c.arg("modprobe");
+                    }
+                    FixAction::Sysctl { .. } => {
+                        c.arg("sysctl");
+                    }
+                }
+                c
+            };
             match self {
                 FixAction::Modprobe(mods) => {
-                    cmd.arg("modprobe");
                     if mods.len() > 1 {
                         cmd.arg("-a");
                     }
@@ -446,7 +463,7 @@ mod linux {
                     }
                 }
                 FixAction::Sysctl { key, value } => {
-                    cmd.args(["sysctl", "-w", &format!("{key}={value}")]);
+                    cmd.args(["-w", &format!("{key}={value}")]);
                 }
             }
             if quiet_stdout {
@@ -660,12 +677,22 @@ mod linux {
             .unwrap_or_else(|| "Linux".into());
         let kver = parse_kernel_version(&release);
         let kernel_idx = checks.len();
+        let (k_status, k_detail, k_fix) = match kver {
+            Some((maj, min)) if (maj, min) < (5, 15) => (
+                CheckStatus::Warn,
+                Some(format!(
+                    "kernel {maj}.{min} is older than recommended 5.15+ (cgroup.kill and full rootless features require >= 5.15)"
+                )),
+                Some("Upgrade to Linux kernel 5.15 or newer".into()),
+            ),
+            _ => (CheckStatus::Ok, None, None),
+        };
         checks.push(CheckResult {
             id: "kernel".into(),
-            status: CheckStatus::Ok,
+            status: k_status,
             summary: format!("{os_pretty} (kernel {release}, {arch})"),
-            detail: None,
-            fix: None,
+            detail: k_detail,
+            fix: k_fix,
         });
 
         // 2. tun
@@ -921,7 +948,52 @@ mod linux {
             .map(|s| parse_meminfo_mib(&s))
             .unwrap_or((0, 0));
         let cpus = affinity_cpu_count().max(1);
-        let (run_dir_avail_mib, run_dir_avail_inodes) = statvfs_avail(&crate::base_dir());
+        let base_path = crate::base_dir();
+        let (run_dir_avail_mib, run_dir_avail_inodes) = statvfs_avail(&base_path);
+        // Verify the runtime base directory is creatable and writable so `netsim up` can start.
+        let run_dir_check: Result<(), String> = (|| {
+            let existed = base_path.exists();
+            if !existed {
+                std::fs::create_dir_all(&base_path)
+                    .map_err(|e| format!("cannot create {}: {e}", base_path.display()))?;
+            }
+            let meta = std::fs::symlink_metadata(&base_path)
+                .map_err(|e| format!("stat {}: {e}", base_path.display()))?;
+            if !meta.file_type().is_dir() {
+                return Err(format!("{} exists and is not a directory", base_path.display()));
+            }
+            let probe = base_path.join(format!(".doctor-probe-{}", std::process::id()));
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&probe)
+                .map_err(|e| format!("cannot write in {}: {e}", base_path.display()))?;
+            let _ = std::fs::remove_file(&probe);
+            if !existed {
+                let _ = std::fs::remove_dir(&base_path);
+            }
+            Ok(())
+        })();
+        match run_dir_check {
+            Ok(()) => {
+                checks.push(CheckResult {
+                    id: "run_dir".into(),
+                    status: CheckStatus::Ok,
+                    summary: format!("{} is writable", base_path.display()),
+                    detail: None,
+                    fix: None,
+                });
+            }
+            Err(e) => {
+                checks.push(CheckResult {
+                    id: "run_dir".into(),
+                    status: CheckStatus::Fail,
+                    summary: e,
+                    detail: Some("netsim up stores control sockets, locks, and service logs here".into()),
+                    fix: Some("Set XDG_RUNTIME_DIR to a writable directory or fix permissions on the runtime directory".into()),
+                });
+            }
+        }
 
         let cap = compute_capacity(&CapacityInput {
             open_fds_baseline,
@@ -1122,7 +1194,7 @@ mod linux {
         } else {
             let mut hints = Vec::new();
             if missing.contains(&"loadgen") {
-                hints.push("install loadgen via scripts/install.sh");
+                hints.push("install loadgen via `cargo install ferro-netsim` (or `cargo build --release --bins`)");
             }
             let apt_pkgs: Vec<&str> = missing
                 .iter()
@@ -1159,7 +1231,7 @@ mod linux {
             .and_then(|s| crate::ns::parse_subid_file(&s, &user, orig_uid, orig_uid));
         let sg = std::fs::read_to_string("/etc/subgid")
             .ok()
-            .and_then(|s| crate::ns::parse_subid_file(&s, &user, orig_gid, orig_gid));
+            .and_then(|s| crate::ns::parse_subid_file(&s, &user, orig_uid, orig_gid));
         let has_uidmap = crate::ns::find_in_path("newuidmap").is_some();
         let has_gidmap = crate::ns::find_in_path("newgidmap").is_some();
         let subuid_summary = match (su, sg, has_uidmap, has_gidmap) {
@@ -1189,7 +1261,7 @@ mod linux {
         let (mut checks, mut cap, fixes) = collect_checks_and_fixes(&exe);
         let mut printed_initial_human = false;
 
-        if unsafe { libc::geteuid() } != 0 && !fixes.is_empty() && fix {
+        if !fixes.is_empty() && fix {
             let should_apply = if yes {
                 true
             } else if !json_out && is_tty {
@@ -1459,7 +1531,9 @@ mod linux {
             "/proc/sys/net/ipv6/conf/default/disable_ipv6",
         ] {
             if let Err(e) = std::fs::write(p, "1\n") {
-                fail_stage("net_uts_tun", p, &e);
+                if e.kind() != ErrorKind::NotFound {
+                    fail_stage("net_uts_tun", p, &e);
+                }
             }
         }
         if let Err(e) = std::fs::write("/proc/sys/net/ipv4/ip_forward", "0\n") {
@@ -1540,6 +1614,53 @@ mod linux {
                 if lim_t != "max" {
                     if let (Ok(lim), Ok(cur)) = (lim_t.parse::<u64>(), cur_t.parse::<u64>()) {
                         let avail = lim.saturating_sub(cur);
+                        best = Some(best.map_or(avail, |b| b.min(avail)));
+                    }
+                }
+            }
+            if cur_dir == root {
+                break;
+            }
+            if !cur_dir.pop() || !cur_dir.starts_with(root) {
+                break;
+            }
+        }
+        best
+    }
+
+    fn read_ancestor_min_mem_avail(scope: &Path) -> Option<u64> {
+        let root = Path::new("/sys/fs/cgroup");
+        let mut cur_dir = scope.to_path_buf();
+        let mut best: Option<u64> = None;
+        loop {
+            if let (Ok(lim_s), Ok(cur_s)) = (
+                std::fs::read_to_string(cur_dir.join("memory.max")),
+                std::fs::read_to_string(cur_dir.join("memory.current")),
+            ) {
+                let lim_t = lim_s.trim();
+                let cur_t = cur_s.trim();
+                if lim_t != "max" {
+                    if let (Ok(lim), Ok(cur)) = (lim_t.parse::<u64>(), cur_t.parse::<u64>()) {
+                        // Subtract reclaimable page cache & slab from memory.current so a warm
+                        // filesystem cache in a memory-limited cgroup doesn't collapse capacity to 0.
+                        let reclaimable: u64 = std::fs::read_to_string(cur_dir.join("memory.stat"))
+                            .ok()
+                            .map(|stat_s| {
+                                let mut inactive_file = 0u64;
+                                let mut slab_reclaim = 0u64;
+                                for line in stat_s.lines() {
+                                    let mut it = line.split_whitespace();
+                                    match (it.next(), it.next().and_then(|v| v.parse::<u64>().ok())) {
+                                        (Some("inactive_file"), Some(v)) => inactive_file = v,
+                                        (Some("slab_reclaimable"), Some(v)) => slab_reclaim = v,
+                                        _ => {}
+                                    }
+                                }
+                                inactive_file.saturating_add(slab_reclaim)
+                            })
+                            .unwrap_or(0);
+                        let working_set = cur.saturating_sub(reclaimable);
+                        let avail = lim.saturating_sub(working_set);
                         best = Some(best.map_or(avail, |b| b.min(avail)));
                     }
                 }
@@ -1670,7 +1791,7 @@ mod linux {
             .collect();
         let pids_avail = read_ancestor_min_avail(&scope, "pids.max", "pids.current");
         let descendants_avail = read_ancestor_min_descendants_avail(&scope);
-        let mem_avail_mib = read_ancestor_min_avail(&scope, "memory.max", "memory.current")
+        let mem_avail_mib = read_ancestor_min_mem_avail(&scope)
             .map(|b| b / (1024 * 1024));
 
         println!(
@@ -1833,6 +1954,8 @@ mod linux {
     struct SigGuard {
         old_int: libc::sigaction,
         old_term: libc::sigaction,
+        old_hup: libc::sigaction,
+        old_quit: libc::sigaction,
     }
 
     impl SigGuard {
@@ -1844,11 +1967,15 @@ mod linux {
             sa.sa_flags = 0;
             let mut old_int: libc::sigaction = unsafe { std::mem::zeroed() };
             let mut old_term: libc::sigaction = unsafe { std::mem::zeroed() };
+            let mut old_hup: libc::sigaction = unsafe { std::mem::zeroed() };
+            let mut old_quit: libc::sigaction = unsafe { std::mem::zeroed() };
             unsafe {
                 libc::sigaction(libc::SIGINT, &sa, &mut old_int);
                 libc::sigaction(libc::SIGTERM, &sa, &mut old_term);
+                libc::sigaction(libc::SIGHUP, &sa, &mut old_hup);
+                libc::sigaction(libc::SIGQUIT, &sa, &mut old_quit);
             }
-            SigGuard { old_int, old_term }
+            SigGuard { old_int, old_term, old_hup, old_quit }
         }
     }
 
@@ -1857,6 +1984,8 @@ mod linux {
             unsafe {
                 libc::sigaction(libc::SIGINT, &self.old_int, std::ptr::null_mut());
                 libc::sigaction(libc::SIGTERM, &self.old_term, std::ptr::null_mut());
+                libc::sigaction(libc::SIGHUP, &self.old_hup, std::ptr::null_mut());
+                libc::sigaction(libc::SIGQUIT, &self.old_quit, std::ptr::null_mut());
             }
         }
     }
@@ -1871,11 +2000,16 @@ mod linux {
 
     impl ManagedProc {
         fn spawn(cmd: &mut Command) -> crate::Res<Self> {
+            let parent_pid = unsafe { libc::getpid() };
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             unsafe {
-                cmd.pre_exec(|| {
+                cmd.pre_exec(move || {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(1);
+                    }
                     libc::setpgid(0, 0);
                     Ok(())
                 });
@@ -2216,14 +2350,26 @@ mod linux {
             ));
         }
         guard.engine_pid = Some(peer_pid);
-        if let Ok(cg_txt) = std::fs::read_to_string(format!("/proc/{peer_pid}/cgroup")) {
-            if let Some(rel) = cg_txt.lines().find_map(|l| l.strip_prefix("0::")) {
-                guard.engine_cg_sim = Some(
-                    Path::new("/sys/fs/cgroup")
-                        .join(rel.trim_start_matches('/'))
-                        .join("netsim")
-                        .join(format!("{sim}-{run_id}")),
-                );
+        let cg_path_file = base_dir.join(&sim).join("cgroup.path");
+        if let Ok(raw) = std::fs::read_to_string(&cg_path_file) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                guard.engine_cg_sim = Some(PathBuf::from(trimmed));
+            }
+        }
+        if guard.engine_cg_sim.is_none() {
+            if let Ok(cg_txt) = std::fs::read_to_string(format!("/proc/{peer_pid}/cgroup")) {
+                if let Some(rel) = cg_txt.lines().find_map(|l| l.strip_prefix("0::")) {
+                    let mut cg_dir = Path::new("/sys/fs/cgroup").join(rel.trim_start_matches('/'));
+                    if cg_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(".engine-"))
+                    {
+                        cg_dir.pop();
+                    }
+                    guard.engine_cg_sim = Some(cg_dir.join("netsim").join(format!("{sim}-{run_id}")));
+                }
             }
         }
         let boot_ms = t0.elapsed().as_secs_f64() * 1000.0;

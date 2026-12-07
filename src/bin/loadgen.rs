@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 const CHUNK: usize = 65_536;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const WRITE_TIMEOUT: Duration = Duration::from_millis(100);
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn parse_duration_secs(raw: &str) -> Result<f64, String> {
     let secs = raw
@@ -47,21 +49,36 @@ fn server(addr: &str) -> Result<(), String> {
         let mut s = s.map_err(|e| format!("accept: {e}"))?;
         let lock = Arc::clone(&out_lock);
         std::thread::spawn(move || {
+            let _ = s.set_read_timeout(Some(READ_TIMEOUT));
             let t = Instant::now();
             let mut buf = [0u8; CHUNK];
             let mut n = 0u64;
+            let mut read_err: Option<std::io::Error> = None;
             loop {
                 match s.read(&mut buf) {
                     Ok(0) => break,
                     Ok(k) => n += k as u64,
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => break,
+                    Err(e) => {
+                        read_err = Some(e);
+                        break;
+                    }
                 }
             }
             let ns = t.elapsed().as_nanos() as u64;
-            let line = format!("{{\"bytes\":{n},\"elapsed_ns\":{ns},\"mbps\":{:.3}}}", mbps(n, ns));
             let _g = lock.lock().unwrap();
-            println!("{line}");
+            if let Some(e) = read_err {
+                eprintln!(
+                    "loadgen: server read error after {n} bytes ({:.3}s): {e}",
+                    ns as f64 / 1e9
+                );
+            } else {
+                let line = format!(
+                    "{{\"bytes\":{n},\"elapsed_ns\":{ns},\"mbps\":{:.3}}}",
+                    mbps(n, ns)
+                );
+                println!("{line}");
+            }
         });
     }
     Ok(())
@@ -81,6 +98,9 @@ fn client_one(addr: &str, secs: f64) -> Result<u64, String> {
     'outer: while t.elapsed().as_secs_f64() < secs {
         let mut off = 0;
         while off < CHUNK {
+            if t.elapsed().as_secs_f64() >= secs {
+                break 'outer;
+            }
             match s.write(&buf[off..]) {
                 Ok(0) => break 'outer,
                 Ok(k) => {
@@ -99,6 +119,18 @@ fn client_one(addr: &str, secs: f64) -> Result<u64, String> {
         }
     }
     s.shutdown(Shutdown::Write).ok();
+    // Wait briefly for the server to read our FIN and close the connection so
+    // kernel-buffered bytes finish traversing the simulated link before exit.
+    s.set_read_timeout(Some(DRAIN_TIMEOUT)).ok();
+    let mut drain = [0u8; 64];
+    loop {
+        match s.read(&mut drain) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
     Ok(n)
 }
 

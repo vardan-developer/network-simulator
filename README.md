@@ -14,7 +14,7 @@
 
 `ferro-netsim` (CLI binary: `netsim`) runs real, unmodified Linux binaries inside isolated kernel namespaces connected by a fast, deterministic Rust L3 network and chaos engine — with no `sudo`, no Docker, and no VMs.
 
-> **Status & Host Requirements:** `v0.2.0` is pre-1.0; library APIs (`ferro_netsim`) may evolve before `1.0`. The live namespace runtime targets **Linux 5.15+** (`x86_64` / `arm64`); the deterministic simulation core compiles and tests on both Linux and macOS. Run read-only `netsim doctor` to check your host before booting.
+> **Status & Host Requirements:** `v0.2.1` is pre-1.0; library APIs (`ferro_netsim`) may evolve before `1.0`. The live namespace runtime targets **Linux 5.15+** (`x86_64` / `arm64`); the deterministic simulation core compiles and tests on both Linux and macOS. Run read-only `netsim doctor` to check your host before booting.
 >
 > | Feature | Host requirement | Notes |
 > |---|---|---|

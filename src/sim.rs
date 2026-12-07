@@ -383,6 +383,7 @@ pub struct Sim<C> {
     pub machine_state: Vec<MachineState>,
     pub machine_epoch: Vec<u64>,
     pub teardown_gen: Vec<Option<u64>>,
+    pub teardown_cgroup_done: Vec<bool>,
     pub port_route_down: Vec<bool>,
     pub heap: BinaryHeap<HeapItem<C>>,
     pub seq: u64,
@@ -394,11 +395,13 @@ pub struct Sim<C> {
     pub route_epoch: u64,
     pub applied_route_epoch: u64,
     pub route_version: u64,
+    pub reconverge_deadline: Option<MonoTime>,
     pub reconverge_applied: u64,
     pub reconverge_superseded: u64,
     pub next_fault_id: u64,
     pub active_faults: Vec<ActiveFault>,
     pub fault_expiry_errors: u64,
+    pub fault_expiry_retries: std::collections::HashMap<u64, u8>,
     pub scenario_epoch: u64,
     pub next_scenario_id: u64,
     pub scenario_pending: usize,
@@ -473,6 +476,7 @@ impl<C> Sim<C> {
             machine_state: vec![MachineState::Running; nmachines],
             machine_epoch: vec![0; nmachines],
             teardown_gen: vec![None; nmachines],
+            teardown_cgroup_done: vec![false; nmachines],
             port_route_down,
             heap: BinaryHeap::new(),
             seq: 0,
@@ -484,11 +488,13 @@ impl<C> Sim<C> {
             route_epoch: 0,
             applied_route_epoch: 0,
             route_version: 0,
+            reconverge_deadline: None,
             reconverge_applied: 0,
             reconverge_superseded: 0,
             next_fault_id: 1,
             active_faults: Vec::new(),
             fault_expiry_errors: 0,
+            fault_expiry_retries: std::collections::HashMap::new(),
             scenario_epoch: 0,
             next_scenario_id: 1,
             scenario_pending: 0,
@@ -508,7 +514,7 @@ impl<C> Sim<C> {
         std::mem::take(&mut self.pending_events)
     }
 
-    fn push_event(&mut self, event: &'static str, at: MonoTime, data: serde_json::Value) {
+    pub(crate) fn push_event(&mut self, event: &'static str, at: MonoTime, data: serde_json::Value) {
         self.pending_events.push(PendingSimEvent { event, at, data });
     }
 
@@ -654,9 +660,27 @@ impl<C> Sim<C> {
             }
             SimEvent::FaultExpire { fault_id } => {
                 if self.active_faults.iter().any(|f| f.id == fault_id) {
-                    if self.fault_clear_with_reason(Some(fault_id), at, "expired", ops).is_err() {
-                        self.fault_expiry_errors += 1;
+                    match self.fault_clear_with_reason(Some(fault_id), at, "expired", ops) {
+                        Ok(r) if r.failed.is_empty() => {
+                            self.fault_expiry_retries.remove(&fault_id);
+                        }
+                        Ok(r) => {
+                            self.fault_expiry_errors += 1;
+                            let err_msg = r
+                                .failed
+                                .iter()
+                                .map(|(id, e)| format!("fault {id}: {e}"))
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            self.handle_fault_expire_failure(fault_id, at, &err_msg);
+                        }
+                        Err(e) => {
+                            self.fault_expiry_errors += 1;
+                            self.handle_fault_expire_failure(fault_id, at, &e);
+                        }
                     }
+                } else {
+                    self.fault_expiry_retries.remove(&fault_id);
                 }
                 StepOutcome::None
             }
@@ -709,6 +733,31 @@ impl<C> Sim<C> {
             }
             SimEvent::Control(req) => StepOutcome::Control { req, at },
         }
+    }
+
+    fn handle_fault_expire_failure(&mut self, fault_id: u64, at: MonoTime, err_msg: &str) {
+        const MAX_EXPIRE_RETRIES: u8 = 3;
+        const RETRY_DELAY_NS: u64 = 500_000_000;
+        let attempts = self.fault_expiry_retries.entry(fault_id).or_insert(0);
+        let will_retry = *attempts < MAX_EXPIRE_RETRIES;
+        if will_retry {
+            *attempts += 1;
+            self.push(
+                SimEvent::FaultExpire { fault_id },
+                MonoTime(at.0.saturating_add(RETRY_DELAY_NS)),
+            );
+        } else {
+            self.fault_expiry_retries.remove(&fault_id);
+        }
+        self.push_event(
+            "fault_expire_failed",
+            at,
+            json!({
+                "id": fault_id,
+                "error": err_msg,
+                "retrying": will_retry,
+            }),
+        );
     }
 
     pub fn record_tun_write(&mut self, mid: usize, kind: DeliverKind, outcome: WriteOutcome) {
@@ -1121,7 +1170,9 @@ impl<C> Sim<C> {
                         machine_id: None,
                         changed: data_changed,
                         route_epoch: self.route_epoch,
-                        reconverge_in_ns: route_changed.then_some(self.topo.reconverge_ns),
+                        reconverge_in_ns: route_changed
+                            .then(|| self.reconverge_deadline.map(|dl| dl.0.saturating_sub(at.0)))
+                            .flatten(),
                     })
                 } else {
                     let id = self.alloc_fault_id();
@@ -1140,7 +1191,9 @@ impl<C> Sim<C> {
                         machine_id: None,
                         changed: data_changed || !matches!(self.active_faults.last().unwrap().kind, ActiveFaultKind::Down { .. }),
                         route_epoch: self.route_epoch,
-                        reconverge_in_ns: route_changed.then_some(self.topo.reconverge_ns),
+                        reconverge_in_ns: route_changed
+                            .then(|| self.reconverge_deadline.map(|dl| dl.0.saturating_sub(at.0)))
+                            .flatten(),
                     })
                 }
             }
@@ -1593,6 +1646,13 @@ impl<C> Sim<C> {
                         return Err("pause timed out (rolled back to running)".into());
                     }
                     Ok(true) => {
+                        // Re-assert freeze=1 before reconciling as Paused so kernel state
+                        // cannot finish thawing asynchronously after the rollback write above.
+                        if let Err(e) = ops.cgroup_write_freeze(mid, epoch, true) {
+                            return Err(format!(
+                                "pause timed out; rollback left cgroup frozen and re-freeze failed: {e}"
+                            ));
+                        }
                         let id = self.alloc_fault_id();
                         self.set_machine_state(mid, MachineState::Paused, at, source);
                         self.active_faults.push(ActiveFault {
@@ -1668,17 +1728,22 @@ impl<C> Sim<C> {
             self.machine_epoch[mid] += 1;
             self.set_machine_state(mid, MachineState::Crashing, at, source);
             self.teardown_gen[mid] = Some(old_epoch);
+            self.teardown_cgroup_done[mid] = false;
             let _ = ops.detach_tun(mid);
         }
-        // Step 2: Kill, thaw, retire old cgroup generation.
+        // Step 2: Kill, thaw, retire old cgroup generation (idempotent across retries).
         let old_gen = self.teardown_gen[mid].unwrap_or_else(|| self.machine_epoch[mid].saturating_sub(1));
-        ops.cgroup_kill_and_wait(mid, old_gen, 5_000)?;
-        ops.cgroup_retire_gen(mid, old_gen)?;
+        if !self.teardown_cgroup_done[mid] {
+            ops.cgroup_kill_and_wait(mid, old_gen, 5_000)?;
+            ops.cgroup_retire_gen(mid, old_gen)?;
+            self.teardown_cgroup_done[mid] = true;
+        }
         // Step 3: Close old tun & namespaces, then retire private dirs.
         ops.close_machine(mid);
         ops.retire_private_dirs(mid, old_gen)?;
         // Commit ONLY after Steps 1-3 all succeeded.
         self.teardown_gen[mid] = None;
+        self.teardown_cgroup_done[mid] = false;
         self.remove_machine_faults(mid, true, false, at, source);
         self.set_machine_state(mid, MachineState::Crashed, at, source);
         let id = self.alloc_fault_id();
@@ -1849,6 +1914,187 @@ impl<C> Sim<C> {
         self.remove_machine_faults(mid, false, true, at, reason);
         self.set_machine_state(mid, MachineState::Running, at, reason);
         Ok(true)
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn begin_crash_async(
+        &mut self,
+        mid: usize,
+        at: MonoTime,
+        source: &str,
+    ) -> Result<(u64, bool), String> {
+        if self.machine_state[mid] == MachineState::Crashed {
+            return Err(format!(
+                "machine '{}' is already crashed",
+                self.topo.machines[mid].name
+            ));
+        }
+        if self.machine_state[mid] != MachineState::Crashing {
+            let old_epoch = self.machine_epoch[mid];
+            self.machine_epoch[mid] += 1;
+            self.set_machine_state(mid, MachineState::Crashing, at, source);
+            self.teardown_gen[mid] = Some(old_epoch);
+            self.teardown_cgroup_done[mid] = false;
+        }
+        let old_gen = self.teardown_gen[mid]
+            .unwrap_or_else(|| self.machine_epoch[mid].saturating_sub(1));
+        Ok((old_gen, self.teardown_cgroup_done[mid]))
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn mark_crash_cgroup_done(&mut self, mid: usize) {
+        self.teardown_cgroup_done[mid] = true;
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn commit_crash_async(
+        &mut self,
+        mid: usize,
+        at: MonoTime,
+        duration_ns: Option<u64>,
+        source: &str,
+    ) -> FaultApplyResult {
+        let expires_at = duration_ns.map(|d| MonoTime(at.0.saturating_add(d)));
+        self.teardown_gen[mid] = None;
+        self.teardown_cgroup_done[mid] = false;
+        self.remove_machine_faults(mid, true, false, at, source);
+        self.set_machine_state(mid, MachineState::Crashed, at, source);
+        let id = self.alloc_fault_id();
+        self.active_faults.push(ActiveFault {
+            id,
+            kind: ActiveFaultKind::Crash { mid },
+            created_at: at,
+            expires_at,
+        });
+        if let Some(exp) = expires_at {
+            self.push(SimEvent::FaultExpire { fault_id: id }, exp);
+        }
+        let mut data = json!({
+            "id": id,
+            "kind": "crash",
+            "source": source,
+            "changed": true,
+            "route_epoch": self.route_epoch,
+            "machine": self.topo.machines[mid].name,
+        });
+        if let Some(d) = duration_ns {
+            data["duration_ns"] = json!(d);
+        }
+        self.push_event("fault_applied", at, data);
+        FaultApplyResult {
+            id,
+            kind: "crash",
+            link_id: None,
+            link_ids: Vec::new(),
+            port_ids: Vec::new(),
+            machine_id: Some(mid),
+            changed: true,
+            route_epoch: self.route_epoch,
+            reconverge_in_ns: None,
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn commit_pause_async(
+        &mut self,
+        mid: usize,
+        at: MonoTime,
+        duration_ns: Option<u64>,
+        source: &str,
+        changed: bool,
+        reconciled: bool,
+    ) -> FaultApplyResult {
+        let expires_at = duration_ns.map(|d| MonoTime(at.0.saturating_add(d)));
+        if changed {
+            self.set_machine_state(mid, MachineState::Paused, at, source);
+        }
+        let id = self.alloc_fault_id();
+        self.active_faults.push(ActiveFault {
+            id,
+            kind: ActiveFaultKind::Pause { mid },
+            created_at: at,
+            expires_at,
+        });
+        if let Some(exp) = expires_at {
+            self.push(SimEvent::FaultExpire { fault_id: id }, exp);
+        }
+        let mut data = json!({
+            "id": id,
+            "kind": "pause",
+            "source": source,
+            "changed": changed,
+            "route_epoch": self.route_epoch,
+            "machine": self.topo.machines[mid].name,
+        });
+        if reconciled {
+            data["reconciled"] = json!(true);
+        }
+        if let Some(d) = duration_ns {
+            data["duration_ns"] = json!(d);
+        }
+        self.push_event("fault_applied", at, data);
+        FaultApplyResult {
+            id,
+            kind: "pause",
+            link_id: None,
+            link_ids: Vec::new(),
+            port_ids: Vec::new(),
+            machine_id: Some(mid),
+            changed,
+            route_epoch: self.route_epoch,
+            reconverge_in_ns: None,
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn commit_resume_async(&mut self, mid: usize, at: MonoTime, reason: &str) {
+        self.remove_machine_faults(mid, true, false, at, reason);
+        self.set_machine_state(mid, MachineState::Running, at, reason);
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn commit_restart_async(&mut self, mid: usize, at: MonoTime, reason: &str) {
+        self.remove_machine_faults(mid, false, true, at, reason);
+        self.set_machine_state(mid, MachineState::Running, at, reason);
+    }
+
+    /// If `fault_id` is an active Pause or Crash fault whose expiry requires a
+    /// blocking cgroup/netns operation (last Pause on a Paused machine or Crash
+    /// on a Crashed machine), returns `Some((mid, is_crash))`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn peek_blocking_expire(&self, fault_id: u64) -> Option<(usize, bool)> {
+        let f = self.active_faults.iter().find(|f| f.id == fault_id)?;
+        match f.kind {
+            ActiveFaultKind::Pause { mid } => {
+                let other_pauses = self.active_faults.iter().any(|o| {
+                    o.id != fault_id && matches!(o.kind, ActiveFaultKind::Pause { mid: m } if m == mid)
+                });
+                if !other_pauses && self.machine_state[mid] == MachineState::Paused {
+                    Some((mid, false))
+                } else {
+                    None
+                }
+            }
+            ActiveFaultKind::Crash { mid } => {
+                if self.machine_state[mid] == MachineState::Crashed {
+                    Some((mid, true))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn clear_expire_retry(&mut self, fault_id: u64) {
+        self.fault_expiry_retries.remove(&fault_id);
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn record_expire_failure_async(&mut self, fault_id: u64, at: MonoTime, err: &str) {
+        self.fault_expiry_errors += 1;
+        self.handle_fault_expire_failure(fault_id, at, err);
     }
 
     fn remove_machine_faults(
@@ -2239,7 +2485,11 @@ impl<C> Sim<C> {
             }
         }
 
-        let reconverge_in_ns = if route_changed { Some(self.topo.reconverge_ns) } else { None };
+        let reconverge_in_ns = if route_changed {
+            self.reconverge_deadline.map(|dl| dl.0.saturating_sub(at.0))
+        } else {
+            None
+        };
         Ok(FaultClearResult {
             cleared,
             failed,
@@ -2429,6 +2679,7 @@ impl<C> Sim<C> {
             LossModel::Bernoulli(p) => 1.0 - p,
             _ => 1.0,
         };
+        let mut any_loss_fault = false;
         let mut ge_model = match base.loss {
             m @ LossModel::GilbertElliott { .. } => Some(m),
             _ => None,
@@ -2493,8 +2744,14 @@ impl<C> Sim<C> {
                     if ports.contains(&pid) {
                         match *model {
                             LossModel::None => {}
-                            LossModel::Bernoulli(p) => bernoulli_survive *= 1.0 - p,
-                            m @ LossModel::GilbertElliott { .. } => ge_model = Some(m),
+                            LossModel::Bernoulli(p) => {
+                                any_loss_fault = true;
+                                bernoulli_survive *= 1.0 - p;
+                            }
+                            m @ LossModel::GilbertElliott { .. } => {
+                                any_loss_fault = true;
+                                ge_model = Some(m);
+                            }
                         }
                     }
                 }
@@ -2526,7 +2783,9 @@ impl<C> Sim<C> {
             eff.bw_bps = Some(bw);
         }
 
-        eff.loss = if let Some(LossModel::GilbertElliott { p_bad, p_good, loss_bad, loss_good }) =
+        eff.loss = if !any_loss_fault {
+            base.loss
+        } else if let Some(LossModel::GilbertElliott { p_bad, p_good, loss_bad, loss_good }) =
             ge_model
         {
             LossModel::GilbertElliott {
@@ -2548,21 +2807,26 @@ impl<C> Sim<C> {
     }
 
     fn schedule_reconverge(&mut self, at: MonoTime) {
-        if self.reconverge_pending() {
-            self.note_stale_timers(1);
-        }
         self.route_epoch += 1;
-        let reconv_at = MonoTime(at.0.saturating_add(self.topo.reconverge_ns));
-        self.push(SimEvent::Reconverge { route_epoch: self.route_epoch }, reconv_at);
-    }
-
-    fn apply_reconverge(&mut self, ev_epoch: u64, at: MonoTime) {
-        if ev_epoch != self.route_epoch {
+        // Bounded leading-edge reconvergence: if a reconverge timer is already pending,
+        // coalesce into its existing deadline rather than postponing indefinitely so rapid
+        // link flapping cannot starve route convergence for unrelated link changes.
+        if self.reconverge_deadline.is_some() {
             self.reconverge_superseded += 1;
             return;
         }
+        let reconv_at = MonoTime(at.0.saturating_add(self.topo.reconverge_ns));
+        self.reconverge_deadline = Some(reconv_at);
+        self.push(SimEvent::Reconverge { route_epoch: self.route_epoch }, reconv_at);
+    }
+
+    fn apply_reconverge(&mut self, _ev_epoch: u64, at: MonoTime) {
+        self.reconverge_deadline = None;
+        if self.applied_route_epoch == self.route_epoch {
+            return;
+        }
         self.routes = route::compute(&self.topo.nodes, &self.topo.ports, &self.dests, &self.port_route_down);
-        self.applied_route_epoch = ev_epoch;
+        self.applied_route_epoch = self.route_epoch;
         self.route_version += 1;
         self.reconverge_applied += 1;
         self.push_event(
@@ -2853,8 +3117,11 @@ impl<C> Sim<C> {
             }
             NodeKind::Switch(sid) => {
                 if let Some((pid, _)) = port_check {
+                    let plen = pkt.len() as u64;
+                    self.ports[pid].stats.tx_pkts += 1;
+                    self.ports[pid].stats.tx_bytes += plen;
                     self.ports[pid].stats.delivered_pkts += 1;
-                    self.ports[pid].stats.delivered_bytes += pkt.len() as u64;
+                    self.ports[pid].stats.delivered_bytes += plen;
                 }
                 self.switch_stats[sid].rx_pkts += 1;
                 let Ok(meta) = parse_ipv4(&pkt) else {
@@ -2962,6 +3229,8 @@ impl<C> Sim<C> {
                 let pid = select_ecmp_hop(self.switch_salts[sid], key, hops);
                 let next_node = self.ports[pid].dst_node;
                 let hop_check = self.hop_check_for(next_node);
+                self.ports[pid].stats.rx_pkts += 1;
+                self.ports[pid].stats.rx_bytes += pkt.len() as u64;
                 match self.ports[pid].enqueue(
                     &mut pkt,
                     at,
@@ -2984,8 +3253,11 @@ impl<C> Sim<C> {
             }
             NodeKind::Gateway(gwid) => {
                 if let Some((pid, _)) = port_check {
+                    let plen = pkt.len() as u64;
+                    self.ports[pid].stats.tx_pkts += 1;
+                    self.ports[pid].stats.tx_bytes += plen;
                     self.ports[pid].stats.delivered_pkts += 1;
-                    self.ports[pid].stats.delivered_bytes += pkt.len() as u64;
+                    self.ports[pid].stats.delivered_bytes += plen;
                 }
                 self.gateway_stats[gwid].rx_pkts += 1;
                 let Ok(meta) = parse_ipv4(&pkt) else {
@@ -3108,6 +3380,8 @@ impl<C> Sim<C> {
             }
         };
 
+        self.ports[out_port].stats.rx_pkts += 1;
+        self.ports[out_port].stats.rx_bytes += pkt.len() as u64;
         if self.inflight_bytes + pkt.len() as u64 > self.max_inflight_bytes
             || self.inflight_pkts >= self.topo.limits.max_inflight_pkts
         {
@@ -3162,6 +3436,8 @@ impl<C> Sim<C> {
         let infra_ip = self.topo.switches[sid].infra_ip;
         let dst_check = self.dst_check_for(meta.dst);
         let hop_check = self.hop_check_for(next_node);
+        self.ports[pid].stats.rx_pkts += 1;
+        self.ports[pid].stats.rx_bytes += pkt.len() as u64;
         if let EnqueueOutcome::Deliver { arrive, epoch, dup } =
             self.ports[pid].enqueue(&mut pkt, at, &self.topo.broadcast_ips, infra_ip, &mut self.icmp_id)
         {
@@ -5765,5 +6041,165 @@ between = ["sw2", "gw"]
         }
         assert_eq!(stale_delivered, 0);
         assert_eq!(sim.machine_stats[0].drop_crashed, 1);
+    }
+
+    #[test]
+    fn switch_transit_counts_rx_and_tx_on_every_port_a4() {
+        let toml = r#"
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.0.1/24"
+[[node]]
+name = "b"
+kind = "machine"
+ip = "10.0.0.2/24"
+[[node]]
+name = "sw1"
+kind = "switch"
+[[node]]
+name = "sw2"
+kind = "switch"
+[[link]]
+between = ["a", "sw1"]
+[[link]]
+between = ["sw1", "sw2"]
+[[link]]
+between = ["sw2", "b"]
+"#;
+        let topo = Topology::parse_str("a4.toml", toml).unwrap();
+        let mut sim: Sim<()> = Sim::new(topo, 64 * 1024 * 1024);
+        let a_ip = sim.topo.machines[0].primary_ip();
+        let b_ip = sim.topo.machines[1].primary_ip();
+        for i in 0..5u64 {
+            let p = make_udp(a_ip, b_ip, 64, b"hello");
+            sim.enqueue_ingress(0, 0, p, MonoTime(1_000 + i * 10_000));
+        }
+        let mut delivered = 0;
+        while let Some(item) = sim.pop_event() {
+            if let StepOutcome::DeliverTun { mid, pkt, kind, .. } =
+                sim.process_item_with_ops(item, &mut NoopLifecycleOps)
+            {
+                assert_eq!(mid, 1);
+                sim.record_tun_write(mid, kind, WriteOutcome::Ok(pkt.len()));
+                delivered += 1;
+            }
+        }
+        assert_eq!(delivered, 5);
+        for pname in ["a->sw1", "sw1->sw2", "sw2->b"] {
+            let port = sim.ports.iter().find(|p| p.name == pname).unwrap();
+            assert_eq!(port.stats.rx_pkts, 5, "{pname} rx_pkts");
+            assert_eq!(port.stats.tx_pkts, 5, "{pname} tx_pkts");
+            assert!(port.stats.rx_bytes > 0 && port.stats.tx_bytes > 0, "{pname} bytes");
+        }
+    }
+
+    #[test]
+    fn fast_flap_does_not_starve_reconverge_a6() {
+        let toml = r#"
+reconverge = "50ms"
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.0.1/24"
+[[node]]
+name = "b"
+kind = "machine"
+ip = "10.0.0.2/24"
+[[node]]
+name = "s1"
+kind = "switch"
+[[node]]
+name = "s2"
+kind = "switch"
+[[node]]
+name = "s3"
+kind = "switch"
+[[link]]
+between = ["a", "s1"]
+[[link]]
+between = ["b", "s2"]
+[[link]]
+between = ["s1", "s2"]
+cost = 1
+[[link]]
+between = ["s1", "s3"]
+cost = 10
+[[link]]
+between = ["s3", "s2"]
+cost = 10
+"#;
+        let topo = Topology::parse_str("a6.toml", toml).unwrap();
+        let mut sim: Sim<()> = Sim::new(topo, 64 * 1024 * 1024);
+        // Start a 20ms/20ms flap on s1<->s3 while bringing s1<->s2 permanently down.
+        sim.fault_apply_with_ops(
+            FaultSpec::Flap {
+                a: "s1".into(),
+                b: "s3".into(),
+                index: None,
+                up_ns: 20_000_000,
+                down_ns: 20_000_000,
+            },
+            Some(500_000_000),
+            MonoTime(0),
+            &mut NoopLifecycleOps,
+        )
+        .unwrap();
+        sim.fault_apply_with_ops(
+            FaultSpec::Down { a: "s1".into(), b: "s2".into(), index: None },
+            None,
+            MonoTime(10_000_000),
+            &mut NoopLifecycleOps,
+        )
+        .unwrap();
+        // Run sim up to 300ms while flap is STILL active.
+        while let Some(top) = sim.heap.peek() {
+            if top.at.0 > 300_000_000 {
+                break;
+            }
+            let item = sim.pop_event().unwrap();
+            let _ = sim.process_item_with_ops(item, &mut NoopLifecycleOps);
+        }
+        assert!(
+            sim.reconverge_applied >= 3,
+            "reconverge must fire within 50ms despite 20ms flap, got {}",
+            sim.reconverge_applied
+        );
+    }
+
+    #[test]
+    fn base_bernoulli_loss_exact_after_unrelated_fault() {
+        let toml = r#"
+[[node]]
+name = "a"
+kind = "machine"
+ip = "10.0.0.1/24"
+[[node]]
+name = "b"
+kind = "machine"
+ip = "10.0.0.2/24"
+[[link]]
+between = ["a", "b"]
+loss = 0.1
+"#;
+        let topo = Topology::parse_str("loss.toml", toml).unwrap();
+        let mut sim: Sim<()> = Sim::new(topo, 64 * 1024 * 1024);
+        let r = sim
+            .fault_apply_with_ops(
+                FaultSpec::Delay {
+                    a: "a".into(),
+                    b: "b".into(),
+                    index: None,
+                    dir: crate::topo::LinkDir::Both,
+                    add_ns: 5_000_000,
+                },
+                None,
+                MonoTime(0),
+                &mut NoopLifecycleOps,
+            )
+            .unwrap();
+        assert_eq!(sim.ports[0].cfg().loss, crate::port::LossModel::Bernoulli(0.1));
+        sim.fault_clear_with_ops(Some(r.id), MonoTime(10), &mut NoopLifecycleOps).unwrap();
+        assert_eq!(sim.ports[0].cfg().loss, crate::port::LossModel::Bernoulli(0.1));
     }
 }

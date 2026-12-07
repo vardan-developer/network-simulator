@@ -35,7 +35,7 @@ env = { APP_ENV = "sim" }
 restart = "always"            # "never" | "on-failure" | "always"
 restart_delay = "250ms"
 start_after = "0s"
-ready_tcp = 8080              # or ready_http = "http://127.0.0.1:8080/health" or ready_exec = [...]
+ready_tcp = 8080              # wait until local TCP port 8080 is listening
 ready_timeout = "10s"
 ```
 
@@ -45,25 +45,25 @@ Every service moves through the exact serialized states reported by `netsim serv
 
 | State | Meaning |
 |---|---|
-| `starting` | Process is being launched inside the machine's namespaces (or waiting for `start_after`). |
+| `starting` | Process is being launched inside the machine's namespaces (or waiting for `start_after`), or running while waiting for its initial `ready_tcp` probe (`netsim_service_up` is `0` until `running`/`ready`). |
 | `running` | Process is alive and no readiness probe was configured. |
-| `unready` | Process is alive, has a readiness probe (`ready_tcp`, `ready_http`, or `ready_exec`), and the probe has not yet succeeded (or timed out). |
-| `ready` | Process is alive and its readiness probe succeeded. |
+| `unready` | Process is alive, has a `ready_tcp` probe, and timed out waiting for readiness or lost readiness after previously being `ready`. |
+| `ready` | Process is alive and its `ready_tcp` probe succeeded. |
 | `restarting` | Process exited and is waiting `restart_delay` before its next launch under `restart = "always"` or `"on-failure"`. |
 | `exited` | Process exited cleanly (exit code `0`) with `restart = "never"` or `"on-failure"`. |
 | `failed` | Process exited non-zero without restart, or its machine was crashed (`netsim fault crash`). |
 
 **Concrete walkthrough — watching a probe fail, recover, and restart:**
 
-1. Start the simulation (`netsim up examples/microservices_nat.toml`). `api` starts in `starting`, then moves to `unready` until `python3 -m http.server` binds TCP port `8080`.
-2. Once `ready_tcp = 8080` succeeds, `api` transitions to `ready` (`netsim_service_ready == 1`).
+1. Start the simulation (`netsim up examples/microservices_nat.toml`). `api` starts in `starting` until `python3 -m http.server` binds TCP port `8080` (moving to `unready` if `ready_timeout` elapses or the port later closes).
+2. Once `ready_tcp = 8080` succeeds, `api` transitions to `ready` (`netsim_service_up == 1`, `netsim_service_ready == 1`).
 3. Run `netsim services --sim ms-nat` and `netsim logs --sim ms-nat api --tail 20` to confirm state and inspect stdout/stderr.
 4. Trigger a machine crash and restart:
    ```bash
    netsim fault crash --sim ms-nat api
    netsim services --sim ms-nat        # shows api `failed` while machine is crashed
    netsim fault restart --sim ms-nat api
-   netsim services --sim ms-nat        # transitions starting -> unready -> ready with restarts incremented
+   netsim services --sim ms-nat        # boots fresh on the new machine epoch (starting -> ready)
    ```
 
 ### Service TOML Keys
@@ -75,15 +75,11 @@ Every service moves through the exact serialized states reported by `netsim serv
 | `cmd` | list of strings | required | Executable and arguments (non-empty; executed directly via `execvp`, no implicit shell). |
 | `env` | table of strings | `{}` | Extra environment variables merged into the process environment. |
 | `workdir` | string | inherited | Working directory inside the machine's mount namespace. |
-| `restart` | `"never"` \| `"on-failure"` \| `"always"` | `"never"` | Restart policy after process exit. |
+| `restart` | `"never"` \| `"on-failure"` \| `"always"` | `"never"` | Restart policy after process exit (a `fault restart` of the host machine always boots services fresh on the new machine epoch). |
 | `restart_delay` | duration | `"500ms"` | Delay before restarting an exited process. |
 | `start_after` | duration | `"0s"` | Initial startup delay after the machine comes up. |
 | `ready_tcp` | u16 | unset | Succeeds once a local listening TCP socket is present on the given port inside the machine. |
-| `ready_http` | URL string | unset | Succeeds once an HTTP `GET` inside the machine returns 2xx/3xx. |
-| `ready_exec` | list of strings | unset | Succeeds once the probe command exits `0` inside the machine. |
-| `ready_timeout` | duration | `"10s"` | Maximum time allowed for the readiness probe before remaining `unready`. |
-
-*(At most one of `ready_tcp`, `ready_http`, or `ready_exec` may be configured per service.)*
+| `ready_timeout` | duration | `"10s"` | Maximum time allowed for `ready_tcp` before transitioning to `unready`. |
 
 ---
 
@@ -105,7 +101,7 @@ Every line shares one envelope: `seq` (strictly monotonic `u64`), `ts_wall_ns`, 
 {"seq":2,"ts_wall_ns":1765000000420000000,"ts_mono_ns":420000000,"sim":"ms-nat","run_id":"3a91c0de","event":"service_state","data":{"service":"api","machine":"api","state":"ready","pid":48120,"restarts":0,"exit_code":null,"ready":true}}
 ```
 
-Other emitted event names include `sim_up`, `sim_down`, `fault_cleared`, `fault_expired`, `machine_paused`, `machine_resumed`, `machine_crashed`, `machine_restarted`, `scenario_started`, `scenario_cleared`, `pcap_started`, and `pcap_stopped`.
+Other emitted event names include `sim_up`, `sim_down`, `fault_cleared` (with `"reason": "expired"` on `--duration` expiry), `fault_expire_failed`, `machine_state` (covers `running`, `paused`, `crashing`, `crashed`), `reconverge_applied`, `scenario_started`, `scenario_step`, `scenario_cleared`, `pcap_started`, `pcap_stopped`, and `lifecycle_error`.
 
 ---
 
@@ -131,7 +127,7 @@ curl -fsS http://127.0.0.1:7700/metrics | head -n 40
 | `netsim_port_down` | gauge | `sim`, `port`, `src`, `dst` | `1` when port is administratively down/isolated, else `0`. |
 | `netsim_port_rx_packets_total`, `netsim_port_rx_bytes_total`, `netsim_port_tx_packets_total`, `netsim_port_tx_bytes_total` | counter | `sim`, `port`, `src`, `dst` | Per-direction packet and byte counters. |
 | `netsim_port_backlog_bytes`, `netsim_port_buffer_bytes` | gauge | `sim`, `port`, `src`, `dst` | Current queue occupancy and configured buffer limit. |
-| `netsim_port_drops_total` | counter | `sim`, `port`, `src`, `dst`, `reason` | Drops broken down by `queue`, `loss`, `mtu`, `blackhole`, `down`, `partition`, `overload`, `host`. |
+| `netsim_port_drops_total` | counter | `sim`, `port`, `src`, `dst`, `reason` | Drops broken down by `queue`, `loss`, `mtu` (including PMTUD blackhole drops), `frag`, `down`, `overload`, `no_route`, `host`, `short_write`, `malformed`. (Partition and crashed-machine drops are reported per machine in `netsim stats`.) |
 | `netsim_port_ecn_marked_total`, `netsim_port_corrupted_total`, `netsim_port_duplicated_total`, `netsim_port_reordered_total` | counter | `sim`, `port`, `src`, `dst` | Impairment event counters (`duplicated` counts copy attempts). |
 | `netsim_machine_up`, `netsim_machine_state` | gauge | `sim`, `machine` (+ `state`) | Machine up flag and one-hot state (`running`/`paused`/`crashed`). |
 | `netsim_machine_rx_packets_total`, `netsim_machine_rx_bytes_total`, `netsim_machine_tx_packets_total`, `netsim_machine_tx_bytes_total` | counter | `sim`, `machine` | Per-machine aggregate NIC counters. |

@@ -24,7 +24,7 @@ struct Cli {
 enum Cmd {
     /// Start a simulation in the foreground (Ctrl-C stops it).
     Up {
-        /// Optional TOML topology file; omit for the 2-machine M1/M2 mode.
+        /// Optional TOML topology file; omit for the 2-machine a/b mode.
         #[arg(value_name = "topo.toml")]
         topo: Option<PathBuf>,
         #[arg(long, value_name = "dur")]
@@ -59,6 +59,7 @@ enum Cmd {
         ge_loss_bad: Option<String>,
         #[arg(long, value_name = "prob", allow_hyphen_values = true)]
         ge_loss_good: Option<String>,
+        /// PMTUD blackhole: silently drop oversized DF packets without sending ICMP Frag Needed.
         #[arg(long)]
         blackhole: bool,
         #[arg(long, value_name = "u64")]

@@ -139,9 +139,17 @@ enum RawCtrlReq {
     Services {},
 }
 
+pub(crate) struct StatsCgroupTarget {
+    pub machine: String,
+    pub gen_dir: PathBuf,
+    pub read_cpu: bool,
+    pub read_memory: bool,
+}
+
 pub(crate) struct CtrlRsp {
     pub line: String,
     pub fds: Vec<OwnedFd>,
+    pub stats_enrich: Option<(Value, Vec<StatsCgroupTarget>)>,
 }
 
 impl CtrlRsp {
@@ -149,17 +157,31 @@ impl CtrlRsp {
         CtrlRsp {
             line: format!("{}\n", serde_json::to_string(v).unwrap()),
             fds: Vec::new(),
+            stats_enrich: None,
         }
     }
 
     pub(crate) fn err(msg: impl Into<String>) -> Self {
-        CtrlRsp { line: err_line(&msg.into()), fds: Vec::new() }
+        CtrlRsp {
+            line: err_line(&msg.into()),
+            fds: Vec::new(),
+            stats_enrich: None,
+        }
     }
 
     pub(crate) fn fds(v: Value, fds: Vec<OwnedFd>) -> Self {
         CtrlRsp {
             line: format!("{}\n", serde_json::to_string(&v).unwrap()),
             fds,
+            stats_enrich: None,
+        }
+    }
+
+    pub(crate) fn stats(stats: Value, targets: Vec<StatsCgroupTarget>) -> Self {
+        CtrlRsp {
+            line: String::new(),
+            fds: Vec::new(),
+            stats_enrich: Some((stats, targets)),
         }
     }
 }
@@ -169,7 +191,7 @@ const RSP_DEADLINE: Duration = Duration::from_secs(2);
 const PCAP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(15);
-const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1000);
 const PROBE_MAX_LINE: usize = 4096;
 const MAX_REQ_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
@@ -496,7 +518,7 @@ async fn handle_unix_client(
             bad_async(&stream, &mut shutdown_rx, "cannot wake the engine").await;
             return;
         }
-        let rsp = tokio::select! {
+        let mut rsp = tokio::select! {
             biased;
             _ = shutdown_rx.changed() => {
                 bad_async(&stream, &mut shutdown_rx, "sim is shutting down").await;
@@ -510,6 +532,45 @@ async fn handle_unix_client(
                 }
             }
         };
+        if let Some((mut stats, targets)) = rsp.stats_enrich.take() {
+            if !targets.is_empty() {
+                let readings = tokio::task::spawn_blocking(move || {
+                    targets
+                        .into_iter()
+                        .map(|t| {
+                            let cpu = if t.read_cpu {
+                                crate::ns::cgroup_read_cpu_usage_usec(&t.gen_dir)
+                            } else {
+                                None
+                            };
+                            let mem = if t.read_memory {
+                                crate::ns::cgroup_read_memory_current(&t.gen_dir)
+                            } else {
+                                None
+                            };
+                            (t.machine, cpu, mem)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default();
+                if let Some(machines_obj) = stats.get_mut("machines").and_then(|v| v.as_object_mut())
+                {
+                    for (name, cpu, mem) in readings {
+                        if let Some(m) =
+                            machines_obj.get_mut(&name).and_then(|v| v.as_object_mut())
+                        {
+                            m.insert("cpu_usage_usec".into(), json!(cpu));
+                            m.insert("memory_current_bytes".into(), json!(mem));
+                        }
+                    }
+                }
+            }
+            rsp.line = format!(
+                "{}\n",
+                serde_json::to_string(&json!({ "ok": true, "stats": stats })).unwrap()
+            );
+        }
         if let Some(m) = begin_machine {
             if rsp.line.contains("\"ok\":true") {
                 pending_machine = Some(m);
@@ -990,6 +1051,19 @@ fn discover_live_sims() -> Vec<SimInfo> {
     live
 }
 
+fn write_stdout_line(s: &str) -> Res<bool> {
+    let mut out = std::io::stdout().lock();
+    match out
+        .write_all(s.as_bytes())
+        .and_then(|_| out.write_all(b"\n"))
+        .and_then(|_| out.flush())
+    {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(format!("stdout: {e}")),
+    }
+}
+
 fn resolve_sim(sim: Option<&str>) -> Res<String> {
     if let Some(s) = sim {
         if !valid_sim(s) {
@@ -1000,9 +1074,6 @@ fn resolve_sim(sim: Option<&str>) -> Res<String> {
         return Ok(s.to_string());
     }
     let live = discover_live_sims();
-    if live.iter().any(|s| s.sim == "default") {
-        return Ok("default".to_string());
-    }
     if live.len() == 1 {
         return Ok(live[0].sim.clone());
     }
@@ -1019,23 +1090,31 @@ fn resolve_sim(sim: Option<&str>) -> Res<String> {
 pub fn ls_client() -> Res<()> {
     let live = discover_live_sims();
     if live.is_empty() {
-        println!("no running sims");
+        let _ = write_stdout_line("no running sims")?;
     } else {
         for s in live {
             let gui = s.gui_url.as_deref().unwrap_or("disabled");
-            if s.gui_url.is_none() {
+            let line = if s.gui_url.is_none() {
                 if let Some(ref murl) = s.metrics_url {
-                    println!(
+                    format!(
                         "{}\trun_id={}\tmachines={}\tswitches={}\tlinks={}\tgui={}\tmetrics={}",
                         s.sim, s.run_id, s.machines, s.switches, s.links, gui, murl
-                    );
-                    continue;
+                    )
+                } else {
+                    format!(
+                        "{}\trun_id={}\tmachines={}\tswitches={}\tlinks={}\tgui={}",
+                        s.sim, s.run_id, s.machines, s.switches, s.links, gui
+                    )
                 }
+            } else {
+                format!(
+                    "{}\trun_id={}\tmachines={}\tswitches={}\tlinks={}\tgui={}",
+                    s.sim, s.run_id, s.machines, s.switches, s.links, gui
+                )
+            };
+            if !write_stdout_line(&line)? {
+                return Ok(());
             }
-            println!(
-                "{}\trun_id={}\tmachines={}\tswitches={}\tlinks={}\tgui={}",
-                s.sim, s.run_id, s.machines, s.switches, s.links, gui
-            );
         }
     }
     Ok(())
@@ -1050,6 +1129,8 @@ fn setup_client_sigfd() -> Res<OwnedFd> {
         libc::sigemptyset(&mut mask);
         libc::sigaddset(&mut mask, libc::SIGINT);
         libc::sigaddset(&mut mask, libc::SIGTERM);
+        libc::sigaddset(&mut mask, libc::SIGHUP);
+        libc::sigaddset(&mut mask, libc::SIGQUIT);
         libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut());
     }
     let sig_fd = unsafe { libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC) };
@@ -1062,15 +1143,32 @@ fn setup_client_sigfd() -> Res<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(sig_fd) })
 }
 
-fn connect(sim: &str) -> Res<OwnedFd> {
+enum ConnectErr {
+    Unavailable(String),
+    Other(String),
+}
+
+impl ConnectErr {
+    fn into_msg(self) -> String {
+        match self {
+            ConnectErr::Unavailable(s) | ConnectErr::Other(s) => s,
+        }
+    }
+}
+
+fn connect_detailed(sim: &str) -> Result<OwnedFd, ConnectErr> {
     let path = format!("{}/control.sock", run_dir_of(sim));
-    let p = CString::new(path.clone()).map_err(|_| format!("bad socket path {path}"))?;
+    let p = CString::new(path.clone())
+        .map_err(|_| ConnectErr::Other(format!("bad socket path {path}")))?;
     if p.as_bytes().len() >= 108 {
-        return Err(format!("socket path {path} is too long"));
+        return Err(ConnectErr::Other(format!("socket path {path} is too long")));
     }
     let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
-        return Err(format!("socket: {}", io_err(&Error::last_os_error())));
+        return Err(ConnectErr::Other(format!(
+            "socket: {}",
+            io_err(&Error::last_os_error())
+        )));
     }
     let sock = unsafe { OwnedFd::from_raw_fd(fd) };
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
@@ -1091,12 +1189,23 @@ fn connect(sim: &str) -> Res<OwnedFd> {
     };
     if rc != 0 {
         let e = Error::last_os_error();
-        return Err(format!(
+        let msg = format!(
             "cannot reach {path}: {} (is `netsim up --sim {sim}` running?)",
             io_err(&e)
-        ));
+        );
+        if matches!(
+            e.kind(),
+            ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+        ) {
+            return Err(ConnectErr::Unavailable(msg));
+        }
+        return Err(ConnectErr::Other(msg));
     }
     Ok(sock)
+}
+
+fn connect(sim: &str) -> Res<OwnedFd> {
+    connect_detailed(sim).map_err(ConnectErr::into_msg)
 }
 
 fn send_cmd(fd: i32, v: &Value) -> Res<()> {
@@ -1201,10 +1310,7 @@ fn run_simple_cmd(sim: Option<&str>, req: &Value) -> Res<Value> {
 
 pub fn stats_client(sim: Option<&str>, reset: bool) -> Res<()> {
     let v = run_simple_cmd(sim, &json!({ "cmd": "stats", "reset": reset }))?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(v.get("stats").unwrap_or(&v)).unwrap()
-    );
+    let _ = write_stdout_line(&serde_json::to_string_pretty(v.get("stats").unwrap_or(&v)).unwrap())?;
     Ok(())
 }
 
@@ -1222,17 +1328,35 @@ pub fn stats_watch_client(
 
     let mut frame_idx = 0usize;
     loop {
-        let v = match connect(&sim).and_then(|sock| {
-            send_cmd(sock.as_raw_fd(), &json!({ "cmd": "stats", "reset": false }))?;
-            let (v, fds) = read_frame(sock.as_raw_fd())?;
-            if !fds.is_empty() {
-                return Err(format!("unexpected {} fds in reply", fds.len()));
+        let fetched: Result<Value, (bool, String)> = match connect_detailed(&sim) {
+            Err(ConnectErr::Unavailable(msg)) => Err((true, msg)),
+            Err(ConnectErr::Other(msg)) => Err((false, msg)),
+            Ok(sock) => {
+                if let Err(e) = send_cmd(sock.as_raw_fd(), &json!({ "cmd": "stats", "reset": false })) {
+                    let is_stop = e.contains("Broken pipe") || e.contains("Connection reset");
+                    Err((is_stop, e))
+                } else {
+                    match read_frame(sock.as_raw_fd()) {
+                        Ok((v, fds)) => {
+                            if !fds.is_empty() {
+                                Err((false, format!("unexpected {} fds in reply", fds.len())))
+                            } else {
+                                Ok(v)
+                            }
+                        }
+                        Err(e) => {
+                            let is_stop = e == "sim closed the connection"
+                                || e.contains("Connection reset");
+                            Err((is_stop, e))
+                        }
+                    }
+                }
             }
-            Ok(v)
-        }) {
+        };
+        let v = match fetched {
             Ok(v) => v,
-            Err(e) => {
-                if frame_idx == 0 {
+            Err((is_stop, e)) => {
+                if frame_idx == 0 || !is_stop {
                     return Err(e);
                 }
                 eprintln!("netsim: sim '{sim}' stopped");
@@ -1523,7 +1647,7 @@ pub fn fault_down_client(
         sim,
         &json!({ "cmd": "fault_down", "a": a, "b": b, "index": index, "duration_ns": duration_ns }),
     )?;
-    println!("{}", serde_json::to_string(&v).unwrap());
+    let _ = write_stdout_line(&serde_json::to_string(&v).unwrap())?;
     Ok(())
 }
 
@@ -1536,51 +1660,51 @@ pub fn fault_apply_client(
         sim,
         &json!({ "cmd": "fault_apply", "spec": spec, "duration_ns": duration_ns }),
     )?;
-    println!("{}", serde_json::to_string(&v).unwrap());
+    let _ = write_stdout_line(&serde_json::to_string(&v).unwrap())?;
     Ok(())
 }
 
 pub fn fault_resume_client(sim: Option<&str>, machine: &str) -> Res<()> {
     let v = run_simple_cmd(sim, &json!({ "cmd": "fault_resume", "machine": machine }))?;
-    println!("{}", serde_json::to_string(&v).unwrap());
+    let _ = write_stdout_line(&serde_json::to_string(&v).unwrap())?;
     Ok(())
 }
 
 pub fn fault_restart_client(sim: Option<&str>, machine: &str) -> Res<()> {
     let v = run_simple_cmd(sim, &json!({ "cmd": "fault_restart", "machine": machine }))?;
-    println!("{}", serde_json::to_string(&v).unwrap());
+    let _ = write_stdout_line(&serde_json::to_string(&v).unwrap())?;
     Ok(())
 }
 
 pub fn fault_ls_client(sim: Option<&str>) -> Res<()> {
     let v = run_simple_cmd(sim, &json!({ "cmd": "fault_ls" }))?;
-    println!("{}", serde_json::to_string(&v).unwrap());
+    let _ = write_stdout_line(&serde_json::to_string(&v).unwrap())?;
     Ok(())
 }
 
 pub fn fault_clear_client(sim: Option<&str>, id: Option<u64>) -> Res<()> {
     let v = run_simple_cmd(sim, &json!({ "cmd": "fault_clear", "id": id }))?;
-    println!("{}", serde_json::to_string(&v).unwrap());
+    let _ = write_stdout_line(&serde_json::to_string(&v).unwrap())?;
     Ok(())
 }
 
 pub fn scenario_run_client(sim: Option<&str>, path: &Path) -> Res<()> {
     let events = parse_scenario_file(path)?;
     let v = run_simple_cmd(sim, &json!({ "cmd": "scenario_run", "events": events }))?;
-    println!("{}", serde_json::to_string(&v).unwrap());
+    let _ = write_stdout_line(&serde_json::to_string(&v).unwrap())?;
     Ok(())
 }
 
 pub fn scenario_clear_client(sim: Option<&str>) -> Res<()> {
     let v = run_simple_cmd(sim, &json!({ "cmd": "scenario_clear" }))?;
-    println!("{}", serde_json::to_string(&v).unwrap());
+    let _ = write_stdout_line(&serde_json::to_string(&v).unwrap())?;
     Ok(())
 }
 
 pub fn services_client(sim: Option<&str>, json_out: bool) -> Res<()> {
     let v = run_simple_cmd(sim, &json!({ "cmd": "services" }))?;
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&v).unwrap());
+        let _ = write_stdout_line(&serde_json::to_string_pretty(&v).unwrap())?;
         return Ok(());
     }
     let list = v
@@ -1588,7 +1712,7 @@ pub fn services_client(sim: Option<&str>, json_out: bool) -> Res<()> {
         .and_then(|s| s.as_array())
         .ok_or_else(|| "missing services array in reply".to_string())?;
     if list.is_empty() {
-        println!("no services configured");
+        let _ = write_stdout_line("no services configured")?;
         return Ok(());
     }
     let w_name = list
@@ -1603,10 +1727,12 @@ pub fn services_client(sim: Option<&str>, json_out: bool) -> Res<()> {
         .max()
         .unwrap_or(7)
         .max(7);
-    println!(
+    if !write_stdout_line(&format!(
         "{:<w_name$}  {:<w_mach$}  {:<10}  {:<5}  {:>7}  {:>8}  {:>5}  LOG",
         "NAME", "MACHINE", "STATE", "READY", "PID", "RESTARTS", "EXIT"
-    );
+    ))? {
+        return Ok(());
+    }
     for item in list {
         let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("?");
         let machine = item.get("machine").and_then(|x| x.as_str()).unwrap_or("?");
@@ -1622,10 +1748,12 @@ pub fn services_client(sim: Option<&str>, json_out: bool) -> Res<()> {
             .and_then(|x| x.as_i64())
             .map_or_else(|| "-".to_string(), |c| c.to_string());
         let log_path = item.get("log_path").and_then(|x| x.as_str()).unwrap_or("-");
-        println!(
+        if !write_stdout_line(&format!(
             "{name:<w_name$}  {machine:<w_mach$}  {state:<10}  {:<5}  {pid:>7}  {restarts:>8}  {exit_code:>5}  {log_path}",
             if ready { "true" } else { "false" }
-        );
+        ))? {
+            return Ok(());
+        }
     }
     Ok(())
 }
@@ -1837,6 +1965,22 @@ pub fn exec_client(
     }
 
     std::env::remove_var("NETSIM_EXEC_SCOPED");
+    // Reset Rust's default SIG_IGN on SIGPIPE and any blocked signals so the
+    // exec'd command sees clean POSIX default signal behavior (matches services).
+    unsafe {
+        for sig in [
+            libc::SIGPIPE,
+            libc::SIGINT,
+            libc::SIGTERM,
+            libc::SIGHUP,
+            libc::SIGQUIT,
+        ] {
+            libc::signal(sig, libc::SIG_DFL);
+        }
+        let mut empty: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut empty);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+    }
     let c: Vec<CString> = cmd
         .iter()
         .map(|s| CString::new(s.as_str()).unwrap_or_else(|_| CString::new("").unwrap()))

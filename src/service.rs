@@ -212,7 +212,11 @@ pub fn read_tail_lines_from_file(
         if read_total == 0 && buf.last() == Some(&b'\n') {
             saw_trailing_nl = true;
         }
-        let target_nl = if saw_trailing_nl { tail_lines + 1 } else { tail_lines };
+        let target_nl = if saw_trailing_nl {
+            tail_lines.saturating_add(1)
+        } else {
+            tail_lines
+        };
         for &b in buf.iter().rev() {
             if b == b'\n' {
                 newline_count += 1;
@@ -233,7 +237,7 @@ pub fn read_tail_lines_from_file(
 
     let mut seen = 0usize;
     let target_nl = if combined.last() == Some(&b'\n') {
-        tail_lines + 1
+        tail_lines.saturating_add(1)
     } else {
         tail_lines
     };
@@ -672,9 +676,8 @@ pub mod linux {
         let begin_stop = |stopping_deadline: &mut Option<Instant>| {
             if stopping_deadline.is_none() {
                 *stopping_deadline = Some(Instant::now() + SHUTDOWN_GRACE);
-                // Signal payload group AND all processes in this PID namespace except PID 1.
+                // Signal all processes in this PID namespace except PID 1 (covers payload and any setsid() children once).
                 unsafe {
-                    libc::kill(-pay_pid, libc::SIGTERM);
                     libc::kill(-1, libc::SIGTERM);
                 }
             }
@@ -896,6 +899,7 @@ pub mod linux {
             );
         }
 
+        let helper_pid = unsafe { libc::getpid() };
         let init_outer_pid = unsafe { libc::fork() };
         if init_outer_pid < 0 {
             fail_helper(
@@ -904,7 +908,16 @@ pub mod linux {
             );
         }
         if init_outer_pid == 0 {
-            unsafe { libc::close(fd) };
+            unsafe {
+                // Ensure PID 1 dies immediately (kernel-killing the whole PID namespace) if the
+                // outer helper / netsim engine is terminated with SIGKILL.
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                if libc::getppid() != helper_pid && libc::getppid() != 0 {
+                    // Inside a new PID namespace getppid() is 0; if parent already died before prctl,
+                    // init_ctrl EOF check in run_pidns_init catches it immediately.
+                }
+                libc::close(fd);
+            }
             run_pidns_init(payload, mnt_fd, init_ctrl, pay_cred);
         }
 
@@ -1127,6 +1140,9 @@ pub mod linux {
         log_path: PathBuf,
         ever_launched: bool,
         has_attempted_launch: bool,
+        last_launched_epoch: Option<u64>,
+        log_initialized: bool,
+        last_transient_err: Option<String>,
         phase: Phase,
     }
 
@@ -1165,11 +1181,20 @@ pub mod linux {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    fn open_service_log_fd(services_dir_fd: i32, name: &str, log_path: &Path) -> Res<OwnedFd> {
+    fn open_service_log_fd(
+        services_dir_fd: i32,
+        name: &str,
+        log_path: &Path,
+        truncate: bool,
+    ) -> Res<OwnedFd> {
         let fname = format!("{name}.log");
         let c =
             CString::new(fname.as_str()).map_err(|_| format!("invalid service log name {fname}"))?;
-        let flags = libc::O_CREAT | libc::O_APPEND | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let mut flags =
+            libc::O_CREAT | libc::O_APPEND | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        if truncate {
+            flags |= libc::O_TRUNC;
+        }
         let fd = unsafe { libc::openat(services_dir_fd, c.as_ptr(), flags, 0o600 as libc::c_int) };
         if fd < 0 {
             return Err(format!(
@@ -1437,6 +1462,9 @@ pub mod linux {
                     log_path,
                     ever_launched: false,
                     has_attempted_launch: false,
+                    last_launched_epoch: None,
+                    log_initialized: false,
+                    last_transient_err: None,
                     phase,
                 }
             })
@@ -1458,7 +1486,7 @@ pub mod linux {
                 if let Phase::Launching { chan, deadline, .. } = &mut svc.phase {
                     match chan {
                         LaunchChannel::Direct {
-                            sup_sock, err_buf, ..
+                            sup_sock, err_buf, wait_pid, ..
                         } => {
                             let mut got_eof = false;
                             let mut io_err_msg = None;
@@ -1482,7 +1510,19 @@ pub mod linux {
                                 }
                             }
                             if got_eof && err_buf.is_empty() {
-                                transition = Some(Ok(()));
+                                // Verify helper did not die from a signal before execvp closed sup_sock.
+                                match reap_nonblock(*wait_pid) {
+                                    ReapStatus::Running => transition = Some(Ok(())),
+                                    ReapStatus::Exited(code) => {
+                                        transition = Some(Err(format!(
+                                            "service helper exited before exec (code {code})"
+                                        )));
+                                    }
+                                    ReapStatus::NoChild | ReapStatus::Err(_) => {
+                                        transition =
+                                            Some(Err("service helper vanished before exec".into()));
+                                    }
+                                }
                             } else if !err_buf.is_empty()
                                 && (got_eof || err_buf.starts_with(b"ERR:"))
                             {
@@ -1976,6 +2016,17 @@ pub mod linux {
                 if wake.is_shutdown() {
                     break;
                 }
+                if matches!(svc.phase, Phase::Done) {
+                    if let Some(w) = watch_snapshot.get(svc.spec.machine_id) {
+                        if w.state == MachineState::Running
+                            && svc.last_launched_epoch.is_some_and(|e| w.epoch > e)
+                        {
+                            // Machine rebooted into a new epoch after crash/restart: start service fresh.
+                            svc.ever_launched = false;
+                            svc.phase = Phase::WaitingMachine;
+                        }
+                    }
+                }
                 match svc.phase {
                     Phase::WaitingStart { at } | Phase::WaitingRestart { at } if now >= at => {
                         svc.phase = Phase::WaitingMachine;
@@ -2018,6 +2069,8 @@ pub mod linux {
                     }) => {
                         in_flight_launches += 1;
                         let is_restart = svc.has_attempted_launch;
+                        svc.last_launched_epoch = Some(epoch);
+                        svc.last_transient_err = None;
                         let init_pub_pid = match &chan {
                             LaunchChannel::Direct { wait_pid, .. } => Some(*wait_pid as u32),
                             LaunchChannel::PidNs { .. } => None,
@@ -2038,7 +2091,14 @@ pub mod linux {
                             info.pid = init_pub_pid;
                         });
                     }
-                    Ok(LaunchOutcome::Transient(_reason)) => {
+                    Ok(LaunchOutcome::Transient(reason)) => {
+                        if svc.last_transient_err.as_deref() != Some(reason.as_str()) {
+                            append_service_log(
+                                &svc.log_path,
+                                &format!("netsim service launch deferred: {reason}\n"),
+                            );
+                            svc.last_transient_err = Some(reason);
+                        }
                         let delay = Duration::from_nanos(svc.spec.restart_delay_ns);
                         svc.phase = Phase::WaitingRestart {
                             at: Instant::now() + delay,
@@ -2318,10 +2378,12 @@ pub mod linux {
         event_bus: &EventBus,
     ) {
         let should_restart = match after {
-            StopAfter::EpochReplaced => match svc.spec.restart {
-                RestartPolicy::Never => false,
-                RestartPolicy::OnFailure | RestartPolicy::Always => true,
-            },
+            // Machine crashed/restarted: always bring declared services back on the new boot epoch,
+            // even when restart = "never" (which governs unexpected self-exits within the same boot).
+            StopAfter::EpochReplaced => {
+                svc.ever_launched = false;
+                true
+            }
             StopAfter::ApplyPolicy => match svc.spec.restart {
                 RestartPolicy::Never => false,
                 RestartPolicy::OnFailure => exit_code != Some(0),
@@ -2386,7 +2448,7 @@ pub mod linux {
 
     #[allow(clippy::too_many_arguments)]
     fn launch_service(
-        svc: &TrackedService,
+        svc: &mut TrackedService,
         expected_epoch: u64,
         run_id: &str,
         services_dir_fd: i32,
@@ -2396,7 +2458,9 @@ pub mod linux {
         req_tx: &Sender<CtrlMsg>,
         ctrl_efd: i32,
     ) -> Res<LaunchOutcome> {
-        let log_fd = open_service_log_fd(services_dir_fd, &svc.spec.name, &svc.log_path)?;
+        let truncate = !svc.log_initialized;
+        let log_fd = open_service_log_fd(services_dir_fd, &svc.spec.name, &svc.log_path, truncate)?;
+        svc.log_initialized = true;
         let log_dup = {
             let d = unsafe { libc::fcntl(log_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
             if d < 0 {
@@ -2410,6 +2474,7 @@ pub mod linux {
 
         let (sup_sock, helper_sock) = make_seqpacket_pair()?;
         let helper_fd = helper_sock.as_raw_fd();
+        let parent_pid = unsafe { libc::getpid() };
 
         let mut cmd = Command::new(exe);
         cmd.arg("__service-exec")
@@ -2421,6 +2486,11 @@ pub mod linux {
 
         unsafe {
             cmd.pre_exec(move || {
+                // Kill helper immediately if netsim engine/supervisor dies (e.g. SIGKILL).
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                if libc::getppid() != parent_pid {
+                    libc::_exit(1);
+                }
                 if libc::setpgid(0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -2429,6 +2499,8 @@ pub mod linux {
                 libc::pthread_sigmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut());
                 libc::signal(libc::SIGINT, libc::SIG_DFL);
                 libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                libc::signal(libc::SIGQUIT, libc::SIG_DFL);
                 libc::signal(libc::SIGPIPE, libc::SIG_DFL);
                 let fl = libc::fcntl(helper_fd, libc::F_GETFD);
                 if fl < 0 {
@@ -2534,8 +2606,26 @@ pub mod linux {
                 },
             })
         } else {
-            let (sup_ctrl, init_ctrl) = make_seqpacket_pair()?;
-            let (sup_cred, pay_cred) = make_seqpacket_pair()?;
+            let (sup_ctrl, init_ctrl) = match make_seqpacket_pair() {
+                Ok(p) => p,
+                Err(e) => {
+                    drop(sup_sock);
+                    unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                    let _ = reap_blocking(pid);
+                    return Err(e);
+                }
+            };
+            let (sup_cred, pay_cred) = match make_seqpacket_pair() {
+                Ok(p) => p,
+                Err(e) => {
+                    drop(init_ctrl);
+                    drop(sup_ctrl);
+                    drop(sup_sock);
+                    unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                    let _ = reap_blocking(pid);
+                    return Err(e);
+                }
+            };
             let one: libc::c_int = 1;
             if unsafe {
                 libc::setsockopt(

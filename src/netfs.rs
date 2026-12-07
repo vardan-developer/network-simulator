@@ -42,7 +42,7 @@ use std::os::unix::process::CommandExt;
 #[cfg(target_os = "linux")]
 use std::process::{Child, Command, Stdio};
 #[cfg(target_os = "linux")]
-use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 #[cfg(target_os = "linux")]
 use std::thread::JoinHandle;
 
@@ -118,12 +118,18 @@ pub const FUSE_BATCH_FORGET: u32 = 42;
 pub const FUSE_RENAME2: u32 = 45;
 
 pub const FATTR_MODE: u32 = 1 << 0;
+pub const FATTR_UID: u32 = 1 << 1;
+pub const FATTR_GID: u32 = 1 << 2;
 pub const FATTR_SIZE: u32 = 1 << 3;
 pub const FATTR_ATIME: u32 = 1 << 4;
 pub const FATTR_MTIME: u32 = 1 << 5;
 pub const FATTR_FH: u32 = 1 << 6;
 pub const FATTR_ATIME_NOW: u32 = 1 << 7;
 pub const FATTR_MTIME_NOW: u32 = 1 << 8;
+
+pub const FUSE_GETATTR_FH: u32 = 1 << 0;
+pub const FUSE_RELEASE_FLUSH: u32 = 1 << 0;
+pub const FUSE_RELEASE_FLOCK_UNLOCK: u32 = 1 << 1;
 
 pub const FOPEN_DIRECT_IO: u32 = 1 << 0;
 pub const FUSE_ASYNC_READ: u32 = 1 << 0;
@@ -214,6 +220,14 @@ pub struct FuseEntryOut {
     pub entry_valid_nsec: u32,
     pub attr_valid_nsec: u32,
     pub attr: FuseAttr,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FuseGetattrIn {
+    pub getattr_flags: u32,
+    pub dummy: u32,
+    pub fh: u64,
 }
 
 #[repr(C)]
@@ -510,7 +524,7 @@ pub fn pack_dirents(entries: &[WireDirent], offset: u64, max_bytes: usize) -> Ve
 
 // ---------------------------------------------------------------- Binary TCP Wire Protocol
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WireAttr {
     pub ino: u64,
     pub size: u64,
@@ -532,7 +546,7 @@ pub struct WireAttr {
 impl WireAttr {
     pub fn to_fuse(&self, nodeid: u64) -> FuseAttr {
         FuseAttr {
-            ino: nodeid,
+            ino: if self.ino != 0 { self.ino } else { nodeid },
             size: self.size,
             blocks: self.blocks,
             atime: self.atime.max(0) as u64,
@@ -583,6 +597,8 @@ pub struct WireLock {
 pub enum NetFsReq {
     Getattr {
         path: String,
+        incarnation_id: u64,
+        fh: u64,
     },
     Lookup {
         parent: String,
@@ -604,6 +620,8 @@ pub enum NetFsReq {
     },
     Readdir {
         path: String,
+        offset: u64,
+        max_bytes: u32,
     },
     Open {
         path: String,
@@ -633,9 +651,11 @@ pub enum NetFsReq {
         data: Vec<u8>,
     },
     Release {
+        path: String,
         incarnation_id: u64,
         fh: u64,
         owner: u64,
+        unlock: bool,
     },
     Flush {
         path: String,
@@ -697,6 +717,8 @@ pub enum NetFsReq {
     },
     Hello {
         client_id: u64,
+        worker_id: u32,
+        conn_epoch: u64,
     },
 }
 
@@ -745,7 +767,10 @@ pub enum NetFsResp {
     Opened { fh: u64, attr: WireAttr },
     Bytes(Vec<u8>),
     Written(u32),
-    Dirents(Vec<WireDirent>),
+    Dirents {
+        entries: Vec<WireDirent>,
+        eof: bool,
+    },
     Text(String),
     Statfs(WireStatfs),
     Lock(WireLock),
@@ -881,9 +906,11 @@ impl<'a> WireDec<'a> {
 pub fn encode_req(req: &NetFsReq) -> Vec<u8> {
     let mut e = WireEnc::new();
     match req {
-        NetFsReq::Getattr { path } => {
+        NetFsReq::Getattr { path, incarnation_id, fh } => {
             e.u8(1);
             e.str(path);
+            e.u64(*incarnation_id);
+            e.u64(*fh);
         }
         NetFsReq::Lookup { parent, name } => {
             e.u8(2);
@@ -918,9 +945,11 @@ pub fn encode_req(req: &NetFsReq) -> Vec<u8> {
             e.i64(*mtime);
             e.u32(*mtime_nsec);
         }
-        NetFsReq::Readdir { path } => {
+        NetFsReq::Readdir { path, offset, max_bytes } => {
             e.u8(4);
             e.str(path);
+            e.u64(*offset);
+            e.u32(*max_bytes);
         }
         NetFsReq::Open { path, flags } => {
             e.u8(5);
@@ -953,11 +982,13 @@ pub fn encode_req(req: &NetFsReq) -> Vec<u8> {
             e.u32(*open_flags);
             e.bytes(data);
         }
-        NetFsReq::Release { incarnation_id, fh, owner } => {
+        NetFsReq::Release { path, incarnation_id, fh, owner, unlock } => {
             e.u8(9);
+            e.str(path);
             e.u64(*incarnation_id);
             e.u64(*fh);
             e.u64(*owner);
+            e.u8(u8::from(*unlock));
         }
         NetFsReq::Flush { path, incarnation_id, fh, owner } => {
             e.u8(10);
@@ -1030,9 +1061,11 @@ pub fn encode_req(req: &NetFsReq) -> Vec<u8> {
             e.lock(lock);
             e.u8(u8::from(*sleep));
         }
-        NetFsReq::Hello { client_id } => {
+        NetFsReq::Hello { client_id, worker_id, conn_epoch } => {
             e.u8(22);
             e.u64(*client_id);
+            e.u32(*worker_id);
+            e.u64(*conn_epoch);
         }
     }
     e.buf
@@ -1041,7 +1074,11 @@ pub fn encode_req(req: &NetFsReq) -> Vec<u8> {
 pub fn decode_req(buf: &[u8]) -> Res<NetFsReq> {
     let mut d = WireDec::new(buf);
     match d.u8()? {
-        1 => Ok(NetFsReq::Getattr { path: d.str()? }),
+        1 => Ok(NetFsReq::Getattr {
+            path: d.str()?,
+            incarnation_id: d.u64()?,
+            fh: d.u64()?,
+        }),
         2 => Ok(NetFsReq::Lookup { parent: d.str()?, name: d.str()? }),
         3 => Ok(NetFsReq::Setattr {
             path: d.str()?,
@@ -1057,7 +1094,11 @@ pub fn decode_req(buf: &[u8]) -> Res<NetFsReq> {
             mtime: d.i64()?,
             mtime_nsec: d.u32()?,
         }),
-        4 => Ok(NetFsReq::Readdir { path: d.str()? }),
+        4 => Ok(NetFsReq::Readdir {
+            path: d.str()?,
+            offset: d.u64()?,
+            max_bytes: d.u32()?,
+        }),
         5 => Ok(NetFsReq::Open { path: d.str()?, flags: d.u32()? }),
         6 => Ok(NetFsReq::Create {
             parent: d.str()?,
@@ -1082,7 +1123,13 @@ pub fn decode_req(buf: &[u8]) -> Res<NetFsReq> {
             open_flags: d.u32()?,
             data: d.bytes()?,
         }),
-        9 => Ok(NetFsReq::Release { incarnation_id: d.u64()?, fh: d.u64()?, owner: d.u64()? }),
+        9 => Ok(NetFsReq::Release {
+            path: d.str()?,
+            incarnation_id: d.u64()?,
+            fh: d.u64()?,
+            owner: d.u64()?,
+            unlock: d.u8()? != 0,
+        }),
         10 => Ok(NetFsReq::Flush {
             path: d.str()?,
             incarnation_id: d.u64()?,
@@ -1121,7 +1168,11 @@ pub fn decode_req(buf: &[u8]) -> Res<NetFsReq> {
             lock: d.lock()?,
             sleep: d.u8()? != 0,
         }),
-        22 => Ok(NetFsReq::Hello { client_id: d.u64()? }),
+        22 => Ok(NetFsReq::Hello {
+            client_id: d.u64()?,
+            worker_id: d.u32()?,
+            conn_epoch: d.u64()?,
+        }),
         op => Err(format!("unknown netfs req op {op}")),
     }
 }
@@ -1151,8 +1202,9 @@ pub fn encode_resp(resp: &NetFsResp) -> Vec<u8> {
             e.u8(5);
             e.u32(*n);
         }
-        NetFsResp::Dirents(list) => {
+        NetFsResp::Dirents { entries: list, eof } => {
             e.u8(6);
+            e.u8(u8::from(*eof));
             e.u32(list.len() as u32);
             for d in list {
                 e.u64(d.ino);
@@ -1216,6 +1268,7 @@ pub fn decode_resp(buf: &[u8]) -> Res<NetFsResp> {
         4 => Ok(NetFsResp::Bytes(d.bytes()?)),
         5 => Ok(NetFsResp::Written(d.u32()?)),
         6 => {
+            let eof = d.u8()? != 0;
             let n = d.u32()? as usize;
             if n > 1_000_000 {
                 return Err("too many dirents".into());
@@ -1228,7 +1281,7 @@ pub fn decode_resp(buf: &[u8]) -> Res<NetFsResp> {
                     name: d.str()?,
                 });
             }
-            Ok(NetFsResp::Dirents(list))
+            Ok(NetFsResp::Dirents { entries: list, eof })
         }
         7 => Ok(NetFsResp::Text(d.str()?)),
         8 => Ok(NetFsResp::Statfs(WireStatfs {
@@ -1356,7 +1409,7 @@ pub struct ReplayCache {
     per_client: HashMap<u64, (VecDeque<u64>, HashMap<u64, NetFsResp>)>,
 }
 
-const MAX_REPLAY_PER_CLIENT: usize = 256;
+const MAX_REPLAY_PER_CLIENT: usize = 4096;
 const MAX_REPLAY_CLIENTS: usize = 512;
 
 impl ReplayCache {
@@ -1838,6 +1891,102 @@ impl LockTable {
         *entries = next;
     }
 
+    /// Release all advisory locks held by `(conn_id, owner)` on a single `path` ONLY.
+    ///
+    /// POSIX `close(fd)` triggers `FUSE_FLUSH` with the process's `lock_owner` for the closed
+    /// file only; scoping lock release to `path` ensures closing an unrelated file never drops
+    /// `fcntl` locks held on other open files.
+    pub fn release_owner_on_path(&self, path: &str, conn_id: u64, owner: u64) {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
+        if let Some(entries) = map.get_mut(path) {
+            let before = entries.len();
+            entries.retain(|e| !(e.conn_id == conn_id && e.owner == owner));
+            if entries.len() != before {
+                changed = true;
+            }
+            if entries.is_empty() {
+                map.remove(path);
+            }
+        }
+        if changed {
+            self.cv.notify_all();
+        }
+    }
+
+    /// Move locks when a file or directory subtree is renamed (`old_path` -> `new_path`).
+    pub fn rename_path(&self, old_path: &str, new_path: &str) {
+        if old_path == new_path {
+            return;
+        }
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let prefix = format!("{old_path}/");
+        let affected: Vec<(String, String)> = map
+            .keys()
+            .filter_map(|k| {
+                if k == old_path {
+                    Some((k.clone(), new_path.to_string()))
+                } else if let Some(rest) = k.strip_prefix(&prefix) {
+                    Some((k.clone(), format!("{new_path}/{rest}")))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if affected.is_empty() {
+            return;
+        }
+        let mut moved = Vec::with_capacity(affected.len());
+        for (old_k, new_k) in affected {
+            if let Some(entries) = map.remove(&old_k) {
+                moved.push((new_k, entries));
+            }
+        }
+        for (new_k, entries) in moved {
+            map.entry(new_k).or_default().extend(entries);
+        }
+        self.cv.notify_all();
+    }
+
+    /// Atomically swap locks under `a_path` and `b_path` for `RENAME_EXCHANGE`.
+    pub fn exchange_paths(&self, a_path: &str, b_path: &str) {
+        if a_path == b_path {
+            return;
+        }
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let a_prefix = format!("{a_path}/");
+        let b_prefix = format!("{b_path}/");
+        let affected: Vec<(String, String)> = map
+            .keys()
+            .filter_map(|k| {
+                if k == a_path {
+                    Some((k.clone(), b_path.to_string()))
+                } else if let Some(rest) = k.strip_prefix(&a_prefix) {
+                    Some((k.clone(), format!("{b_path}/{rest}")))
+                } else if k == b_path {
+                    Some((k.clone(), a_path.to_string()))
+                } else if let Some(rest) = k.strip_prefix(&b_prefix) {
+                    Some((k.clone(), format!("{a_path}/{rest}")))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if affected.is_empty() {
+            return;
+        }
+        let mut moved = Vec::with_capacity(affected.len());
+        for (old_k, new_k) in affected {
+            if let Some(entries) = map.remove(&old_k) {
+                moved.push((new_k, entries));
+            }
+        }
+        for (new_k, entries) in moved {
+            map.insert(new_k, entries);
+        }
+        self.cv.notify_all();
+    }
+
     pub fn release_owner(&self, conn_id: u64, owner: u64) {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut changed = false;
@@ -2139,6 +2288,7 @@ pub mod linux {
     }
 
     struct OpenHandle {
+        nodeid: u64,
         path: String,
         incarnation_id: u64,
         srv_fh: u64,
@@ -2172,7 +2322,7 @@ pub mod linux {
         }
     }
 
-    struct MountWorker {
+    pub(crate) struct MountWorker {
         shutdown: Arc<AtomicBool>,
         wake_efd: OwnedFd,
         fuse_slot: Arc<Mutex<Option<OwnedFd>>>,
@@ -2200,19 +2350,22 @@ pub mod linux {
             let cfg = Arc::new(cfg);
 
             let num_workers = 4usize;
-            let num_lock_workers = 4usize;
-            let (work_tx, work_rx) = sync_channel::<Vec<u8>>(64);
+            let num_lock_workers = 8usize;
+            let (work_tx, work_rx) = channel::<Vec<u8>>();
             let work_rx = Arc::new(Mutex::new(work_rx));
-            let (ctrl_tx, ctrl_rx) = sync_channel::<Vec<u8>>(64);
+            let (ctrl_tx, ctrl_rx) = channel::<Vec<u8>>();
             let ctrl_rx = Arc::new(Mutex::new(ctrl_rx));
-            let (lock_tx, lock_rx) = sync_channel::<Vec<u8>>(64);
+            let (lock_tx, lock_rx) = channel::<Vec<u8>>();
             let lock_rx = Arc::new(Mutex::new(lock_rx));
 
             let mut worker_jhs = Vec::with_capacity(num_workers + 1 + num_lock_workers);
-            let spawn_lane = |name: String,
-                              rx: Arc<Mutex<Receiver<Vec<u8>>>>,
-                              jhs: &mut Vec<JoinHandle<()>>|
+            let mut next_worker_id = 1u32;
+            let mut spawn_lane = |name: String,
+                                  rx: Arc<Mutex<Receiver<Vec<u8>>>>,
+                                  jhs: &mut Vec<JoinHandle<()>>|
              -> Res<()> {
+                let worker_id = next_worker_id;
+                next_worker_id += 1;
                 let net_dup = dup_cloexec(client_net_fd.as_raw_fd())?;
                 let fuse_slot_w = Arc::clone(&fuse_slot);
                 let state_w = Arc::clone(&state);
@@ -2227,6 +2380,7 @@ pub mod linux {
                         }
                         drop(net_dup);
                         let mut conn: Option<WorkerConn> = None;
+                        let mut conn_epoch = 0u64;
                         loop {
                             let req_buf = {
                                 let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
@@ -2240,6 +2394,8 @@ pub mod linux {
                             }
                             handle_fuse_request(
                                 &req_buf,
+                                worker_id,
+                                &mut conn_epoch,
                                 &mut conn,
                                 &fuse_slot_w,
                                 &state_w,
@@ -2293,7 +2449,7 @@ pub mod linux {
         }
 
         /// Close `/dev/fuse` immediately (waking any blocked VFS callers with ENOTCONN) and join all threads.
-        fn abort_and_join(&mut self) {
+        pub(crate) fn abort_and_join(&mut self) {
             self.shutdown.store(true, Ordering::Release);
             let one: u64 = 1;
             let _ = unsafe {
@@ -2328,9 +2484,9 @@ pub mod linux {
         state: Arc<Mutex<ClientMountState>>,
         cfg: Arc<MountClientConfig>,
         shutdown: Arc<AtomicBool>,
-        work_tx: SyncSender<Vec<u8>>,
-        ctrl_tx: SyncSender<Vec<u8>>,
-        lock_tx: SyncSender<Vec<u8>>,
+        work_tx: Sender<Vec<u8>>,
+        ctrl_tx: Sender<Vec<u8>>,
+        lock_tx: Sender<Vec<u8>>,
     ) {
         let fuse_raw = match fuse_slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             Some(f) => f.as_raw_fd(),
@@ -2504,7 +2660,169 @@ pub mod linux {
         let _ = unsafe { libc::writev(f.as_raw_fd(), iov.as_ptr(), count) };
     }
 
+    fn enable_tcp_keepalive(fd: RawFd) {
+        let on: libc::c_int = 1;
+        let idle: libc::c_int = 4;
+        let intvl: libc::c_int = 1;
+        let cnt: libc::c_int = 3;
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                (&on as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPIDLE,
+                (&idle as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPINTVL,
+                (&intvl as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPCNT,
+                (&cnt as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+
+    /// Connect to `cfg.server_addr` using a non-blocking socket polled in short interruptible
+    /// slices up to the full connect budget (`cfg.timeout` for soft mounts, or `>= 15s` for hard
+    /// mounts) so high-RTT links (>= 200ms) establish TCP handshakes cleanly without dropping the
+    /// in-progress SYN, while still honoring shutdown, `FUSE_INTERRUPT`, and sub-200ms soft timeouts.
+    fn connect_interruptible(
+        unique: u64,
+        state: &Arc<Mutex<ClientMountState>>,
+        cfg: &MountClientConfig,
+        overall_start: Instant,
+        shutdown: &AtomicBool,
+    ) -> Result<TcpStream, RpcIoErr> {
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_INET,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        if fd < 0 {
+            return Err(RpcIoErr::Retry);
+        }
+        let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+        let octets = cfg.server_addr.ip().octets();
+        let sin = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: cfg.server_addr.port().to_be(),
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes(octets),
+            },
+            sin_zero: [0; 8],
+        };
+        let rc = unsafe {
+            libc::connect(
+                sock.as_raw_fd(),
+                (&sin as *const libc::sockaddr_in).cast::<libc::sockaddr>(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err != libc::EINPROGRESS && err != libc::EALREADY && err != libc::EWOULDBLOCK {
+                return Err(RpcIoErr::Retry);
+            }
+            let connect_deadline = if cfg.mode == MountMode::Soft {
+                overall_start + cfg.timeout
+            } else {
+                Instant::now() + cfg.timeout.max(Duration::from_secs(15))
+            };
+            loop {
+                if shutdown.load(Ordering::Acquire) {
+                    return Err(RpcIoErr::Shutdown);
+                }
+                if state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .interrupted
+                    .remove(&unique)
+                {
+                    return Err(RpcIoErr::Interrupted);
+                }
+                let now = Instant::now();
+                if cfg.mode == MountMode::Soft && overall_start.elapsed() >= cfg.timeout {
+                    return Err(RpcIoErr::SoftTimeout);
+                }
+                let Some(rem) = connect_deadline.checked_duration_since(now) else {
+                    return Err(if cfg.mode == MountMode::Soft {
+                        RpcIoErr::SoftTimeout
+                    } else {
+                        RpcIoErr::Retry
+                    });
+                };
+                let slice_ms = rem.min(Duration::from_millis(50)).as_millis().max(1) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd: sock.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let prc = unsafe { libc::poll(&mut pfd, 1, slice_ms) };
+                if prc < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(RpcIoErr::Retry);
+                }
+                if prc == 0 {
+                    continue;
+                }
+                let mut so_err: libc::c_int = 0;
+                let mut opt_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                let grc = unsafe {
+                    libc::getsockopt(
+                        sock.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        (&mut so_err as *mut libc::c_int).cast(),
+                        &mut opt_len,
+                    )
+                };
+                if grc != 0 || so_err != 0 {
+                    return Err(RpcIoErr::Retry);
+                }
+                break;
+            }
+        }
+        // Switch back to blocking mode with short read/write timeout slices for interruptibility.
+        let fl = unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_GETFL) };
+        if fl >= 0 {
+            let _ = unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_SETFL, fl & !libc::O_NONBLOCK) };
+        }
+        let s = TcpStream::from(sock);
+        let _ = s.set_nodelay(true);
+        let io_slice = if cfg.mode == MountMode::Soft {
+            cfg.timeout.min(Duration::from_millis(50)).max(Duration::from_millis(1))
+        } else {
+            Duration::from_millis(50)
+        };
+        let _ = s.set_read_timeout(Some(io_slice));
+        let _ = s.set_write_timeout(Some(io_slice));
+        enable_tcp_keepalive(s.as_raw_fd());
+        Ok(s)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn rpc_call(
+        worker_id: u32,
+        conn_epoch: &mut u64,
         conn: &mut Option<WorkerConn>,
         req: &NetFsReq,
         unique: u64,
@@ -2518,6 +2836,7 @@ pub mod linux {
         let start = Instant::now();
         let mut backoff_ms = 50u64;
         let mut sent_incarnation: Option<u64> = None;
+        let allow_immediate_eintr = matches!(req, NetFsReq::Setlk { sleep: true, .. });
 
         loop {
             if shutdown.load(Ordering::Acquire) {
@@ -2532,22 +2851,17 @@ pub mod linux {
             }
 
             if conn.is_none() {
-                let slice = if cfg.mode == MountMode::Soft {
-                    let rem = cfg.timeout.saturating_sub(start.elapsed());
-                    if rem.is_zero() {
-                        counters.errors_total.fetch_add(1, Ordering::Relaxed);
-                        return Err(libc::ETIMEDOUT);
-                    }
-                    rem.min(Duration::from_millis(200))
-                } else {
-                    Duration::from_millis(200)
-                };
-                match TcpStream::connect_timeout(&std::net::SocketAddr::V4(cfg.server_addr), slice) {
+                match connect_interruptible(unique, state, cfg, start, shutdown) {
                     Ok(mut s) => {
-                        let _ = s.set_nodelay(true);
-                        let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
-                        let _ = s.set_write_timeout(Some(Duration::from_millis(200)));
-                        let hello = encode_req_envelope(0, &NetFsReq::Hello { client_id: cfg.client_id });
+                        *conn_epoch = conn_epoch.saturating_add(1);
+                        let hello = encode_req_envelope(
+                            0,
+                            &NetFsReq::Hello {
+                                client_id: cfg.client_id,
+                                worker_id,
+                                conn_epoch: *conn_epoch,
+                            },
+                        );
                         let h_start = Instant::now();
                         let h_res = write_frame_interruptible(
                             &mut s,
@@ -2558,9 +2872,12 @@ pub mod linux {
                             start,
                             h_start,
                             shutdown,
+                            true,
                         )
                         .and_then(|()| {
-                            read_frame_interruptible(&mut s, unique, state, cfg, start, h_start, shutdown)
+                            read_frame_interruptible(
+                                &mut s, unique, state, cfg, start, h_start, shutdown, true,
+                            )
                         });
                         match h_res {
                             Ok(raw_ack) => match decode_resp(&raw_ack) {
@@ -2569,7 +2886,7 @@ pub mod linux {
                                 }
                                 _ => {
                                     counters.reconnects_total.fetch_add(1, Ordering::Relaxed);
-                                    sleep_interruptible(backoff_ms, unique, state, shutdown);
+                                    sleep_interruptible(backoff_ms, unique, state, cfg, start, shutdown);
                                     backoff_ms = (backoff_ms * 2).min(400);
                                     continue;
                                 }
@@ -2586,19 +2903,25 @@ pub mod linux {
                                     counters.errors_total.fetch_add(1, Ordering::Relaxed);
                                     return Err(libc::ETIMEDOUT);
                                 }
-                                sleep_interruptible(backoff_ms, unique, state, shutdown);
+                                sleep_interruptible(backoff_ms, unique, state, cfg, start, shutdown);
                                 backoff_ms = (backoff_ms * 2).min(400);
                                 continue;
                             }
                         }
                     }
-                    Err(_) => {
+                    Err(RpcIoErr::Interrupted) => return Err(libc::EINTR),
+                    Err(RpcIoErr::Shutdown) => return Err(libc::ENOTCONN),
+                    Err(RpcIoErr::SoftTimeout) => {
+                        counters.errors_total.fetch_add(1, Ordering::Relaxed);
+                        return Err(libc::ETIMEDOUT);
+                    }
+                    Err(RpcIoErr::Retry) => {
                         counters.reconnects_total.fetch_add(1, Ordering::Relaxed);
                         if cfg.mode == MountMode::Soft && start.elapsed() >= cfg.timeout {
                             counters.errors_total.fetch_add(1, Ordering::Relaxed);
                             return Err(libc::ETIMEDOUT);
                         }
-                        sleep_interruptible(backoff_ms, unique, state, shutdown);
+                        sleep_interruptible(backoff_ms, unique, state, cfg, start, shutdown);
                         backoff_ms = (backoff_ms * 2).min(400);
                         continue;
                     }
@@ -2620,10 +2943,29 @@ pub mod linux {
             sent_incarnation = Some(cur_inc);
             let res = {
                 let wc = conn.as_mut().unwrap();
-                write_frame_interruptible(&mut wc.stream, &payload, unique, state, cfg, start, attempt_start, shutdown)
-                    .and_then(|()| {
-                        read_frame_interruptible(&mut wc.stream, unique, state, cfg, start, attempt_start, shutdown)
-                    })
+                write_frame_interruptible(
+                    &mut wc.stream,
+                    &payload,
+                    unique,
+                    state,
+                    cfg,
+                    start,
+                    attempt_start,
+                    shutdown,
+                    allow_immediate_eintr,
+                )
+                .and_then(|()| {
+                    read_frame_interruptible(
+                        &mut wc.stream,
+                        unique,
+                        state,
+                        cfg,
+                        start,
+                        attempt_start,
+                        shutdown,
+                        allow_immediate_eintr,
+                    )
+                })
             };
 
             match res {
@@ -2654,7 +2996,7 @@ pub mod linux {
                         counters.errors_total.fetch_add(1, Ordering::Relaxed);
                         return Err(libc::ETIMEDOUT);
                     }
-                    sleep_interruptible(backoff_ms, unique, state, shutdown);
+                    sleep_interruptible(backoff_ms, unique, state, cfg, start, shutdown);
                     backoff_ms = (backoff_ms * 2).min(400);
                 }
             }
@@ -2672,6 +3014,8 @@ pub mod linux {
         total_ms: u64,
         unique: u64,
         state: &Arc<Mutex<ClientMountState>>,
+        cfg: &MountClientConfig,
+        overall_start: Instant,
         shutdown: &AtomicBool,
     ) {
         let mut left = total_ms;
@@ -2679,15 +3023,28 @@ pub mod linux {
             if shutdown.load(Ordering::Acquire) {
                 return;
             }
+            if cfg.mode == MountMode::Soft && overall_start.elapsed() >= cfg.timeout {
+                return;
+            }
             if state.lock().unwrap_or_else(|e| e.into_inner()).interrupted.contains(&unique) {
                 return;
             }
-            let step = left.min(25);
+            let step = if cfg.mode == MountMode::Soft {
+                let rem_ms = cfg
+                    .timeout
+                    .saturating_sub(overall_start.elapsed())
+                    .as_millis()
+                    .max(1) as u64;
+                left.min(25).min(rem_ms)
+            } else {
+                left.min(25)
+            };
             std::thread::sleep(Duration::from_millis(step));
-            left -= step;
+            left = left.saturating_sub(step);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_frame_interruptible(
         s: &mut TcpStream,
         payload: &[u8],
@@ -2697,26 +3054,42 @@ pub mod linux {
         overall_start: Instant,
         attempt_start: Instant,
         shutdown: &AtomicBool,
+        allow_immediate_eintr: bool,
     ) -> Result<(), RpcIoErr> {
         let mut frame = Vec::with_capacity(4 + payload.len());
         frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         frame.extend_from_slice(payload);
         let mut off = 0usize;
+        let attempt_budget = if cfg.mode == MountMode::Soft {
+            cfg.timeout
+        } else {
+            cfg.timeout.max(Duration::from_secs(10))
+        };
         while off < frame.len() {
             if shutdown.load(Ordering::Acquire) {
                 return Err(RpcIoErr::Shutdown);
             }
-            if state.lock().unwrap_or_else(|e| e.into_inner()).interrupted.remove(&unique) {
+            if (allow_immediate_eintr || off == 0)
+                && state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .interrupted
+                    .remove(&unique)
+            {
                 return Err(RpcIoErr::Interrupted);
             }
             match s.write(&frame[off..]) {
                 Ok(0) => return Err(RpcIoErr::Retry),
                 Ok(n) => off += n,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::Interrupted => {
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut
+                        || e.kind() == io::ErrorKind::Interrupted =>
+                {
                     if cfg.mode == MountMode::Soft && overall_start.elapsed() >= cfg.timeout {
                         return Err(RpcIoErr::SoftTimeout);
                     }
-                    if attempt_start.elapsed() >= cfg.timeout {
+                    if attempt_start.elapsed() >= attempt_budget {
                         return Err(RpcIoErr::Retry);
                     }
                 }
@@ -2726,6 +3099,7 @@ pub mod linux {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_exact_interruptible(
         s: &mut TcpStream,
         buf: &mut [u8],
@@ -2735,23 +3109,62 @@ pub mod linux {
         overall_start: Instant,
         attempt_start: Instant,
         shutdown: &AtomicBool,
+        allow_immediate_eintr: bool,
     ) -> Result<(), RpcIoErr> {
         let mut off = 0usize;
+        let mut intr_seen_at: Option<Instant> = None;
+        // For non-lock requests already sent to the server, give a brief grace window for the
+        // server's reply to arrive before returning EINTR so handled signals (SIGALRM/SIGUSR1)
+        // don't falsely abort committed mutations while Ctrl-C on hung partitions still unblocks.
+        const INFLIGHT_EINTR_GRACE: Duration = Duration::from_millis(500);
+        let attempt_budget = if cfg.mode == MountMode::Soft {
+            cfg.timeout
+        } else if allow_immediate_eintr {
+            // Blocking Setlk(sleep=true) relies on TCP keepalive + FUSE_INTERRUPT rather than
+            // tearing down a healthy connection while legitimately waiting for another holder.
+            Duration::from_secs(3600)
+        } else {
+            cfg.timeout.max(Duration::from_secs(10))
+        };
         while off < buf.len() {
             if shutdown.load(Ordering::Acquire) {
                 return Err(RpcIoErr::Shutdown);
             }
-            if state.lock().unwrap_or_else(|e| e.into_inner()).interrupted.remove(&unique) {
-                return Err(RpcIoErr::Interrupted);
+            if allow_immediate_eintr {
+                if state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .interrupted
+                    .remove(&unique)
+                {
+                    return Err(RpcIoErr::Interrupted);
+                }
+            } else if intr_seen_at.is_none()
+                && state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .interrupted
+                    .remove(&unique)
+            {
+                intr_seen_at = Some(Instant::now());
             }
             match s.read(&mut buf[off..]) {
                 Ok(0) => return Err(RpcIoErr::Retry),
                 Ok(n) => off += n,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::Interrupted => {
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut
+                        || e.kind() == io::ErrorKind::Interrupted =>
+                {
+                    if let Some(t0) = intr_seen_at {
+                        if t0.elapsed() >= INFLIGHT_EINTR_GRACE {
+                            return Err(RpcIoErr::Interrupted);
+                        }
+                    }
                     if cfg.mode == MountMode::Soft && overall_start.elapsed() >= cfg.timeout {
                         return Err(RpcIoErr::SoftTimeout);
                     }
-                    if attempt_start.elapsed() >= cfg.timeout {
+                    if attempt_start.elapsed() >= attempt_budget {
                         return Err(RpcIoErr::Retry);
                     }
                 }
@@ -2761,6 +3174,7 @@ pub mod linux {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_frame_interruptible(
         s: &mut TcpStream,
         unique: u64,
@@ -2769,15 +3183,36 @@ pub mod linux {
         overall_start: Instant,
         attempt_start: Instant,
         shutdown: &AtomicBool,
+        allow_immediate_eintr: bool,
     ) -> Result<Vec<u8>, RpcIoErr> {
         let mut hdr = [0u8; 4];
-        read_exact_interruptible(s, &mut hdr, unique, state, cfg, overall_start, attempt_start, shutdown)?;
+        read_exact_interruptible(
+            s,
+            &mut hdr,
+            unique,
+            state,
+            cfg,
+            overall_start,
+            attempt_start,
+            shutdown,
+            allow_immediate_eintr,
+        )?;
         let len = u32::from_le_bytes(hdr) as usize;
         if len == 0 || len > MAX_RPC_FRAME_BYTES {
             return Err(RpcIoErr::Retry);
         }
         let mut buf = vec![0u8; len];
-        read_exact_interruptible(s, &mut buf, unique, state, cfg, overall_start, attempt_start, shutdown)?;
+        read_exact_interruptible(
+            s,
+            &mut buf,
+            unique,
+            state,
+            cfg,
+            overall_start,
+            attempt_start,
+            shutdown,
+            allow_immediate_eintr,
+        )?;
         Ok(buf)
     }
 
@@ -2788,8 +3223,79 @@ pub mod linux {
         }
     }
 
+    fn fetch_all_dirents(
+        path: &str,
+        call: &mut impl FnMut(&NetFsReq) -> Result<(NetFsResp, u64), i32>,
+    ) -> Result<Vec<WireDirent>, i32> {
+        const PAGE_BYTES: u32 = 2 * 1024 * 1024;
+        let mut all = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            match call(&NetFsReq::Readdir {
+                path: path.to_string(),
+                offset,
+                max_bytes: PAGE_BYTES,
+            }) {
+                Ok((NetFsResp::Dirents { entries, eof }, _)) => {
+                    let got = entries.len() as u64;
+                    all.extend(entries);
+                    offset = offset.saturating_add(got);
+                    if eof || got == 0 {
+                        return Ok(all);
+                    }
+                }
+                Ok((NetFsResp::Err(e), _)) | Err(e) => return Err(e),
+                _ => return Err(libc::EIO),
+            }
+        }
+    }
+
+    fn update_open_handle_paths_rename(
+        files: &mut HashMap<u64, OpenHandle>,
+        old_path: &str,
+        new_path: &str,
+    ) {
+        if old_path == new_path {
+            return;
+        }
+        let prefix = format!("{old_path}/");
+        for h in files.values_mut() {
+            if h.path == old_path {
+                h.path = new_path.to_string();
+            } else if let Some(rest) = h.path.strip_prefix(&prefix) {
+                h.path = format!("{new_path}/{rest}");
+            }
+        }
+    }
+
+    fn update_open_handle_paths_exchange(
+        files: &mut HashMap<u64, OpenHandle>,
+        a_path: &str,
+        b_path: &str,
+    ) {
+        if a_path == b_path {
+            return;
+        }
+        let a_prefix = format!("{a_path}/");
+        let b_prefix = format!("{b_path}/");
+        for h in files.values_mut() {
+            if h.path == a_path {
+                h.path = b_path.to_string();
+            } else if let Some(rest) = h.path.strip_prefix(&a_prefix) {
+                h.path = format!("{b_path}/{rest}");
+            } else if h.path == b_path {
+                h.path = a_path.to_string();
+            } else if let Some(rest) = h.path.strip_prefix(&b_prefix) {
+                h.path = format!("{a_path}/{rest}");
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn handle_fuse_request(
         raw: &[u8],
+        worker_id: u32,
+        conn_epoch: &mut u64,
         conn: &mut Option<WorkerConn>,
         fuse_slot: &Arc<Mutex<Option<OwnedFd>>>,
         state: &Arc<Mutex<ClientMountState>>,
@@ -2816,15 +3322,32 @@ pub mod linux {
                 .ok_or(libc::ESTALE)
         };
 
-        let mut call = |req: &NetFsReq| rpc_call(conn, req, hdr.unique, state, cfg, shutdown, counters);
+        let mut call = |req: &NetFsReq| {
+            rpc_call(worker_id, conn_epoch, conn, req, hdr.unique, state, cfg, shutdown, counters)
+        };
 
         match hdr.opcode {
             FUSE_GETATTR => {
-                let path = match path_of(hdr.nodeid) {
-                    Ok(p) => p,
-                    Err(e) => return reply_err(e),
+                let (incarnation_id, srv_fh, path) = {
+                    let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    let by_fh = read_struct::<FuseGetattrIn>(body)
+                        .filter(|(gi, _)| (gi.getattr_flags & FUSE_GETATTR_FH) != 0)
+                        .and_then(|(gi, _)| st.files.get(&gi.fh));
+                    // Linux VFS `fstat(fd)` does not pass `struct file` into `getattr`, so the
+                    // kernel sends `FUSE_GETATTR` with `nodeid` and `FUSE_GETATTR_FH == 0`.
+                    // Fall back to any open handle for `hdr.nodeid` so `fstat` on open-but-unlinked
+                    // files (e.g. Python `TemporaryFile`) resolves via the server's open FD.
+                    let open_h = by_fh.or_else(|| st.files.values().find(|h| h.nodeid == hdr.nodeid));
+                    if let Some(h) = open_h {
+                        (h.incarnation_id, h.srv_fh, h.path.clone())
+                    } else {
+                        match st.inodes.path_of(hdr.nodeid) {
+                            Some(p) => (0, 0, p),
+                            None => return reply_err(libc::ESTALE),
+                        }
+                    }
                 };
-                match call(&NetFsReq::Getattr { path }) {
+                match call(&NetFsReq::Getattr { path, incarnation_id, fh: srv_fh }) {
                     Ok((NetFsResp::Attr(a), _)) => {
                         let out = FuseAttrOut {
                             attr_valid: ttl,
@@ -2879,16 +3402,24 @@ pub mod linux {
                     Ok(p) => p,
                     Err(e) => return reply_err(e),
                 };
-                let (incarnation_id, srv_fh) = if (sa.valid & FATTR_FH) != 0 {
-                    state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .files
-                        .get(&sa.fh)
+                let (incarnation_id, srv_fh) = {
+                    let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    let by_fh = if (sa.valid & FATTR_FH) != 0 {
+                        st.files.get(&sa.fh)
+                    } else {
+                        None
+                    };
+                    let need_write = (sa.valid & FATTR_SIZE) != 0;
+                    by_fh
+                        .or_else(|| {
+                            st.files.values().find(|h| {
+                                h.nodeid == hdr.nodeid
+                                    && (!need_write
+                                        || (h.open_flags as i32 & libc::O_ACCMODE) != libc::O_RDONLY)
+                            })
+                        })
                         .map(|h| (h.incarnation_id, h.srv_fh))
                         .unwrap_or((0, 0))
-                } else {
-                    (0, 0)
                 };
                 let req = NetFsReq::Setattr {
                     path,
@@ -2923,16 +3454,15 @@ pub mod linux {
                     Ok(p) => p,
                     Err(e) => return reply_err(e),
                 };
-                match call(&NetFsReq::Readdir { path: path.clone() }) {
-                    Ok((NetFsResp::Dirents(list), _)) => {
+                match fetch_all_dirents(&path, &mut call) {
+                    Ok(list) => {
                         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                         let fh = st.alloc_fh();
                         st.dirs.insert(fh, (path, list));
                         let out = FuseOpenOut { fh, open_flags: 0, backing_id: 0 };
                         fuse_reply(fuse_slot, hdr.unique, 0, as_bytes(&out));
                     }
-                    Ok((NetFsResp::Err(e), _)) | Err(e) => reply_err(e),
-                    _ => reply_err(libc::EIO),
+                    Err(e) => reply_err(e),
                 }
             }
             FUSE_READDIR => {
@@ -2950,14 +3480,13 @@ pub mod linux {
                     let Some(path) = path else {
                         return reply_err(libc::ESTALE);
                     };
-                    match call(&NetFsReq::Readdir { path: path.clone() }) {
-                        Ok((NetFsResp::Dirents(list), _)) => {
+                    match fetch_all_dirents(&path, &mut call) {
+                        Ok(list) => {
                             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                             st.dirs.insert(ri.fh, (path, list.clone()));
                             list
                         }
-                        Ok((NetFsResp::Err(e), _)) | Err(e) => return reply_err(e),
-                        _ => return reply_err(libc::EIO),
+                        Err(e) => return reply_err(e),
                     }
                 } else {
                     state
@@ -2996,6 +3525,7 @@ pub mod linux {
                         st.files.insert(
                             fh,
                             OpenHandle {
+                                nodeid: hdr.nodeid,
                                 path,
                                 incarnation_id: inc,
                                 srv_fh,
@@ -3043,6 +3573,7 @@ pub mod linux {
                         st.files.insert(
                             fh,
                             OpenHandle {
+                                nodeid: nid,
                                 path: child_path,
                                 incarnation_id: inc,
                                 srv_fh,
@@ -3142,17 +3673,21 @@ pub mod linux {
                 let Some((rel, _)) = read_struct::<FuseReleaseIn>(body) else {
                     return reply_err(libc::EINVAL);
                 };
-                let (incarnation_id, srv_fh) = state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .files
-                    .remove(&rel.fh)
-                    .map(|h| (h.incarnation_id, h.srv_fh))
-                    .unwrap_or((0, 0));
+                let (path, incarnation_id, srv_fh) = {
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(h) = st.files.remove(&rel.fh) {
+                        (h.path, h.incarnation_id, h.srv_fh)
+                    } else {
+                        (st.inodes.path_of(hdr.nodeid).unwrap_or_default(), 0, 0)
+                    }
+                };
+                let unlock = (rel.release_flags & (FUSE_RELEASE_FLOCK_UNLOCK | FUSE_RELEASE_FLUSH)) != 0;
                 let _ = call(&NetFsReq::Release {
+                    path,
                     incarnation_id,
                     fh: srv_fh,
                     owner: rel.lock_owner,
+                    unlock,
                 });
                 fuse_reply(fuse_slot, hdr.unique, 0, &[]);
             }
@@ -3328,8 +3863,10 @@ pub mod linux {
                         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                         if flags == NETFS_RENAME_EXCHANGE {
                             st.inodes.exchange_paths(&old_full, &new_full);
+                            update_open_handle_paths_exchange(&mut st.files, &old_full, &new_full);
                         } else {
                             st.inodes.rename_path(&old_full, &new_full);
+                            update_open_handle_paths_rename(&mut st.files, &old_full, &new_full);
                         }
                         fuse_reply(fuse_slot, hdr.unique, 0, &[]);
                     }
@@ -3456,7 +3993,7 @@ pub mod linux {
                     Ok(p) => p,
                     Err(e) => return reply_err(e),
                 };
-                match call(&NetFsReq::Getattr { path }) {
+                match call(&NetFsReq::Getattr { path, incarnation_id: 0, fh: 0 }) {
                     Ok((NetFsResp::Attr(_), _)) => fuse_reply(fuse_slot, hdr.unique, 0, &[]),
                     Ok((NetFsResp::Err(e), _)) | Err(e) => reply_err(e),
                     _ => reply_err(libc::EIO),
@@ -3597,6 +4134,13 @@ pub mod linux {
             Ok(())
         }
 
+        pub(crate) fn take_machine_mounts(&mut self, mid: usize) -> Vec<MountWorker> {
+            self.workers_by_machine
+                .get_mut(mid)
+                .map(|slot| std::mem::take(slot))
+                .unwrap_or_default()
+        }
+
         pub fn stop_machine_mounts(&mut self, mid: usize) {
             if let Some(slot) = self.workers_by_machine.get_mut(mid) {
                 for mut w in slot.drain(..) {
@@ -3633,6 +4177,11 @@ pub mod linux {
         client_id: u64,
     }
 
+    struct InFlightSlot {
+        done: Mutex<Option<NetFsResp>>,
+        cv: Condvar,
+    }
+
     struct ServerState {
         root_fd: OwnedFd,
         incarnation_id: u64,
@@ -3641,6 +4190,8 @@ pub mod linux {
         open_files: Mutex<HashMap<u64, OpenFileEntry>>,
         locks: LockTable,
         replay: Mutex<ReplayCache>,
+        in_flight: Mutex<HashMap<(u64, u64), Arc<InFlightSlot>>>,
+        worker_epochs: Mutex<HashMap<(u64, u32), u64>>,
         client_conns: Mutex<HashMap<u64, usize>>,
         shutdown: AtomicBool,
     }
@@ -3655,6 +4206,8 @@ pub mod linux {
                 open_files: Mutex::new(HashMap::new()),
                 locks: LockTable::new(),
                 replay: Mutex::new(ReplayCache::new()),
+                in_flight: Mutex::new(HashMap::new()),
+                worker_epochs: Mutex::new(HashMap::new()),
                 client_conns: Mutex::new(HashMap::new()),
                 shutdown: AtomicBool::new(false),
             }
@@ -3934,7 +4487,19 @@ pub mod linux {
         let root_fd = st.root_fd.as_raw_fd();
         let run = || -> Result<NetFsResp, i32> {
             match req {
-                NetFsReq::Getattr { path } => {
+                NetFsReq::Getattr { path, incarnation_id, fh } => {
+                    if fh != 0 && incarnation_id == st.incarnation_id {
+                        let open_f = {
+                            let guard = st.open_files.lock().unwrap_or_else(|e| e.into_inner());
+                            guard
+                                .get(&fh)
+                                .filter(|e| e.client_id == client_id)
+                                .map(|e| Arc::clone(&e.file))
+                        };
+                        if let Some(f) = open_f {
+                            return Ok(NetFsResp::Attr(fstat_attr(f.as_raw_fd())?));
+                        }
+                    }
                     let attr = if path.is_empty() {
                         fstat_attr(root_fd)?
                     } else {
@@ -3957,8 +4522,8 @@ pub mod linux {
                     valid,
                     size,
                     mode,
-                    uid: _,
-                    gid: _,
+                    uid,
+                    gid,
                     atime,
                     atime_nsec,
                     mtime,
@@ -3967,20 +4532,29 @@ pub mod linux {
                     if st.read_only {
                         return Err(libc::EROFS);
                     }
-                    if (valid & FATTR_SIZE) != 0 {
-                        if fh != 0 {
-                            if incarnation_id != st.incarnation_id {
-                                return Err(libc::ESTALE);
+                    // All exported files are owned by 0:0 inside the namespace; reject requests
+                    // to chown to another uid/gid honestly with EPERM rather than silently succeeding.
+                    if ((valid & FATTR_UID) != 0 && uid != 0 && uid != u32::MAX)
+                        || ((valid & FATTR_GID) != 0 && gid != 0 && gid != u32::MAX)
+                    {
+                        return Err(libc::EPERM);
+                    }
+                    let open_file: Option<Arc<File>> = if fh != 0 {
+                        if incarnation_id != st.incarnation_id {
+                            return Err(libc::ESTALE);
+                        }
+                        let guard = st.open_files.lock().unwrap_or_else(|e| e.into_inner());
+                        match guard.get(&fh) {
+                            Some(entry) if entry.client_id == client_id => {
+                                Some(Arc::clone(&entry.file))
                             }
-                            let f = {
-                                let guard = st.open_files.lock().unwrap_or_else(|e| e.into_inner());
-                                match guard.get(&fh) {
-                                    Some(entry) if entry.client_id == client_id => {
-                                        Arc::clone(&entry.file)
-                                    }
-                                    _ => return Err(libc::EBADF),
-                                }
-                            };
+                            _ => return Err(libc::EBADF),
+                        }
+                    } else {
+                        None
+                    };
+                    if (valid & FATTR_SIZE) != 0 {
+                        if let Some(ref f) = open_file {
                             f.set_len(size).map_err(io_errno)?;
                         } else {
                             if path.is_empty() {
@@ -3994,7 +4568,14 @@ pub mod linux {
                         }
                     }
                     if (valid & FATTR_MODE) != 0 {
-                        if path.is_empty() {
+                        if let Some(ref f) = open_file {
+                            if unsafe {
+                                libc::fchmod(f.as_raw_fd(), (mode & 0o7777) as libc::mode_t)
+                            } != 0
+                            {
+                                return Err(io_errno(io::Error::last_os_error()));
+                            }
+                        } else if path.is_empty() {
                             if unsafe {
                                 libc::fchmod(root_fd, (mode & 0o7777) as libc::mode_t)
                             } != 0
@@ -4029,7 +4610,11 @@ pub mod linux {
                             libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT }
                         };
                         let times = [at, mt];
-                        if path.is_empty() {
+                        if let Some(ref f) = open_file {
+                            if unsafe { libc::futimens(f.as_raw_fd(), times.as_ptr()) } != 0 {
+                                return Err(io_errno(io::Error::last_os_error()));
+                            }
+                        } else if path.is_empty() {
                             if unsafe { libc::futimens(root_fd, times.as_ptr()) } != 0 {
                                 return Err(io_errno(io::Error::last_os_error()));
                             }
@@ -4049,7 +4634,9 @@ pub mod linux {
                             }
                         }
                     }
-                    let attr = if path.is_empty() {
+                    let attr = if let Some(ref f) = open_file {
+                        fstat_attr(f.as_raw_fd())?
+                    } else if path.is_empty() {
                         fstat_attr(root_fd)?
                     } else {
                         let (dir, leaf) = resolve_parent_and_leaf(root_fd, &path)?;
@@ -4057,11 +4644,28 @@ pub mod linux {
                     };
                     Ok(NetFsResp::Attr(attr))
                 }
-                NetFsReq::Readdir { path } => {
+                NetFsReq::Readdir { path, offset, max_bytes } => {
                     let comps = split_rel_path(&path)?;
                     let dir = open_dir_confined(root_fd, &comps)?;
-                    let entries = readdir_confined(dir.as_raw_fd())?;
-                    Ok(NetFsResp::Dirents(entries))
+                    let mut all = readdir_confined(dir.as_raw_fd())?;
+                    // Deterministic ordering ensures stable pagination across pages.
+                    all[2..].sort_by(|a, b| a.name.cmp(&b.name));
+                    let start = (offset as usize).min(all.len());
+                    let budget = (max_bytes as usize).clamp(4096, 2 * 1024 * 1024);
+                    let mut used = 16usize; // frame header + tag + eof + count
+                    let mut page = Vec::new();
+                    let mut idx = start;
+                    while idx < all.len() {
+                        let entry_wire_len = 8 + 4 + 4 + all[idx].name.len();
+                        if !page.is_empty() && used.saturating_add(entry_wire_len) > budget {
+                            break;
+                        }
+                        used = used.saturating_add(entry_wire_len);
+                        page.push(all[idx].clone());
+                        idx += 1;
+                    }
+                    let eof = idx >= all.len();
+                    Ok(NetFsResp::Dirents { entries: page, eof })
                 }
                 NetFsReq::Open { path, flags } => {
                     let acc = (flags as i32) & libc::O_ACCMODE;
@@ -4167,21 +4771,21 @@ pub mod linux {
                     let n = file_arc.write_at(&data, offset).map_err(io_errno)?;
                     Ok(NetFsResp::Written(n as u32))
                 }
-                NetFsReq::Release { incarnation_id, fh, owner } => {
+                NetFsReq::Release { path, incarnation_id, fh, owner, unlock } => {
                     if fh != 0 && incarnation_id == st.incarnation_id {
                         let mut guard = st.open_files.lock().unwrap_or_else(|e| e.into_inner());
                         if guard.get(&fh).map(|e| e.client_id) == Some(client_id) {
                             guard.remove(&fh);
                         }
                     }
-                    if owner != 0 {
-                        st.locks.release_owner(client_id, owner);
+                    if unlock && owner != 0 && !path.is_empty() {
+                        st.locks.release_owner_on_path(&path, client_id, owner);
                     }
                     Ok(NetFsResp::Ok)
                 }
-                NetFsReq::Flush { path: _, incarnation_id: _, fh: _, owner } => {
-                    if owner != 0 {
-                        st.locks.release_owner(client_id, owner);
+                NetFsReq::Flush { path, incarnation_id: _, fh: _, owner } => {
+                    if owner != 0 && !path.is_empty() {
+                        st.locks.release_owner_on_path(&path, client_id, owner);
                     }
                     Ok(NetFsResp::Ok)
                 }
@@ -4192,6 +4796,17 @@ pub mod linux {
                     expected_ino,
                     datasync,
                 } => {
+                    if fh == 0 && path.is_empty() {
+                        let rc = if datasync {
+                            unsafe { libc::fdatasync(root_fd) }
+                        } else {
+                            unsafe { libc::fsync(root_fd) }
+                        };
+                        if rc != 0 {
+                            return Err(io_errno(io::Error::last_os_error()));
+                        }
+                        return Ok(NetFsResp::Ok);
+                    }
                     let file_arc = resolve_open_file(
                         st,
                         client_id,
@@ -4294,6 +4909,16 @@ pub mod linux {
                         };
                         if rc != 0 {
                             return Err(io_errno(io::Error::last_os_error()));
+                        }
+                    }
+                    if let (Ok(old_full), Ok(new_full)) = (
+                        join_rel_path(&old_parent, &old_name),
+                        join_rel_path(&new_parent, &new_name),
+                    ) {
+                        if flags == NETFS_RENAME_EXCHANGE {
+                            st.locks.exchange_paths(&old_full, &new_full);
+                        } else {
+                            st.locks.rename_path(&old_full, &new_full);
                         }
                     }
                     Ok(NetFsResp::Ok)
@@ -4507,6 +5132,7 @@ pub mod linux {
                     let _ = stream.set_nodelay(true);
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                    enable_tcp_keepalive(stream.as_raw_fd());
                     let st_c = Arc::clone(&st);
                     let active_c = Arc::clone(&active_conns);
                     let cid = next_conn.fetch_add(1, Ordering::Relaxed);
@@ -4529,9 +5155,23 @@ pub mod linux {
         let stream_fd = stream.as_raw_fd();
         let mut reader = FrameReader::new();
         let mut registered_client_id: Option<u64> = None;
+        let mut worker_tag: Option<(u64, u32, u64)> = None;
         loop {
             if st.shutdown.load(Ordering::Acquire) {
                 break;
+            }
+            if let Some((cid, wid, my_epoch)) = worker_tag {
+                let latest = st
+                    .worker_epochs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&(cid, wid))
+                    .copied()
+                    .unwrap_or(0);
+                if latest > my_epoch {
+                    // Superseded by a newer reconnect from the same client worker.
+                    break;
+                }
             }
             let raw = match reader.try_read_frame(&mut stream) {
                 Ok(Some(b)) => b,
@@ -4542,33 +5182,100 @@ pub mod linux {
                 Ok(pair) => pair,
                 Err(_) => break,
             };
-            let resp = if let NetFsReq::Hello { client_id } = req {
+            let resp = if let NetFsReq::Hello {
+                client_id,
+                worker_id,
+                conn_epoch,
+            } = req
+            {
                 if registered_client_id.is_none() {
                     let mut m = st.client_conns.lock().unwrap_or_else(|e| e.into_inner());
                     *m.entry(client_id).or_insert(0) += 1;
                     registered_client_id = Some(client_id);
                 }
+                if worker_id != 0 && conn_epoch != 0 {
+                    let mut we = st.worker_epochs.lock().unwrap_or_else(|e| e.into_inner());
+                    let cur = we.entry((client_id, worker_id)).or_insert(0);
+                    if conn_epoch < *cur {
+                        // Stale late Hello from an abandoned connection — reject immediately.
+                        break;
+                    }
+                    *cur = conn_epoch;
+                    worker_tag = Some((client_id, worker_id, conn_epoch));
+                }
                 NetFsResp::HelloAck {
                     incarnation_id: st.incarnation_id,
                 }
             } else {
+                if let Some((cid, wid, my_epoch)) = worker_tag {
+                    let latest = st
+                        .worker_epochs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&(cid, wid))
+                        .copied()
+                        .unwrap_or(0);
+                    if latest > my_epoch {
+                        break;
+                    }
+                }
                 let cid = registered_client_id.unwrap_or(conn_id);
                 let cacheable = req_id != 0 && req.is_cacheable_mutation();
                 if cacheable {
-                    let cached = st
-                        .replay
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(cid, req_id);
-                    if let Some(cached) = cached {
-                        cached
-                    } else {
-                        let r = handle_server_req(&st, cid, stream_fd, req);
-                        st.replay
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(cid, req_id, r.clone());
-                        r
+                    enum DedupAction {
+                        Cached(NetFsResp),
+                        Wait(Arc<InFlightSlot>),
+                        Run(Arc<InFlightSlot>),
+                    }
+                    let action = {
+                        let replay = st.replay.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(cached) = replay.get(cid, req_id) {
+                            DedupAction::Cached(cached)
+                        } else {
+                            let mut inflight =
+                                st.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(existing) = inflight.get(&(cid, req_id)) {
+                                DedupAction::Wait(Arc::clone(existing))
+                            } else {
+                                let slot = Arc::new(InFlightSlot {
+                                    done: Mutex::new(None),
+                                    cv: Condvar::new(),
+                                });
+                                inflight.insert((cid, req_id), Arc::clone(&slot));
+                                DedupAction::Run(slot)
+                            }
+                        }
+                    };
+                    match action {
+                        DedupAction::Cached(r) => r,
+                        DedupAction::Wait(slot) => {
+                            let mut g = slot.done.lock().unwrap_or_else(|e| e.into_inner());
+                            while g.is_none() && !st.shutdown.load(Ordering::Acquire) {
+                                let (ng, _) = slot
+                                    .cv
+                                    .wait_timeout(g, Duration::from_millis(50))
+                                    .unwrap_or_else(|e| e.into_inner());
+                                g = ng;
+                            }
+                            g.clone().unwrap_or(NetFsResp::Err(libc::EIO))
+                        }
+                        DedupAction::Run(slot) => {
+                            let r = handle_server_req(&st, cid, stream_fd, req);
+                            {
+                                let mut replay =
+                                    st.replay.lock().unwrap_or_else(|e| e.into_inner());
+                                replay.insert(cid, req_id, r.clone());
+                                let mut inflight =
+                                    st.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                                inflight.remove(&(cid, req_id));
+                            }
+                            {
+                                let mut g = slot.done.lock().unwrap_or_else(|e| e.into_inner());
+                                *g = Some(r.clone());
+                                slot.cv.notify_all();
+                            }
+                            r
+                        }
                     }
                 } else {
                     handle_server_req(&st, cid, stream_fd, req)
@@ -4600,6 +5307,10 @@ pub mod linux {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .retain(|_, entry| entry.client_id != cid);
+                st.worker_epochs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|&(k_cid, _), _| k_cid != cid);
                 st.locks.release_conn(cid);
             }
         } else {
@@ -4706,6 +5417,9 @@ pub mod linux {
         }
 
         let mut running: Vec<Option<RunningShare>> = (0..shares.len()).map(|_| None).collect();
+        let mut last_launch_err: Vec<Option<String>> = vec![None; shares.len()];
+        let mut retry_after: Vec<Option<Instant>> = vec![None; shares.len()];
+        let mut retry_backoff_ms: Vec<u64> = vec![100; shares.len()];
 
         loop {
             if shutdown.load(Ordering::Acquire) || wake.is_shutdown() {
@@ -4731,20 +5445,42 @@ pub mod linux {
                         if let Some(old) = running[idx].take() {
                             stop_share_child(old);
                         }
+                        retry_after[idx] = None;
+                        retry_backoff_ms[idx] = 100;
                     }
                 }
 
                 if running[idx].is_none() && is_running {
-                    if let Ok(rs) = launch_share_server(
-                        sh,
-                        &backing_dirs[idx],
-                        cur_epoch,
-                        &run_id,
-                        no_cgroup,
-                        &ctrl_tx,
-                        ctrl_efd,
-                    ) {
-                        running[idx] = Some(rs);
+                    let ready_to_try = retry_after[idx].is_none_or(|t| Instant::now() >= t);
+                    if ready_to_try {
+                        match launch_share_server(
+                            sh,
+                            &backing_dirs[idx],
+                            cur_epoch,
+                            &run_id,
+                            no_cgroup,
+                            &ctrl_tx,
+                            ctrl_efd,
+                        ) {
+                            Ok(rs) => {
+                                running[idx] = Some(rs);
+                                last_launch_err[idx] = None;
+                                retry_after[idx] = None;
+                                retry_backoff_ms[idx] = 100;
+                            }
+                            Err(e) => {
+                                if last_launch_err[idx].as_deref() != Some(e.as_str()) {
+                                    eprintln!(
+                                        "netsim: netfs share '{}' server launch failed: {e}",
+                                        sh.name
+                                    );
+                                    last_launch_err[idx] = Some(e);
+                                }
+                                let bo = retry_backoff_ms[idx];
+                                retry_after[idx] = Some(Instant::now() + Duration::from_millis(bo));
+                                retry_backoff_ms[idx] = (bo * 2).min(2_000);
+                            }
+                        }
                     }
                 }
             }
@@ -4802,6 +5538,7 @@ pub mod linux {
         let child_sock = unsafe { OwnedFd::from_raw_fd(sv[1]) };
         let child_fd = child_sock.as_raw_fd();
 
+        let parent_pid = unsafe { libc::getpid() };
         let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
         let mut cmd = Command::new(&exe);
         cmd.args(["__netfs-server", "--fd", &child_fd.to_string()])
@@ -4810,6 +5547,10 @@ pub mod linux {
             .stderr(Stdio::null());
         unsafe {
             cmd.pre_exec(move || {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                if libc::getppid() != parent_pid {
+                    libc::_exit(1);
+                }
                 let fl = libc::fcntl(child_fd, libc::F_GETFD);
                 if fl < 0 || libc::fcntl(child_fd, libc::F_SETFD, fl & !libc::FD_CLOEXEC) != 0 {
                     return Err(io::Error::last_os_error());
@@ -4931,7 +5672,7 @@ mod tests {
             blksize: 4096,
         };
         let reqs = vec![
-            NetFsReq::Getattr { path: "a/b.txt".into() },
+            NetFsReq::Getattr { path: "a/b.txt".into(), incarnation_id: 55, fh: 9 },
             NetFsReq::Lookup { parent: "a".into(), name: "b.txt".into() },
             NetFsReq::Setattr {
                 path: "a/b.txt".into(),
@@ -4947,7 +5688,7 @@ mod tests {
                 mtime: 30,
                 mtime_nsec: 40,
             },
-            NetFsReq::Readdir { path: "".into() },
+            NetFsReq::Readdir { path: "".into(), offset: 0, max_bytes: 2 * 1024 * 1024 },
             NetFsReq::Open { path: "f".into(), flags: 2 },
             NetFsReq::Create { parent: "".into(), name: "new".into(), mode: 0o644, flags: 66 },
             NetFsReq::Read {
@@ -4967,7 +5708,13 @@ mod tests {
                 open_flags: 1,
                 data: b"hello world".to_vec(),
             },
-            NetFsReq::Release { incarnation_id: 55, fh: 9, owner: 77 },
+            NetFsReq::Release {
+                path: "f".into(),
+                incarnation_id: 55,
+                fh: 9,
+                owner: 77,
+                unlock: true,
+            },
             NetFsReq::Flush { path: "f".into(), incarnation_id: 55, fh: 9, owner: 77 },
             NetFsReq::Fsync {
                 path: "f".into(),
@@ -5001,7 +5748,7 @@ mod tests {
                 lock: WireLock { start: 0, end: u64::MAX, typ: libc::F_RDLCK as u32, pid: 123 },
                 sleep: true,
             },
-            NetFsReq::Hello { client_id: 99 },
+            NetFsReq::Hello { client_id: 99, worker_id: 3, conn_epoch: 12 },
         ];
         for (idx, r) in reqs.into_iter().enumerate() {
             let req_id = (idx as u64) + 1;
@@ -5011,14 +5758,19 @@ mod tests {
             assert_eq!(decode_req_envelope(&raw).unwrap(), (req_id, r));
         }
 
-        // Fixed-byte wire vector check (req_id=7, Hello{client_id=9}).
-        let vec_bytes = encode_req_envelope(7, &NetFsReq::Hello { client_id: 9 });
+        // Fixed-byte wire vector check (req_id=7, Hello{client_id=9, worker_id=2, conn_epoch=5}).
+        let vec_bytes = encode_req_envelope(
+            7,
+            &NetFsReq::Hello { client_id: 9, worker_id: 2, conn_epoch: 5 },
+        );
         assert_eq!(
             vec_bytes,
             [
                 7, 0, 0, 0, 0, 0, 0, 0, // req_id = 7 (u64 LE)
                 22, // Hello opcode tag
                 9, 0, 0, 0, 0, 0, 0, 0, // client_id = 9 (u64 LE)
+                2, 0, 0, 0, // worker_id = 2 (u32 LE)
+                5, 0, 0, 0, 0, 0, 0, 0, // conn_epoch = 5 (u64 LE)
             ]
         );
         assert_eq!(
@@ -5033,10 +5785,13 @@ mod tests {
             NetFsResp::Opened { fh: 11, attr },
             NetFsResp::Bytes(vec![1, 2, 3, 4]),
             NetFsResp::Written(4),
-            NetFsResp::Dirents(vec![
-                WireDirent { ino: 1, typ: 4, name: ".".into() },
-                WireDirent { ino: 2, typ: 8, name: "hello.txt".into() },
-            ]),
+            NetFsResp::Dirents {
+                entries: vec![
+                    WireDirent { ino: 1, typ: 4, name: ".".into() },
+                    WireDirent { ino: 2, typ: 8, name: "hello.txt".into() },
+                ],
+                eof: true,
+            },
             NetFsResp::Text("/target".into()),
             NetFsResp::Statfs(WireStatfs {
                 blocks: 1000,
@@ -5125,7 +5880,7 @@ mod tests {
             }
         }
 
-        let f1 = encode_req_envelope(1, &NetFsReq::Getattr { path: "alpha".into() });
+        let f1 = encode_req_envelope(1, &NetFsReq::Getattr { path: "alpha".into(), incarnation_id: 0, fh: 0 });
         let f2 = encode_req_envelope(2, &NetFsReq::Mkdir { parent: "".into(), name: "beta".into(), mode: 0o755 });
         let mut wire = Vec::new();
         write_frame(&mut wire, &f1).unwrap();
@@ -5263,5 +6018,33 @@ mod tests {
         assert_eq!(p2.len(), 40);
         let p3 = pack_dirents(&list, 3, 64);
         assert!(p3.is_empty());
+    }
+
+    #[test]
+    fn lock_table_scoped_release_preserves_other_files_and_follows_rename() {
+        let tbl = LockTable::new();
+        let shut = AtomicBool::new(false);
+        let wr = WireLock { start: 0, end: u64::MAX, typ: libc::F_WRLCK as u32, pid: 10 };
+        let wr2 = WireLock { start: 0, end: u64::MAX, typ: libc::F_WRLCK as u32, pid: 20 };
+
+        // Client 1 owner 100 locks both "a" and "b".
+        tbl.setlk("a", 1, 100, wr, false, &shut, None).unwrap();
+        tbl.setlk("b", 1, 100, wr, false, &shut, None).unwrap();
+
+        // Closing "b" (Flush/Release on "b") must ONLY release "b", NOT "a" (A9 regression).
+        tbl.release_owner_on_path("b", 1, 100);
+        assert_eq!(tbl.setlk("a", 2, 200, wr2, false, &shut, None).unwrap_err(), libc::EAGAIN);
+        tbl.setlk("b", 2, 200, wr2, false, &shut, None).unwrap();
+
+        // Renaming "a" -> "a_moved" preserves client 1's lock under the new path.
+        tbl.rename_path("a", "a_moved");
+        assert_eq!(tbl.setlk("a_moved", 2, 200, wr2, false, &shut, None).unwrap_err(), libc::EAGAIN);
+        tbl.release_owner_on_path("a_moved", 1, 100);
+        tbl.setlk("a_moved", 2, 200, wr2, false, &shut, None).unwrap();
+
+        // Server inode is preserved in FuseAttr::ino so hard links share st_ino.
+        let wa = WireAttr { ino: 987_654, ..Default::default() };
+        assert_eq!(wa.to_fuse(11).ino, 987_654);
+        assert_eq!(wa.to_fuse(22).ino, 987_654);
     }
 }

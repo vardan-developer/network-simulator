@@ -171,6 +171,7 @@ impl Drop for SimCleanup {
                 }
                 let _ = std::fs::remove_file(rd.join("hosts"));
                 let _ = std::fs::remove_file(rd.join("resolv.conf"));
+                let _ = std::fs::remove_file(rd.join("cgroup.path"));
                 let _ = std::fs::remove_file(rd.join("lock"));
                 if let Err(e) = std::fs::remove_dir(&rd) {
                     eprintln!("netsim: warning: cannot remove {}: {e}", rd.display());
@@ -551,6 +552,7 @@ pub(crate) fn cgroup_wait_frozen(dir: &Path, want: bool, timeout_ms: u64) -> cra
     let want_val = if want { "1" } else { "0" };
     let events = dir.join("cgroup.events");
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let mut sleep_us = 200u64;
     loop {
         let s = std::fs::read_to_string(&events)
             .map_err(|e| format!("{}: {e}", events.display()))?;
@@ -560,7 +562,8 @@ pub(crate) fn cgroup_wait_frozen(dir: &Path, want: bool, timeout_ms: u64) -> cra
         if std::time::Instant::now() >= deadline {
             return Err(format!("timed out waiting for frozen={want_val} in {}", events.display()));
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::thread::sleep(std::time::Duration::from_micros(sleep_us));
+        sleep_us = (sleep_us * 2).min(5_000);
     }
 }
 
@@ -569,6 +572,7 @@ pub(crate) fn cgroup_kill_and_wait(dir: &Path, timeout_ms: u64) -> crate::Res<()
         .map_err(|e| format!("{}/cgroup.kill: {e}", dir.display()))?;
     let events = dir.join("cgroup.events");
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let mut sleep_us = 200u64;
     loop {
         let s = std::fs::read_to_string(&events)
             .map_err(|e| format!("{}: {e}", events.display()))?;
@@ -578,7 +582,8 @@ pub(crate) fn cgroup_kill_and_wait(dir: &Path, timeout_ms: u64) -> crate::Res<()
         if std::time::Instant::now() >= deadline {
             return Err(format!("timed out waiting for populated=0 in {}", events.display()));
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::thread::sleep(std::time::Duration::from_micros(sleep_us));
+        sleep_us = (sleep_us * 2).min(5_000);
     }
 }
 
@@ -1012,7 +1017,7 @@ fn setup_userns(mode: SubuidMode, orig_uid: u32, orig_gid: u32, sig_fd: i32) -> 
             .and_then(|s| parse_subid_file(s, &user, orig_uid, orig_uid));
         let sg = subgid_txt
             .as_deref()
-            .and_then(|s| parse_subid_file(s, &user, orig_gid, orig_gid));
+            .and_then(|s| parse_subid_file(s, &user, orig_uid, orig_gid));
         let newuidmap = find_in_path("newuidmap");
         let newgidmap = find_in_path("newgidmap");
         match (su, sg, newuidmap, newgidmap) {
@@ -1543,11 +1548,14 @@ pub fn up(cfg: Config) -> crate::Res<()> {
     let mut cg = SimCleanup::new();
 
     // Block signals and read them through signalfd before any resource exists.
+    // Include SIGHUP and SIGQUIT so terminal hangups / kill -HUP also trigger clean teardown.
     let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
     unsafe {
         libc::sigemptyset(&mut mask);
         libc::sigaddset(&mut mask, libc::SIGINT);
         libc::sigaddset(&mut mask, libc::SIGTERM);
+        libc::sigaddset(&mut mask, libc::SIGHUP);
+        libc::sigaddset(&mut mask, libc::SIGQUIT);
         libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut());
     }
     let sig_fd = unsafe { libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC) };
@@ -1612,6 +1620,9 @@ pub fn up(cfg: Config) -> crate::Res<()> {
         return Err(format!("sim '{}': cannot lock {}", sim_name, lock_path.display()));
     }
     cg.run_dir = Some(run_dir.clone());
+    // Reap stale state left behind by any previous unclean exit (e.g. SIGKILL) of this sim name.
+    // Holding the exclusive flock on run_dir/lock guarantees no live engine owns these paths.
+    reap_stale_run_dir(&run_dir);
     let sock = run_dir.join("control.sock");
     let _ = std::fs::remove_file(&sock);
     cg.sock = Some(sock.clone());
@@ -1700,6 +1711,10 @@ pub fn up(cfg: Config) -> crate::Res<()> {
                         eprintln!("netsim: warning: cannot create machine cgroups ({e}), running degraded");
                     }
                     Ok(owned) => {
+                        let _ = write_file(
+                            &run_dir.join("cgroup.path"),
+                            &format!("{}\n", owned.cg_sim.display()),
+                        );
                         cgroup = Some(owned.cg_sim.clone());
                         cgroup_controllers = owned.controllers;
                         cg.staging_cg = Some(owned.staging_cg);
@@ -2001,7 +2016,7 @@ pub fn up(cfg: Config) -> crate::Res<()> {
             rid.clone(),
             run_dir.clone(),
             orig_cwd,
-            cgroup.is_none(),
+            true,
             req_tx_sup,
             ctrl_efd,
             machine_watch_rx,
@@ -2068,16 +2083,18 @@ pub fn up(cfg: Config) -> crate::Res<()> {
     if let Some(mut sup) = service_sup.take() {
         sup.shutdown_and_join();
     }
-    let _ = shutdown_tx.send(true);
-    let _ = ctrl.join();
-    unsafe {
-        libc::close(ctrl_efd);
-    }
+    // Emit sim_down BEFORE closing HTTP/SSE so live /api/events subscribers receive it.
     let ev_res = event_bus.finish_and_join(
         event_writer,
         crate::events::mono_now(),
         serde_json::json!({ "ok": res.is_ok(), "error": res.as_ref().err() }),
     );
+    std::thread::sleep(Duration::from_millis(25));
+    let _ = shutdown_tx.send(true);
+    let _ = ctrl.join();
+    unsafe {
+        libc::close(ctrl_efd);
+    }
     match (res, ev_res) {
         (Ok(()), Ok(())) => Ok(()),
         (Ok(()), Err(e)) => Err(e),
@@ -2086,6 +2103,47 @@ pub fn up(cfg: Config) -> crate::Res<()> {
             eprintln!("netsim: warning: {ev_e}");
             Err(e)
         }
+    }
+}
+
+fn reap_stale_run_dir(run_dir: &Path) {
+    let cg_file = run_dir.join("cgroup.path");
+    if let Ok(raw) = std::fs::read_to_string(&cg_file) {
+        let p = PathBuf::from(raw.trim());
+        // Safety guard: only reap paths that live inside /sys/fs/cgroup/.../netsim/<sim>-<rid>.
+        if p.starts_with("/sys/fs/cgroup")
+            && p.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()) == Some("netsim")
+            && p.is_dir()
+        {
+            let overall_dl = Instant::now() + Duration::from_secs(3);
+            let _ = write_file(&p.join("cgroup.kill"), "1\n");
+            wait_cgroup_event(&p.join("cgroup.events"), "populated", "0", overall_dl);
+            if let Ok(entries) = std::fs::read_dir(&p) {
+                for entry in entries.flatten() {
+                    let sub = entry.path();
+                    if !sub.is_dir() {
+                        continue;
+                    }
+                    if let Ok(gens) = std::fs::read_dir(&sub) {
+                        for g in gens.flatten() {
+                            let gp = g.path();
+                            if gp.is_dir() {
+                                remove_cgroup_leaf(&gp, overall_dl);
+                            }
+                        }
+                    }
+                    remove_cgroup_leaf(&sub, overall_dl);
+                }
+            }
+            remove_cgroup_leaf(&p, overall_dl);
+        }
+        let _ = std::fs::remove_file(&cg_file);
+    }
+    for sub in ["services", "machines", "shares"] {
+        let _ = remove_tree_nofollow(&run_dir.join(sub));
+    }
+    for f in ["control.sock", "hosts", "resolv.conf"] {
+        let _ = std::fs::remove_file(run_dir.join(f));
     }
 }
 
@@ -2330,7 +2388,11 @@ pub(crate) fn setup_machine(
         "/proc/sys/net/ipv6/conf/all/disable_ipv6",
         "/proc/sys/net/ipv6/conf/default/disable_ipv6",
     ] {
-        write_file(Path::new(p), "1\n").map_err(|e| format!("{p}: {e}"))?;
+        if let Err(e) = write_file(Path::new(p), "1\n") {
+            if e.kind() != ErrorKind::NotFound {
+                return Err(format!("{p}: {e}"));
+            }
+        }
     }
     write_file(
         Path::new("/proc/sys/net/ipv4/ip_forward"),

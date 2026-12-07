@@ -1,6 +1,6 @@
 [package]
 name = "ferro-netsim"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.82"
 description = "Rootless Linux network simulator with real kernel namespaces, L3 Clos routing, fault injection, NAT gateway, declarative services, shared FUSE storage, and live SVG GUI"

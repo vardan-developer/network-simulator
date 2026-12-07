@@ -667,6 +667,9 @@
   // Incremental live events buffer (bounded to MAX_EVENT_ROWS)
   let eventItems = [];
   let eventsPausedReason = null;
+  let lastEventSeq = 0;
+  let loadedRunId = null;
+  let topoReloading = false;
 
   // Compact typed-array 60s history
   let histElapsedSec = new Float64Array(HIST_LEN);
@@ -1469,14 +1472,14 @@
     const start = (histHead + HIST_LEN - histCount) % HIST_LEN;
     const pts = [];
     let firstX = null, lastX = null;
-    let peak = maxHint || 0;
+    let actualPeak = 0;
 
     for (let k = 0; k < histCount; k++) {
       const idx = (start + k) % HIST_LEN;
       const t = histElapsedSec[idx];
-      if (t >= minSec && arr[idx] > peak) peak = arr[idx];
+      if (t >= minSec && arr[idx] > actualPeak) actualPeak = arr[idx];
     }
-    const scaleY = peak > 0 ? peak : 1;
+    const scaleY = Math.max(actualPeak, maxHint || 0, 1e-9);
     const w = 280, h = 40;
     for (let k = 0; k < histCount; k++) {
       const idx = (start + k) % HIST_LEN;
@@ -1496,7 +1499,7 @@
         pts.length > 1 ? firstX.toFixed(1) + "," + h + " " + polyStr + " " + lastX.toFixed(1) + "," + h : ""
       );
     }
-    return peak;
+    return actualPeak;
   }
 
   function createEventRow(ev) {
@@ -1895,7 +1898,7 @@
         const peakMbps = drawSparkline(refs.srPoly, refs.srArea, portRateMbps[pid], 0.1);
         refs.srPeak.textContent = "peak " + peakMbps.toFixed(2) + " Mbps";
         const peakQ = drawSparkline(refs.sqPoly, refs.sqArea, portQFillPct[pid], 100);
-        refs.sqPeak.textContent = "0.." + peakQ + "%";
+        refs.sqPeak.textContent = "peak " + Math.round(peakQ) + "%";
         refs.dropsLine.textContent = "Drops: q=" + ps.drop_queue + " loss=" + ps.drop_loss + " mtu=" + ps.drop_mtu + " frag=" + ps.drop_frag + " down=" + ps.drop_down;
         refs.impLine.textContent = "ECN=" + ps.ecn_marked + " corrupt=" + ps.corrupted + " dup=" + ps.duplicated + " reorder=" + ps.reordered;
       }
@@ -2014,7 +2017,43 @@
     }
   }
 
+  function reloadTopologyForNewRun(newRunId, pendingStats) {
+    if (topoReloading) return;
+    topoReloading = true;
+    fetch("/api/topology")
+      .then((r) => r.json())
+      .then((t) => {
+        topo = t;
+        loadedRunId = newRunId;
+        selectedLinkId = null;
+        selectedNodeId = null;
+        eventItems = [];
+        lastEventSeq = 0;
+        histRunKey = "";
+        histHead = 0;
+        histCount = 0;
+        document.title = "netsim — " + topo.sim;
+        document.getElementById("sim-name").textContent = topo.sim;
+        indexFullTopology();
+        buildTopologySvg({ fit: true });
+        topoReloading = false;
+        applyStats(pendingStats);
+      })
+      .catch(() => {
+        topoReloading = false;
+      });
+  }
+
   function applyStats(stats) {
+    if (stats.run_id) {
+      if (loadedRunId === null) {
+        loadedRunId = stats.run_id;
+      } else if (stats.run_id !== loadedRunId) {
+        reloadTopologyForNewRun(stats.run_id, stats);
+        return;
+      }
+    }
+    if (topoReloading) return;
     lastStats = stats;
     pushHistory(stats);
 
@@ -2162,6 +2201,12 @@
           if (parsed && parsed.event === "events_gap") {
             appendLiveEventIncremental({ event: "events_gap", data: parsed });
           } else {
+            if (parsed && typeof parsed.seq === "number") {
+              if (parsed.seq <= lastEventSeq) {
+                return;
+              }
+              lastEventSeq = parsed.seq;
+            }
             appendLiveEventIncremental(parsed);
           }
         } catch (_) {}

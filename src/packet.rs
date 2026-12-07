@@ -42,12 +42,21 @@ pub struct FlowKey {
 
 /// Validate an IPv4 header and extract its metadata without touching packet bytes.
 pub fn parse_ipv4(pkt: &[u8]) -> Result<Ipv4Meta, PktErr> {
+    let meta = parse_ipv4_header(pkt)?;
+    if meta.total_len > pkt.len() {
+        return Err(PktErr::Malformed);
+    }
+    Ok(meta)
+}
+
+/// Validate only the IPv4 header bytes (allowing truncated payloads such as RFC 792/1812 ICMP quotes).
+pub fn parse_ipv4_header(pkt: &[u8]) -> Result<Ipv4Meta, PktErr> {
     if pkt.len() < 20 || (pkt[0] >> 4) != 4 {
         return Err(PktErr::NonIpv4);
     }
     let ihl = (pkt[0] & 0x0f) as usize * 4;
     let total_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
-    if ihl < 20 || total_len < ihl || total_len > pkt.len() {
+    if ihl < 20 || ihl > pkt.len() || total_len < ihl {
         return Err(PktErr::Malformed);
     }
     let flags_frag = u16::from_be_bytes([pkt[6], pkt[7]]);
